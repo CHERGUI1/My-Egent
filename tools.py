@@ -14,6 +14,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -158,6 +159,71 @@ AUDIT_LOG = WORK_DIR / "jarvis-audit.jsonl"
 PERMISSION_AUDIT_LOG = WORK_DIR / "jarvis-permissions.jsonl"
 PENDING_CONFIRMATIONS_FILE = WORK_DIR / "pending_confirmations.json"
 RESEARCH_REPORTS_DIR = DEFAULT_FILE_ROOT / "outputs"
+
+_AUDIT_OUTCOMES = {"ok", "not_found", "bad_args", "tool_error", "awaiting_approval", "denied", "expired"}
+_AUDIT_REDACTIONS = (
+    (re.compile(r"(?i)\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED_KEY]"),
+    (re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED_KEY]"),
+    (re.compile(r"\bAKIA[A-Z0-9]{16}\b"), "[REDACTED_KEY]"),
+    (re.compile(r"\b(?:gh[pousr]_|xox[baprs]-)[A-Za-z0-9_-]{20,}\b"), "[REDACTED_KEY]"),
+    (
+        re.compile(
+            r"(?i)\b(api[_ -]?keys?|secret|access[_-]?token|refresh[_-]?token|confirmation[_-]?token|password|authorization|credential)\b(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+        ),
+        r"\1\2[REDACTED]",
+    ),
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*"), "Bearer [REDACTED]"),
+    (re.compile(r"(?i)([?&](?:key|token|api_key|access_token)=)[^&\s]+"), r"\1[REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[REDACTED_TOKEN]"),
+)
+
+
+def _audit_outcome(result: dict[str, Any]) -> str:
+    if result.get("confirmation_required"):
+        return "awaiting_approval"
+    if result.get("permission_denied") or str(result.get("decision", "")).lower() in {"denied", "rejected"}:
+        return "denied"
+
+    error = str(result.get("error", "") or "")
+    lowered = error.lower()
+    if "expired" in lowered or ("confirmation" in lowered and "missing" in lowered):
+        return "expired"
+    if result.get("not_found") or re.search(r"\bnot found\b|\bno such file\b|\bdoes not exist\b|\bno running .+ found\b", lowered):
+        return "not_found"
+    if re.search(r"\binvalid (?:argument|parameter|input)\b|\bmissing required\b|\brequired (?:argument|parameter|field)\b|\bmust provide\b|\bprovide\b|\bnot valid json\b", lowered):
+        return "bad_args"
+    if result.get("ok", True):
+        return "ok"
+    return "tool_error"
+
+
+def _safe_audit_error(result: dict[str, Any], outcome: str) -> str:
+    if outcome in {"ok", "awaiting_approval"}:
+        return ""
+    error = str(result.get("error", "") or "").replace("\x00", "")
+    for pattern, replacement in _AUDIT_REDACTIONS:
+        error = pattern.sub(replacement, error)
+    return error[:200]
+
+
+def _write_tool_audit(name: str, result: dict[str, Any], started: float) -> None:
+    try:
+        AUDIT_LOG.parent.mkdir(exist_ok=True)
+        outcome = _audit_outcome(result)
+        if outcome not in _AUDIT_OUTCOMES:
+            outcome = "tool_error"
+        record = {
+            "timestamp": dt.datetime.now().astimezone().isoformat(),
+            "tool": name,
+            "ok": result.get("ok", True),
+            "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+            "outcome": outcome,
+            "error": _safe_audit_error(result, outcome),
+        }
+        with AUDIT_LOG.open("a", encoding="utf-8") as log:
+            log.write(json.dumps(record) + "\n")
+    except OSError:
+        pass
 
 TOOL_DECLARATIONS = [
 
@@ -2822,7 +2888,7 @@ def _handle_render_athar_video(arguments: dict) -> dict:
         return {"ok": False, "error": str(e)}
 
 
-def execute_tool(name: str, arguments: dict[str, Any], _confirmed: bool = False) -> dict[str, Any]:
+def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = False) -> dict[str, Any]:
 
     if os.getenv("JARVIS_PERMISSION_PROFILE", "normal").strip().lower() == "high_security" and name in _READ_ONLY_BLOCKED_TOOLS:
 
@@ -3439,8 +3505,6 @@ def execute_tool(name: str, arguments: dict[str, Any], _confirmed: bool = False)
 
 
 
-    started = time.perf_counter()
-
     try:
 
         result = handlers[name]()
@@ -3455,36 +3519,26 @@ def execute_tool(name: str, arguments: dict[str, Any], _confirmed: bool = False)
 
 
 
-    try:
-
-        AUDIT_LOG.parent.mkdir(exist_ok=True)
-
-        record = {
-
-            "timestamp": dt.datetime.now().astimezone().isoformat(),
-
-            "tool": name,
-
-            "ok": result.get("ok", True),
-
-            "duration_ms": round((time.perf_counter() - started) * 1000, 1),
-
-        }
-
-        with AUDIT_LOG.open("a", encoding="utf-8") as log:
-
-            log.write(json.dumps(record) + "\n")
-
-    except OSError:
-
-        pass
-
-
-
     return result
 
 
 
+
+
+def execute_tool(name: str, arguments: dict[str, Any], _confirmed: bool = False) -> dict[str, Any]:
+    """Run a tool unchanged while recording a classified, redacted audit row."""
+    started = time.perf_counter()
+    try:
+        result = _execute_tool_impl(name, arguments, _confirmed=_confirmed)
+    except Exception as exc:
+        _write_tool_audit(
+            name,
+            {"ok": False, "error": f"Tool failed: {type(exc).__name__}: {exc}"},
+            started,
+        )
+        raise
+    _write_tool_audit(name, result, started)
+    return result
 
 
 def _confirm_pending_action(token: str) -> dict[str, Any]:
