@@ -1,0 +1,2364 @@
+<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+
+<title>J.A.R.V.I.S. Mobile Hub</title>
+
+<meta name="theme-color" content="#070d19">
+
+<meta name="mobile-web-app-capable" content="yes">
+
+<meta name="apple-mobile-web-app-capable" content="yes">
+
+<meta name="apple-mobile-web-app-title" content="JARVIS">
+
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+
+<link rel="icon" type="image/x-icon" href="/favicon.ico">
+
+<link rel="manifest" href="/manifest.json">
+
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+
+<style>
+
+:root{{--bg:#080d16;--card:#101b2b;--border:#203b5c;--accent:#22c7ee;--text:#e7f3fa;--sub:#8fa8bb;--danger:#ef5962;--success:#39d98a;--warning:#f4b942}}
+
+*{{box-sizing:border-box;-webkit-tap-highlight-color:transparent}}
+
+body{{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:15px;line-height:1.45;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;overflow-x:hidden}}
+
+h1,h2,h3,button,.card-title,.tab-button{{font-family:inherit}}
+
+.wrap{{max-width:680px;margin:auto;padding:16px;contain:content}}
+
+header{{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--border);padding-bottom:12px;margin-bottom:12px}}
+
+h1{{color:var(--accent);margin:0;font-size:22px;letter-spacing:1px}}
+
+.pill{{background:#112f45;color:#4de2ff;padding:3px 10px;border-radius:12px;font-size:12px;font-weight:600}}
+
+#alert-banner{{display:none;background:var(--danger);color:#fff;padding:12px;border-radius:10px;margin-bottom:12px;font-weight:700;text-align:center}}
+
+.card{{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:16px;margin:14px 0;contain:content;will-change:auto}}
+
+.card-title{{font-size:12px;text-transform:uppercase;letter-spacing:1px;color:var(--sub);margin-bottom:8px;font-weight:700}}
+
+textarea{{box-sizing:border-box;width:100%;min-height:76px;background:#091220;color:#fff;border:1px solid var(--border);border-radius:8px;padding:10px;font:inherit}}
+
+button{{background:var(--accent);border:0;border-radius:10px;padding:10px 14px;margin:5px 4px 0 0;font-weight:700;color:#06131c;cursor:pointer;transition:filter .15s,transform .15s}}
+
+button:hover{{filter:brightness(1.08);transform:translateY(-1px)}}
+
+button:active{{opacity:0.8}}
+
+button.alt{{background:#182e4a;color:#cbe9ff}}
+
+button.action{{background:#1b3d5b;color:#7ee0ff}}
+
+button.alarm{{background:#5c182b;color:#ff8ba7}}
+
+#reply{{white-space:pre-wrap;line-height:1.45;min-height:24px;word-break:break-word}}
+
+.error{{color:#ff8591}}
+
+#chat-thread{{max-height:260px;overflow-y:auto;background:#091220;border:1px solid var(--border);border-radius:10px;padding:10px;margin-bottom:10px;display:flex;flex-direction:column;gap:8px}}
+
+.chat-bubble{{max-width:92%;padding:9px 11px;border-radius:12px;white-space:pre-wrap;word-break:break-word}}
+
+.chat-bubble.user{{align-self:flex-end;background:#1b5270;color:#e7f3fa}}
+
+.chat-bubble.jarvis{{align-self:flex-start;background:#182e4a;color:#cbe9ff}}
+
+.chat-meta{{font-size:11px;color:var(--sub);margin-bottom:2px}}
+
+
+.recording{{background:var(--danger) !important;color:#fff !important;animation:pulse 0.8s infinite alternate !important}}
+
+.grid{{display:flex;flex-wrap:wrap;gap:6px}}
+
+a.ntfy-link{{color:#00d2ff;text-decoration:none;font-size:12px;display:inline-block;margin-top:6px}}
+
+.tabs{{display:flex;gap:8px;margin:14px 0 8px}}
+
+.tab-button{{flex:1;background:#10253b;color:#9eb6ca;border:1px solid #234362;padding:12px 10px;border-radius:10px;font-weight:800}}
+
+.tab-button.active{{background:var(--accent);color:#041424;border-color:var(--accent)}}
+
+.tab-panel{{display:none}}
+
+.tab-panel.active{{display:block}}
+
+.call-dot-grid{{display:grid;grid-template-columns:repeat(3,7px);gap:4px;justify-content:center;margin:0 auto 5px;width:29px}}
+
+.call-dot-grid i{{display:block;width:7px;height:7px;border-radius:50%;background:#fff}}
+
+
+
+/* Calling Visualizer & Overlays */
+
+.reactor-pulse{{position:relative;width:110px;height:110px;display:flex;align-items:center;justify-content:center;margin:0 auto 16px}}
+
+.ring{{position:absolute;border-radius:50%;border:2px solid var(--accent);animation:ringPulse 2s cubic-bezier(0.2,0.8,0.2,1) infinite}}
+
+.r1{{width:50px;height:50px;animation-delay:0s;opacity:0.8}}
+
+.r2{{width:80px;height:80px;animation-delay:0.4s;opacity:0.5}}
+
+.r3{{width:110px;height:110px;animation-delay:0.8s;opacity:0.2}}
+
+.reactor-core{{width:44px;height:44px;background:var(--accent);border-radius:50%;display:flex;align-items:center;justify-content:center;color:#041424;font-weight:900;font-size:16px;box-shadow:0 0 25px var(--accent)}}
+
+@keyframes ringPulse{{0%{{transform:scale(0.8);opacity:1}}100%{{transform:scale(1.3);opacity:0}}}}
+
+.wave-bar{{width:5px;height:18px;background:var(--accent);border-radius:3px;animation:wave 1.1s infinite ease-in-out}}
+
+.w1{{animation-delay:0.1s}} .w2{{animation-delay:0.25s}} .w3{{animation-delay:0.4s}} .w4{{animation-delay:0.25s}} .w5{{animation-delay:0.1s}}
+
+@keyframes wave{{0%,100%{{height:6px}}50%{{height:32px}}}}
+
+</style></head><body>
+
+
+
+<!-- Incoming Call Overlay Modal -->
+
+<div id="incoming-call-overlay" style="display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(4,10,20,0.96);z-index:99999;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box">
+
+  <div class="reactor-pulse">
+
+    <div class="ring r1"></div>
+
+    <div class="ring r2"></div>
+
+    <div class="ring r3"></div>
+
+    <div class="reactor-core">AI</div>
+
+  </div>
+
+  <h2 style="color:var(--accent);margin:16px 0 4px;font-size:28px;letter-spacing:1px">J.A.R.V.I.S.</h2>
+
+  <div style="color:var(--danger);font-size:13px;letter-spacing:2px;font-weight:700;text-transform:uppercase;animation:pulse 1s infinite">Incoming Phone Call</div>
+
+  <div id="call-reason" style="color:#cbe9ff;margin:20px 0 36px;font-size:15px;max-width:320px;line-height:1.4">Urgent Meeting Inquiry</div>
+
+  <div style="display:flex;gap:44px;align-items:center">
+
+    <button onclick="declineCall()" style="width:72px;height:72px;border-radius:50%;background:var(--danger);color:#fff;border:0;font-size:14px;font-weight:700;box-shadow:0 0 20px rgba(255,51,102,0.5);display:flex;align-items:center;justify-content:center;cursor:pointer">Decline</button>
+
+    <button onclick="answerCall()" style="width:72px;height:72px;border-radius:50%;background:var(--success);color:#041424;border:0;font-size:16px;font-weight:700;box-shadow:0 0 25px rgba(0,230,118,0.7);display:flex;align-items:center;justify-content:center;cursor:pointer;animation:pulse 0.8s infinite alternate">Answer</button>
+
+  </div>
+
+</div>
+
+
+
+<!-- Active Call Overlay Modal -->
+
+<div id="active-call-overlay" style="display:none;position:fixed;inset:0;background:#11151b;z-index:99999;flex-direction:column;align-items:center;padding:24px 22px 28px;box-sizing:border-box;color:#fff">
+
+  <div style="width:100%;display:flex;justify-content:space-between;align-items:center;color:#b8c0ca;font-size:13px">
+
+    <span>Call</span><span id="call-status-pill" style="color:#62d98b">Connecting…</span>
+
+  </div>
+
+  <div style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;width:100%">
+
+    <div style="width:96px;height:96px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:#3b4653;color:#fff;font-size:42px;font-weight:600">J</div>
+
+    <div style="font-size:26px;font-weight:600;margin-top:18px">J.A.R.V.I.S.</div>
+
+    <div style="color:#aeb8c4;font-size:14px;margin-top:7px">Voice call</div>
+
+    <div id="call-timer" style="color:#e7ebef;font-size:16px;font-variant-numeric:tabular-nums;margin-top:14px">00:00</div>
+
+    <div id="call-live-hint" style="color:#aeb8c4;font-size:13px;margin-top:12px">Listening…</div>
+
+  </div>
+
+  <div style="display:grid;grid-template-columns:repeat(3,86px);gap:14px;justify-content:center;margin-bottom:18px">
+
+    <button id="btn-call-mic" onclick="toggleCallMic()" class="action" style="width:86px;height:86px;border-radius:50%;font-size:12px;padding:0"><span style="display:block;font-size:30px;line-height:34px">&#x1F399;</span>Mute</button>
+
+    <button onclick="toggleCallKeypad()" class="action" style="width:86px;height:86px;border-radius:50%;font-size:12px;padding:0"><span class="call-dot-grid" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>Keypad</button>
+
+    <button id="btn-call-speaker" onclick="toggleCallSpeaker()" class="action" style="width:86px;height:86px;border-radius:50%;font-size:12px;padding:0"><span style="display:block;font-size:28px;line-height:34px">&#x1F50A;</span>Audio</button>
+
+  </div>
+
+  <button onclick="showCallContacts()" class="action" style="width:86px;height:86px;border-radius:50%;font-size:12px;padding:0;margin-bottom:22px"><span style="display:block;font-size:28px;line-height:34px">&#x1F464;</span>Contacts</button>
+
+  <div id="call-keypad" style="display:none;position:absolute;bottom:150px;background:#20252d;border-radius:18px;padding:14px;box-shadow:0 8px 30px #000a">
+
+    <div id="call-keypad-display" style="height:24px;text-align:center;color:#fff;margin-bottom:8px"></div>
+
+    <div style="display:grid;grid-template-columns:repeat(3,54px);gap:8px">
+
+      <button onclick="pressCallDigit('1')">1</button><button onclick="pressCallDigit('2')">2</button><button onclick="pressCallDigit('3')">3</button>
+
+      <button onclick="pressCallDigit('4')">4</button><button onclick="pressCallDigit('5')">5</button><button onclick="pressCallDigit('6')">6</button>
+
+      <button onclick="pressCallDigit('7')">7</button><button onclick="pressCallDigit('8')">8</button><button onclick="pressCallDigit('9')">9</button>
+
+      <button onclick="pressCallDigit('*')">*</button><button onclick="pressCallDigit('0')">0</button><button onclick="pressCallDigit('#')">#</button>
+
+    </div>
+
+  </div>
+
+  <button onclick="endCall()" style="width:72px;height:72px;border-radius:50%;background:#e5484d;color:#fff;font-weight:700;border:0;font-size:12px;cursor:pointer">End call</button>
+
+</div>
+
+
+
+<main class="wrap">
+
+<div id="alert-banner"></div>
+
+<header>
+
+  <h1>JARVIS</h1>
+
+  <div style="display:flex;align-items:center;gap:8px">
+
+    <button onclick="startOutboundCall()" style="margin:0;padding:6px 12px;font-size:12px;border-radius:16px;background:var(--accent);color:#041424;display:inline-flex;align-items:center;gap:4px;font-weight:700">Call Jarvis</button>
+
+  </div>
+
+</header>
+
+<section class="card">
+
+  <div class="card-title">Chat with Jarvis</div>
+
+  <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+    <div id="chat-status" class="hint" style="margin:0;flex:1">Checking the PC connection…</div>
+    <div id="cloud-task-pill" class="pill" style="display:none;background:#152b3c;color:#00e5ff;font-size:11px;cursor:pointer" onclick="checkCloudTasks()">☁️ 0 pending tasks</div>
+    <button id="chat-refresh" class="alt" onclick="refreshChatConnection()" style="margin:0;padding:7px 10px;font-size:12px">Refresh PC status</button>
+  </div>
+
+  <div id="chat-thread" aria-live="polite"><div class="chat-meta">Your messages and Jarvis replies will appear here.</div></div>
+
+  <textarea id="prompt" placeholder="Message Hamza on WhatsApp, check RTX 4070 price, set 5m timer..."></textarea>
+
+  <div style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:6px">
+
+    <button id="btn-send" onclick="askJarvis()">Send message</button>
+
+    <button id="btn-mic" class="action" onclick="toggleVoiceInput()">Voice input</button>
+
+    <button id="btn-stop-voice" class="alt" onclick="stopSpeech()" style="display:none">Stop voice</button>
+
+  </div>
+
+</section>
+
+<div class="tabs" role="tablist" aria-label="File exchange direction">
+
+  <button id="tab-pc-phone" class="tab-button active" onclick="switchExchangeTab('pc-phone')" role="tab">PC to Phone</button>
+
+  <button id="tab-phone-pc" class="tab-button" onclick="switchExchangeTab('phone-pc')" role="tab">Phone to PC</button>
+
+<button id="tab-settings" class="tab-button" onclick="switchExchangeTab('settings')" role="tab">⚙️ Settings & Testing</button>
+
+</div>
+
+<div id="panel-pc-phone" class="tab-panel active">
+
+<section class="card">
+
+  <div class="card-title">PC to Phone</div>
+
+  <div class="grid">
+
+    <button class="action" onclick="capturePcScreenshot()">Capture PC screenshot</button>
+
+    <button class="alt" id="share-screenshot" onclick="sharePcScreenshot()" style="display:none">Share screenshot</button>
+
+  </div>
+
+  <div id="screenshot-preview" style="margin-top:10px"></div>
+
+  <div class="hint">Screenshots stay inside your Jarvis connection. External apps still require your final send action.</div>
+
+</section>
+
+<section class="card">
+
+  <div class="card-title">Live PC Stream</div>
+
+  <div class="hint" id="stream-status">Stopped · FHD 1920×1080 · up to 30 FPS</div>
+
+  <div id="stream-preview" style="margin-top:10px;background:#091220;border-radius:10px;min-height:80px;display:flex;align-items:center;justify-content:center;color:var(--sub)">Press Start to preview the PC screen.</div>
+
+  <video id="stream-video" controls autoplay muted playsinline style="display:none;width:100%;margin-top:10px;border-radius:10px;background:#000"></video>
+
+  <label class="hint">FPS <select id="stream-fps"><option value="60" selected>60</option><option value="30">30</option><option value="15">15</option><option value="5">5</option></select></label>
+
+  <label class="hint">Quality <select id="stream-quality"><option value="72" selected>Balanced</option><option value="85">High</option><option value="55">Low CPU</option></select></label>
+
+  <button class="action" id="stream-start" onclick="startPcStream()">Start stream</button>
+
+  <button class="alt" id="stream-stop" onclick="stopPcStream()" style="display:none">Stop stream</button>
+
+</section>
+
+<section class="card">
+
+  <div class="card-title">Files from PC</div>
+
+  <div class="hint">Search by filename, or ask Jarvis to locate a file for you.</div>
+
+  <input id="file-search" type="text" placeholder="Search filename, for example finale.pdf" style="width:100%;box-sizing:border-box;margin:10px 0;padding:12px;border-radius:10px;border:1px solid #234362;background:#091220;color:#e8f5ff">
+
+  <button class="action" onclick="searchPcFiles()">Search files</button>
+
+  <div id="file-results" style="margin-top:10px"></div>
+
+  <div class="hint" style="margin-top:12px">Or enter an exact path:</div>
+
+  <input id="file-path" type="text" placeholder="C:\\Users\\user\\Documents\\example.pdf" style="width:100%;box-sizing:border-box;margin:10px 0;padding:12px;border-radius:10px;border:1px solid #234362;background:#091220;color:#e8f5ff">
+
+  <button class="action" onclick="downloadPcFile()">Download file</button>
+
+  <div id="file-status" class="hint" style="margin-top:10px"></div>
+
+</section>
+
+</div>
+
+<div id="panel-phone-pc" class="tab-panel">
+
+<section class="card">
+
+  <div class="card-title">Phone to PC</div>
+
+  <div class="hint">Send screenshots or files to your PC. Jarvis will notify you when they arrive.</div>
+
+  <textarea id="inbox-message" placeholder="Optional note for Jarvis" style="width:100%;box-sizing:border-box;margin:10px 0;padding:12px;border-radius:10px;border:1px solid #234362;background:#091220;color:#e8f5ff"></textarea>
+
+  <input id="inbox-file" type="file" multiple accept=".pdf,.doc,.docx,.xls,.xlsx,.csv,.txt,.rtf,.png,.jpg,.jpeg,.webp,.gif,.bmp,.mp4,.mkv,.mov,.avi,.mp3,.wav,.zip" style="width:100%;margin:4px 0 10px;color:#cbe9ff">
+
+  <button class="action" onclick="sendToJarvisInbox()">Send files to PC</button>
+
+  <div id="inbox-status" class="hint" style="margin-top:10px"></div>
+
+</section>
+
+</div>
+
+<div id="panel-settings" class="tab-panel">
+
+<section class="card">
+<div class="card-title">🛡️ Permission & Security Profile</div>
+<div class="hint" style="margin-bottom:12px">Control agent authority, tool safety filters, and execution confirmation levels.</div>
+
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px">
+<div>
+  <label style="display:block;font-size:12px;color:#8ba3c7;margin-bottom:4px;font-weight:600">Active Profile</label>
+  <select id="setting-profile" onchange="onProfileChange()" style="width:100%;padding:10px;border-radius:10px;background:#0d1829;color:#e1edff;border:1px solid #1f3557;font-size:14px">
+    <option value="Normal">Normal (Balanced)</option>
+    <option value="Coding">Coding (Dev Tools)</option>
+    <option value="Gaming">Gaming (Game/Discord Focus)</option>
+    <option value="Research">Research (Web & Notes)</option>
+    <option value="Quiet">Quiet (Read-Only)</option>
+  </select>
+</div>
+<div>
+  <label style="display:block;font-size:12px;color:#8ba3c7;margin-bottom:4px;font-weight:600">Permission Mode</label>
+  <select id="setting-permission-mode" style="width:100%;padding:10px;border-radius:10px;background:#0d1829;color:#e1edff;border:1px solid #1f3557;font-size:14px">
+    <option value="normal">Normal (Prompt for Risky Actions)</option>
+    <option value="advanced">Advanced (Minimal Prompts / Power User)</option>
+    <option value="read_only">Read-Only (High Security - No Changes)</option>
+  </select>
+</div>
+</div>
+
+<label style="display:block;font-size:12px;color:#8ba3c7;margin-bottom:6px;font-weight:600">Tool Capabilities</label>
+<div id="settings-tools-grid" style="display:grid;grid-template-columns:repeat(auto-fill, minmax(140px, 1fr));gap:8px;margin-bottom:16px"></div>
+</section>
+
+<section class="card">
+<div class="card-title">🎙️ Push-to-Talk (PTT) Configuration</div>
+<div class="hint" style="margin-bottom:12px">Customize voice input activation and configure hardware hotkey.</div>
+
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px">
+<div>
+  <label style="display:block;font-size:12px;color:#8ba3c7;margin-bottom:4px;font-weight:600">Voice Input Mode</label>
+  <select id="setting-input-mode" style="width:100%;padding:10px;border-radius:10px;background:#0d1829;color:#e1edff;border:1px solid #1f3557;font-size:14px">
+    <option value="both">Both (Voice Detection + PTT Key)</option>
+    <option value="ptt">Push-to-Talk Only (Hold Key to Talk)</option>
+    <option value="voice">Voice Detection Only (Continuous VAD)</option>
+  </select>
+</div>
+<div>
+  <label style="display:block;font-size:12px;color:#8ba3c7;margin-bottom:4px;font-weight:600">Push-to-Talk Hotkey</label>
+  <select id="setting-ptt-key" style="width:100%;padding:10px;border-radius:10px;background:#0d1829;color:#e1edff;border:1px solid #1f3557;font-size:14px">
+    <option value="capslock">Caps Lock</option>
+    <option value="f8">F8 Key</option>
+    <option value="f9">F9 Key</option>
+    <option value="f10">F10 Key</option>
+    <option value="mouse4">Mouse Button 4 (Side)</option>
+    <option value="mouse5">Mouse Button 5 (Side)</option>
+    <option value="rctrl">Right Ctrl</option>
+    <option value="lctrl">Left Ctrl</option>
+    <option value="ctrl">Ctrl</option>
+    <option value="ralt">Right Alt</option>
+    <option value="lalt">Left Alt</option>
+    <option value="alt">Alt</option>
+    <option value="space">Spacebar</option>
+    <option value="scrolllock">Scroll Lock</option>
+  </select>
+</div>
+</div>
+
+<div style="display:flex;align-items:center;gap:12px;margin-bottom:14px">
+  <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;color:#cbe9ff;cursor:pointer">
+    <input type="checkbox" id="setting-ptt-toggle" onchange="onPttToggleChange()" style="width:18px;height:18px;accent-color:var(--accent)">
+    Enable Push-to-Talk Hotkey
+  </label>
+</div>
+
+<button class="action" onclick="saveSettingsPanel()" style="width:100%;padding:12px;font-weight:700;font-size:14px">💾 Save & Apply Settings</button>
+<div id="settings-status" class="hint" style="margin-top:8px;text-align:center"></div>
+</section>
+
+<section class="card">
+<div class="card-title">🖥️ Desktop App Controls & Testing</div>
+<div class="hint" style="margin-bottom:12px">Remotely launch or close applications on your PC and test live execution.</div>
+
+<div style="margin-bottom:14px">
+  <label style="display:block;font-size:12px;color:#8ba3c7;margin-bottom:6px;font-weight:600">Quick Launch</label>
+  <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <button class="alt" onclick="testLaunchApp('chrome')">🚀 Chrome</button>
+    <button class="alt" onclick="testLaunchApp('notepad')">📝 Notepad</button>
+    <button class="alt" onclick="testLaunchApp('calculator')">🔢 Calculator</button>
+    <button class="alt" onclick="testLaunchApp('discord')">🎮 Discord</button>
+    <button class="alt" onclick="testLaunchApp('spotify')">🎵 Spotify</button>
+  </div>
+</div>
+
+<div style="margin-bottom:14px">
+  <label style="display:block;font-size:12px;color:#8ba3c7;margin-bottom:6px;font-weight:600">Quick Close Application</label>
+  <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <button class="alt" style="border-color:#ff4466;color:#ff6688" onclick="testCloseApp('notepad')">✕ Close Notepad</button>
+    <button class="alt" style="border-color:#ff4466;color:#ff6688" onclick="testCloseApp('calculator')">✕ Close Calculator</button>
+    <button class="alt" style="border-color:#ff4466;color:#ff6688" onclick="testCloseApp('chrome')">✕ Close Chrome</button>
+    <button class="alt" style="border-color:#ff4466;color:#ff6688" onclick="testCloseApp('discord')">✕ Close Discord</button>
+    <button class="alt" style="border-color:#ff4466;color:#ff6688" onclick="testCloseApp('spotify')">✕ Close Spotify</button>
+  </div>
+</div>
+
+<div>
+  <label style="display:block;font-size:12px;color:#8ba3c7;margin-bottom:6px;font-weight:600">Custom App Name</label>
+  <div style="display:flex;gap:8px">
+    <input id="custom-app-input" type="text" placeholder="e.g. notepad, vlc, steam..." style="flex:1;padding:10px;border-radius:10px;background:#0d1829;color:#e1edff;border:1px solid #1f3557">
+    <button class="action" onclick="testLaunchApp(document.getElementById('custom-app-input').value)">Launch</button>
+    <button class="alt" style="border-color:#ff4466;color:#ff6688" onclick="testCloseApp(document.getElementById('custom-app-input').value)">Close</button>
+  </div>
+  <div id="app-control-log" class="hint" style="margin-top:10px;font-family:monospace;white-space:pre-wrap"></div>
+</div>
+</section>
+
+</div>
+
+</main><script>
+
+let rawHash = location.hash;
+
+let searchParams = new URLSearchParams(window.location.search);
+
+let queryToken = searchParams.get('token');
+
+let hashToken = (rawHash && !rawHash.startsWith('#call')) ? rawHash.slice(1) : '';
+
+let token = queryToken || hashToken || localStorage.getItem('jarvisToken') || '';
+
+// ☁️ Cloud Relay — auto-fallback when PC is offline
+const CLOUD_RELAY_URL = '{cloud_relay_url}';
+let pcIsOnline = false;
+
+if(token){{
+
+  localStorage.setItem('jarvisToken', token);
+
+}}
+
+if(queryToken){{
+
+  history.replaceState(null, '', location.pathname + (rawHash === '#call' ? '#call' : ''));
+
+}}
+
+const reply=(t,bad=false)=>{{let e=document.getElementById('reply');if(!e)return;e.textContent=typeof t==='object'?JSON.stringify(t,null,2):t;e.className=bad?'error':''}};
+
+async function call(path,body){{
+
+  if(!token){{reply('Private token required.',true);return null}}
+
+  let ctrl=new AbortController();
+
+  let tid=setTimeout(()=>ctrl.abort(), body && path === '/api/chat' ? 120000 : 25000);
+
+  try{{
+
+    let r=await fetch(path,{{
+
+      method:body?'POST':'GET',
+
+      headers:{{'X-Jarvis-Token':token,'Content-Type':'application/json'}},
+
+      body:body?JSON.stringify(body):undefined,
+
+      signal:ctrl.signal
+
+    }});
+
+    clearTimeout(tid);
+
+    let d=await r.json();
+
+    if(!r.ok){{reply(d.error||'Request failed.',true);return null}}
+
+    return d;
+
+  }}catch(e){{
+
+    clearTimeout(tid);
+
+    reply(e.name==='AbortError'?'Connection timed out.':'Network error: '+e.message,true);
+
+    return null;
+
+  }}
+
+}}
+
+function appendChatMessage(role,text){{
+  const thread=document.getElementById('chat-thread');
+  if(!thread) return;
+  const empty=thread.querySelector('.chat-meta');
+  if(empty && empty.parentElement===thread) empty.remove();
+  const bubble=document.createElement('div');
+  bubble.className='chat-bubble ' + (role==='user'?'user':'jarvis');
+  const meta=document.createElement('div');
+  meta.className='chat-meta';
+  meta.textContent=role==='user'?'You':'Jarvis';
+  bubble.appendChild(meta);
+  const body=document.createElement('div');
+  body.textContent=String(text||'');
+  bubble.appendChild(body);
+  thread.appendChild(bubble);
+  thread.scrollTop=thread.scrollHeight;
+}}
+
+
+async function checkCloudTasks(){{
+  const pill = document.getElementById('cloud-task-pill');
+  if(!pill) return;
+  try{{
+    const r = await fetch(CLOUD_RELAY_URL + '/api/pc/sync', {{signal: AbortSignal.timeout(4000)}});
+    if(r.ok){{
+      const d = await r.json();
+      const count = d.pending_count || (d.tasks ? d.tasks.length : 0);
+      if(count > 0){{
+        pill.style.display = 'inline-block';
+        pill.innerHTML = '☁️ ' + count + ' task' + (count > 1 ? 's' : '') + ' queued';
+        pill.style.background = '#283d1b';
+        pill.style.color = '#79f268';
+      }} else {{
+        pill.style.display = 'inline-block';
+        pill.innerHTML = '☁️ All tasks synced';
+        pill.style.background = '#152b3c';
+        pill.style.color = '#00e5ff';
+        setTimeout(() => {{ if(pill && pill.innerHTML.includes('synced')) pill.style.display = 'none'; }}, 6000);
+      }}
+    }}
+  }}catch(e){{
+    pill.style.display = 'none';
+  }}
+}}
+
+async function checkChatConnection(){{
+  const el=document.getElementById('chat-status');
+  if(!el || !token) return false;
+  checkCloudTasks();
+  try{{
+    const r=await fetch('/api/mobile/status',{{headers:{{'X-Jarvis-Token':token}},signal:AbortSignal.timeout(4000)}});
+    const d=await r.json();
+    if(r.ok && d.gemini==='Online'){{
+      pcIsOnline=true;
+      const dTag = d.discord==='Online' ? ' · <span style=\"color:#5865F2\">👾 Discord</span>' : '';
+      el.innerHTML='🟢 PC online' + dTag + ' &mdash; full mode';
+      el.style.color='var(--success)';
+      return true;
+    }}
+    pcIsOnline=false;
+    el.innerHTML='⚠️ PC reachable, Gemini unavailable &mdash; <span style="color:var(--cyan)">☁️ Cloud fallback ON</span>';
+    el.style.color='var(--warning)';
+    return false;
+  }}catch(e){{
+    pcIsOnline=false;
+    el.innerHTML='🔴 PC offline &mdash; <span style="color:var(--cyan)">☁️ Cloud Relay active</span>';
+    el.style.color='var(--danger)';
+    return false;
+  }}
+}}
+
+async function refreshChatConnection(){{
+  const btn=document.getElementById('chat-refresh');
+  const el=document.getElementById('chat-status');
+  if(!btn || btn.disabled) return;
+  btn.disabled=true;
+  btn.textContent='Refreshing…';
+  if(el){{el.textContent='Checking the PC connection…';el.style.color='var(--sub)';}}
+  const online=await checkChatConnection();
+  btn.textContent=online?'PC online':'Try again';
+  setTimeout(()=>{{if(btn){{btn.disabled=false;btn.textContent='Refresh PC status';}}}},1500);
+}}
+
+async function askJarvis(){{
+
+  if(isRecognizing && recognition){{ voiceStopRequested = true; recognition.stop(); }}
+
+  let btn=document.getElementById('btn-send');
+
+  let inp=document.getElementById('prompt');
+
+  let text=inp.value.trim();if(!text)return;
+
+  btn.disabled=true;
+
+  appendChatMessage('user',text);
+
+  let startedAt = Date.now();
+
+  // ☁️ AUTO-ROUTE: use cloud relay when PC is offline
+  if(!pcIsOnline){{
+    reply('☁️ JARVIS Cloud Relay thinking… 0s');
+    let progress = setInterval(()=>{{
+      let elapsed = Math.floor((Date.now() - startedAt) / 1000);
+      reply('☁️ JARVIS Cloud Relay thinking… ' + elapsed + 's');
+    }}, 1000);
+    try{{
+      const r = await fetch(CLOUD_RELAY_URL + '/api/chat', {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{message: text, speaker: 'User'}}),
+        signal: AbortSignal.timeout(25000)
+      }});
+      clearInterval(progress);
+      btn.disabled=false;
+      if(r.ok){{
+        const d = await r.json();
+        if(d.ok && d.reply){{
+          appendChatMessage('jarvis', '☁️ ' + d.reply);
+          reply('☁️ ' + d.reply);
+          inp.value='';
+          speakReply(d.reply);
+        }}
+      }} else {{
+        reply('Cloud relay returned an error. Try again.', true);
+      }}
+    }}catch(e){{
+      clearInterval(progress);
+      btn.disabled=false;
+      reply('Cloud relay unreachable: ' + e.message, true);
+    }}
+    return;
+  }}
+
+  reply('Jarvis is working… 0s');
+
+  let progress = setInterval(()=>{{
+
+    let elapsed = Math.floor((Date.now() - startedAt) / 1000);
+
+    reply('Jarvis is working… ' + elapsed + 's');
+
+  }}, 1000);
+
+  let d=await call('/api/chat',{{text}});
+
+  clearInterval(progress);
+
+  btn.disabled=false;
+
+  if(d){{
+
+    appendChatMessage('jarvis',d.reply);
+    reply(d.reply);
+
+    inp.value='';
+
+    speakReply(d.reply);
+
+  }}
+
+}}
+
+setTimeout(checkChatConnection,300);
+setInterval(checkChatConnection,15000);
+
+
+
+let recognition = null;
+
+let isRecognizing = false;
+
+let voiceStopRequested = false;
+
+
+
+function initRecognition(){{
+
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+  if(!SpeechRec) return null;
+
+  const rec = new SpeechRec();
+
+  rec.continuous = false;
+
+  rec.interimResults = true;
+
+  rec.maxAlternatives = 1;
+
+  rec.lang = 'en-US';
+
+  rec.onstart = () => {{
+
+    isRecognizing = true;
+
+    let btn = document.getElementById('btn-mic');
+
+    if(btn){{
+
+      btn.classList.add('recording');
+
+      btn.textContent = 'Listening… (tap to stop)';
+
+    }}
+
+  }};
+
+  rec.onresult = (event) => {{
+
+    let text = '';
+
+    for(let i = event.resultIndex; i < event.results.length; ++i){{
+
+      text += event.results[i][0].transcript;
+
+    }}
+
+    document.getElementById('prompt').value = text;
+
+  }};
+
+  rec.onerror = (e) => {{
+
+    console.warn('Speech recognition error:', e.error);
+
+    isRecognizing = false;
+
+    resetMicBtn();
+
+    if(e.error === 'not-allowed' || e.error === 'service-not-allowed') alert('Microphone permission is blocked for Jarvis. Allow microphone access for this site, then try again.');
+
+    else if(e.error !== 'aborted' && e.error !== 'no-speech') reply('Voice input stopped: ' + e.error, true);
+
+  }};
+
+  rec.onend = () => {{
+
+    isRecognizing = false;
+
+    resetMicBtn();
+
+    let val = document.getElementById('prompt').value.trim();
+
+    if(val && !voiceStopRequested){{
+
+      askJarvis();
+
+    }}
+
+    voiceStopRequested = false;
+
+  }};
+
+  return rec;
+
+}}
+
+
+
+function resetMicBtn(){{
+
+  let btn = document.getElementById('btn-mic');
+
+  if(!btn) return;
+
+  btn.classList.remove('recording');
+
+  btn.textContent = 'Voice input';
+
+}}
+
+
+
+function toggleVoiceInput(){{
+
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+  if(!SpeechRec){{
+
+    alert('Voice recognition is not supported in this browser. Please use Chrome on Android.');
+
+    return;
+
+  }}
+
+  if(!window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1'){{
+
+    alert('Browser voice input needs HTTPS. Ask the tailnet administrator to enable Tailscale Serve, then open the HTTPS Jarvis link.');
+
+    return;
+
+  }}
+
+  if(!recognition){{
+
+    recognition = initRecognition();
+
+  }}
+
+  if(isRecognizing){{
+
+    voiceStopRequested = true;
+
+    recognition.stop();
+
+  }} else {{
+
+    voiceStopRequested = false;
+
+    document.getElementById('prompt').value = '';
+
+    try{{
+
+      recognition.start();
+
+    }}catch(e){{
+
+      recognition = initRecognition();
+
+      recognition.start();
+
+    }}
+
+  }}
+
+}}
+
+
+
+let _currentTtsAudio = null;
+
+
+
+async function speakReply(text, onDone = null){{
+
+  stopSpeech();
+
+
+
+  let clean = text.replace(/\*\*(.*?)\*\*/g, '$1')
+
+                  .replace(/\*(.*?)\*/g, '$1')
+
+                  .replace(/[*_#`~\[\]]/g, '')
+
+                  .replace(/https?:\/\/\S+/g, '')
+
+                  .trim();
+
+  if(!clean){{
+
+    if(onDone) onDone();
+
+    return;
+
+  }}
+
+
+
+  let stopBtn = document.getElementById('btn-stop-voice');
+
+  if(stopBtn) stopBtn.style.display = 'inline-block';
+
+
+
+  // Server-side neural TTS (en-GB-RyanNeural — Paul Bettany / Charon persona)
+
+  try{{
+
+    let r = await fetch('/api/tts', {{
+
+      method: 'POST',
+
+      headers: {{'X-Jarvis-Token': token, 'Content-Type': 'application/json'}},
+
+      body: JSON.stringify({{text: clean}})
+
+    }});
+
+    if(r.ok){{
+
+      let d = await r.json();
+
+      if(d.audio){{
+
+        let audio = new Audio('data:audio/mp3;base64,' + d.audio);
+
+        _currentTtsAudio = audio;
+
+        audio.onended = () => {{
+
+          _currentTtsAudio = null;
+
+          if(stopBtn) stopBtn.style.display = 'none';
+
+          if(onDone) onDone();
+
+        }};
+
+        audio.onerror = () => {{
+
+          _currentTtsAudio = null;
+
+          if(stopBtn) stopBtn.style.display = 'none';
+
+          if(onDone) onDone();
+
+        }};
+
+        audio.play();
+
+        return;
+
+      }}
+
+    }}
+
+  }}catch(e){{
+
+    console.warn('Server TTS failed, falling back to browser:', e);
+
+  }}
+
+
+
+  // Fallback: browser speechSynthesis
+
+  if('speechSynthesis' in window){{
+
+    window.speechSynthesis.cancel();
+
+    const utter = new SpeechSynthesisUtterance(clean);
+
+    const voices = window.speechSynthesis.getVoices();
+
+    const hasArabic = /[\u0600-\u06FF]/.test(clean);
+    utter.lang = hasArabic ? 'ar-MA' : 'en-GB';
+    let selectedVoice = voices.find(v => hasArabic
+      ? (v.lang||'').toLowerCase().startsWith('ar')
+      : (v.lang||'').toLowerCase().includes('en-gb'));
+
+    if(!selectedVoice && !hasArabic) selectedVoice = voices.find(v => (v.lang||'').toLowerCase().startsWith('en'));
+
+    if(selectedVoice) utter.voice = selectedVoice;
+
+    utter.rate = 0.92;
+
+    utter.pitch = 0.88;
+
+    utter.volume = 1.0;
+
+    utter.onend = () => {{
+
+      if(stopBtn) stopBtn.style.display = 'none';
+
+      if(onDone) onDone();
+
+    }};
+
+    utter.onerror = () => {{
+
+      if(stopBtn) stopBtn.style.display = 'none';
+
+      if(onDone) onDone();
+
+    }};
+
+    window.speechSynthesis.speak(utter);
+
+  }} else {{
+
+    if(stopBtn) stopBtn.style.display = 'none';
+
+    if(onDone) onDone();
+
+  }}
+
+}}
+
+
+
+function stopSpeech(){{
+
+  if(_currentTtsAudio){{
+
+    try{{ _currentTtsAudio.pause(); _currentTtsAudio.currentTime = 0; }}catch(e){{}}
+
+    _currentTtsAudio = null;
+
+  }}
+
+  if('speechSynthesis' in window){{
+
+    window.speechSynthesis.cancel();
+
+  }}
+
+  let stopBtn = document.getElementById('btn-stop-voice');
+
+  if(stopBtn) stopBtn.style.display = 'none';
+
+}}
+
+if('speechSynthesis' in window){{
+
+  window.speechSynthesis.onvoiceschanged = () => {{
+
+    window.speechSynthesis.getVoices();
+
+  }};
+
+}}
+
+async function status(){{let d=await call('/api/status');if(d)reply(d.status)}}
+
+async function launch(app){{let d=await call('/api/launch',{{app}});if(d)reply(d.message||d.error||'Launched.')}}
+
+async function runAction(act,args={{}}){{
+
+  reply('Executing '+act+'…');
+
+  let d=await call('/api/action',{{action:act,args}});if(d)reply(d.message||d)
+
+}}
+
+function switchExchangeTab(name){{
+  const tabs = ['pc-phone', 'phone-pc', 'settings'];
+  tabs.forEach(t => {{
+    const p = document.getElementById('panel-' + t);
+    const b = document.getElementById('tab-' + t);
+    if(p) p.classList.toggle('active', t === name);
+    if(b) b.classList.toggle('active', t === name);
+  }});
+  if(name === 'settings') loadSettingsPanel();
+}}
+
+let lastPcScreenshot = null;
+
+async function capturePcScreenshot(){{
+
+  reply('Capturing PC screenshot…');
+
+  let d = await call('/api/screenshot');
+
+  if(!d || !d.data_url) return;
+
+  lastPcScreenshot = d;
+
+  document.getElementById('screenshot-preview').innerHTML = '<img alt="PC screenshot" src="'+d.data_url+'" style="max-width:100%;border-radius:10px;border:1px solid #27748b"><div style="margin-top:6px;color:var(--sub);font-size:12px">'+d.filename+'</div>';
+
+  document.getElementById('share-screenshot').style.display = 'inline-block';
+
+  reply('Screenshot received securely on your phone. Review it, then choose Share to WhatsApp.');
+
+}}
+
+async function downloadPcFile(){{
+
+  const input = document.getElementById('file-path');
+
+  const status = document.getElementById('file-status');
+
+  const requested = (input.value || '').trim();
+
+  if(!requested){{ status.textContent = 'Enter a file path first.'; return; }}
+
+  status.textContent = 'Preparing download…';
+
+  try{{
+
+    const r = await fetch('/api/file?path=' + encodeURIComponent(requested), {{headers:{{'X-Jarvis-Token':token}}}});
+
+    if(!r.ok){{ const d = await r.json().catch(()=>({{}})); throw new Error(d.error || 'File could not be downloaded.'); }}
+
+    const blob = await r.blob();
+
+    const disposition = r.headers.get('Content-Disposition') || '';
+
+    const match = disposition.match(/filename="?([^";]+)"?/i);
+
+    const name = match ? match[1] : (requested.split(String.fromCharCode(92)).pop() || 'jarvis-file');
+
+    const link = document.createElement('a'); link.href = URL.createObjectURL(blob); link.download = name; link.click();
+
+    setTimeout(()=>URL.revokeObjectURL(link.href), 1000);
+
+    status.textContent = 'File downloaded to your phone.';
+
+  }}catch(e){{ status.textContent = 'Download failed: ' + e.message; }}
+
+}}
+
+async function searchPcFiles(){{
+
+  const query = (document.getElementById('file-search').value || '').trim();
+
+  const box = document.getElementById('file-results');
+
+  if(!query){{ box.textContent = 'Enter part of a filename first.'; return; }}
+
+  box.textContent = 'Searching…';
+
+  try{{
+
+    const r = await fetch('/api/file-search?q=' + encodeURIComponent(query), {{headers:{{'X-Jarvis-Token':token}}}});
+
+    const d = await r.json();
+
+    if(!r.ok) throw new Error(d.error || 'Search failed.');
+
+    if(!d.files.length){{ box.textContent = 'No matching files found.'; return; }}
+
+    box.innerHTML = d.files.map((item, i) => '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 0;border-bottom:1px solid #1b3354"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+escapeHtml(item.path)+'</span><button class="alt" onclick="downloadPath('+i+')">Download</button></div>').join('');
+
+    window.jarvisFileResults = d.files;
+
+  }}catch(e){{ box.textContent = 'Search failed: ' + e.message; }}
+
+}}
+
+function downloadPath(index){{
+
+  const item = (window.jarvisFileResults || [])[index];
+
+  if(!item) return;
+
+  document.getElementById('file-path').value = item.path;
+
+  downloadPcFile();
+
+}}
+
+async function sendToJarvisInbox(){{
+
+  const note = document.getElementById('inbox-message').value.trim();
+
+  const files = Array.from(document.getElementById('inbox-file').files || []);
+
+  const status = document.getElementById('inbox-status');
+
+  if(!note && !files.length){{ status.textContent = 'Add a note or choose a file first.'; return; }}
+
+  const tooLarge = files.find(file => file.size > 25 * 1024 * 1024);
+
+  if(tooLarge){{ status.textContent = tooLarge.name + ' is larger than the 25 MB limit.'; return; }}
+
+  status.textContent = 'Sending to Jarvis…';
+
+  try{{
+
+    const saved = [];
+
+    for(let i=0; i<files.length; i++){{
+
+      const file = files[i];
+
+      let payload = {{note: i === 0 ? note : ''}};
+
+      const data = await new Promise((resolve,reject)=>{{ const reader=new FileReader(); reader.onload=()=>resolve(String(reader.result).split(',')[1]); reader.onerror=reject; reader.readAsDataURL(file); }});
+
+      payload.file = {{name:file.name, mime:file.type || 'application/octet-stream', data}};
+
+      const r = await fetch('/api/inbox', {{method:'POST',headers:{{'X-Jarvis-Token':token,'Content-Type':'application/json'}},body:JSON.stringify(payload)}});
+
+      const d = await r.json();
+
+      if(!r.ok) throw new Error(d.error || 'Send failed.');
+
+      (d.saved || []).forEach(name => saved.push(name));
+
+      status.textContent = 'Sending file ' + (i + 1) + ' of ' + files.length + '…';
+
+    }}
+
+    if(!files.length){{
+
+      const r = await fetch('/api/inbox', {{method:'POST',headers:{{'X-Jarvis-Token':token,'Content-Type':'application/json'}},body:JSON.stringify({{note}})}});
+
+      const d = await r.json();
+
+      if(!r.ok) throw new Error(d.error || 'Send failed.');
+
+      (d.saved || []).forEach(name => saved.push(name));
+
+    }}
+
+    status.textContent = 'Delivered to Jarvis on the PC: ' + saved.join(', ');
+
+    document.getElementById('inbox-message').value = '';
+
+    document.getElementById('inbox-file').value = '';
+
+  }}catch(e){{ status.textContent = 'Send failed: ' + e.message; }}
+
+}}
+
+async function sharePcScreenshot(){{
+
+  if(!lastPcScreenshot) return;
+
+  const raw = atob(lastPcScreenshot.data_url.split(',')[1]);
+
+  const bytes = new Uint8Array(raw.length); for(let i=0;i<raw.length;i++) bytes[i]=raw.charCodeAt(i);
+
+  const file = new File([bytes], lastPcScreenshot.filename, {{type:'image/png'}});
+
+  if(navigator.share && (!navigator.canShare || navigator.canShare({{files:[file]}}))){{
+
+    try{{ await navigator.share({{title:'Jarvis PC screenshot',files:[file]}}); reply('WhatsApp or another app is ready. Verify the recipient and tap Send manually.'); }}catch(e){{ if(e.name!=='AbortError') reply('Share cancelled or unavailable: '+e); }}
+
+  }} else {{
+
+    const link=document.createElement('a'); link.href=lastPcScreenshot.data_url; link.download=lastPcScreenshot.filename; link.click(); reply('Downloaded the screenshot. Attach it in WhatsApp and tap Send manually.');
+
+  }}
+
+}}
+
+function triggerAlarm(){{
+
+  runAction('send_phone_notification',{{title:'Jarvis Alarm',message:'Wake up / Alert triggered!',is_alarm:true}});
+
+}}
+
+function setTimer(mins){{
+
+  runAction('set_phone_timer',{{minutes:mins,label:'Quick Timer'}});
+
+}}
+
+function searchRiotFriends(){{
+
+  runAction('search_riot_friends',{{friend_name:''}});
+
+}}
+
+function quickWhatsApp(){{
+
+  let name = prompt('Enter friend name or phone number:');
+
+  if(!name) return;
+
+  let msg = prompt('Enter message to send:');
+
+  if(!msg) return;
+
+  runAction('send_whatsapp_message',{{recipient:name,message:msg,auto_send:true}});
+
+}}
+
+function openAnyApp(){{
+
+  let a = prompt('Enter app to open on your phone (e.g. YouTube, TikTok, Maps, Settings):');
+
+  if(!a) return;
+
+  runAction('open_phone_app',{{app_name: a}});
+
+}}
+
+function setNativeAlarm(){{
+
+  let t = prompt('Enter alarm time in HH:MM format (24h, e.g. 07:30):');
+
+  if(!t) return;
+
+  let p = t.split(':');
+
+  if(p.length < 2) return alert('Please enter HH:MM');
+
+  let h = parseInt(p[0]), m = parseInt(p[1]);
+
+  if(isNaN(h) || isNaN(m)) return alert('Invalid time');
+
+  let lbl = prompt('Alarm label:', 'Jarvis Alarm') || 'Jarvis Alarm';
+
+  runAction('set_android_alarm',{{hour: h, minute: m, label: lbl}});
+
+}}
+
+
+
+// -------------------------------------------------------------
+
+// Interactive Phone Call & Full-Duplex Voice Dialogue Engine
+
+// -------------------------------------------------------------
+
+// -------------------------------------------------------------
+
+// Interactive Gemini Live 2.5 Native Audio Call Engine (Charon Voice)
+
+// -------------------------------------------------------------
+
+let currentCall = null;
+
+let callActive = false;
+
+let callStarting = false;
+
+let callStartTime = 0;
+
+let callTimerInterval = null;
+
+let ringtoneAudioCtx = null;
+
+let ringtoneInterval = null;
+
+
+
+// Live WebSocket Audio Pipeline
+
+let liveSocket = null;
+
+let liveAudioCtx = null;
+
+let liveInputProcessor = null;
+
+let liveMicStream = null;
+
+let nextPlayTime = 0;
+
+let isCallMicActive = true;
+
+let isCallSpeakerActive = true;
+
+
+
+function playPhoneRingtone(){{
+
+  stopPhoneRingtone();
+
+  try{{
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+
+    if(!AudioCtx) return;
+
+    ringtoneAudioCtx = new AudioCtx();
+
+    
+
+    function ringCycle(){{
+
+      if(!ringtoneAudioCtx || ringtoneAudioCtx.state === 'closed') return;
+
+      let t = ringtoneAudioCtx.currentTime;
+
+      let o1 = ringtoneAudioCtx.createOscillator();
+
+      let g1 = ringtoneAudioCtx.createGain();
+
+      o1.frequency.value = 440;
+
+      o1.connect(g1);
+
+      g1.connect(ringtoneAudioCtx.destination);
+
+      
+
+      let o2 = ringtoneAudioCtx.createOscillator();
+
+      let g2 = ringtoneAudioCtx.createGain();
+
+      o2.frequency.value = 480;
+
+      o2.connect(g2);
+
+      g2.connect(ringtoneAudioCtx.destination);
+
+      
+
+      g1.gain.setValueAtTime(0.2, t);
+
+      g1.gain.setValueAtTime(0.2, t + 1.8);
+
+      g1.gain.exponentialRampToValueAtTime(0.001, t + 2.0);
+
+      
+
+      g2.gain.setValueAtTime(0.2, t);
+
+      g2.gain.setValueAtTime(0.2, t + 1.8);
+
+      g2.gain.exponentialRampToValueAtTime(0.001, t + 2.0);
+
+      
+
+      o1.start(t);
+
+      o2.start(t);
+
+      o1.stop(t + 2.0);
+
+      o2.stop(t + 2.0);
+
+      
+
+      if(navigator.vibrate) navigator.vibrate([1000, 500, 1000, 500, 1000]);
+
+    }}
+
+    
+
+    ringCycle();
+
+    ringtoneInterval = setInterval(ringCycle, 5000);
+
+  }}catch(e){{
+
+    console.warn('Ringtone error:', e);
+
+  }}
+
+}}
+
+
+
+function stopPhoneRingtone(){{
+
+  if(ringtoneInterval){{
+
+    clearInterval(ringtoneInterval);
+
+    ringtoneInterval = null;
+
+  }}
+
+  if(ringtoneAudioCtx){{
+
+    try{{ ringtoneAudioCtx.close(); }}catch(e){{}}
+
+    ringtoneAudioCtx = null;
+
+  }}
+
+  if(navigator.vibrate) navigator.vibrate(0);
+
+}}
+
+
+
+function showIncomingCall(c){{
+
+  currentCall = c;
+
+  document.getElementById('call-reason').textContent = c.reason || c.message || 'General Inquiry';
+
+  let modal = document.getElementById('incoming-call-overlay');
+
+  modal.style.display = 'flex';
+
+  playPhoneRingtone();
+
+}}
+
+
+
+function declineCall(){{
+
+  stopPhoneRingtone();
+
+  document.getElementById('incoming-call-overlay').style.display = 'none';
+
+  if(currentCall){{
+
+    reply('Declined incoming call from Jarvis regarding: ' + currentCall.reason);
+
+    currentCall = null;
+
+  }}
+
+}}
+
+
+
+function updateCallStatus(text, color = '#00d2ff'){{
+
+  let p = document.getElementById('call-status-pill');
+
+  if(p){{
+
+    p.textContent = text.length > 22 ? text.slice(0, 22) + '…' : text;
+
+    p.style.color = color;
+
+  }}
+
+  let hint = document.getElementById('call-live-hint');
+
+  if(hint){{ hint.textContent = text; hint.style.color = color; }}
+
+}}
+
+
+
+function addCallBubble(speaker, text){{
+
+  let box = document.getElementById('call-transcript');
+
+  if(!box){{
+
+    let hint = document.getElementById('call-live-hint');
+
+    if(hint) hint.textContent = text;
+
+    return;
+
+  }}
+
+  let d = document.createElement('div');
+
+  d.style.padding = '8px 12px';
+
+  d.style.borderRadius = '10px';
+
+  d.style.maxWidth = '85%';
+
+  d.style.lineHeight = '1.35';
+
+  
+
+  if(speaker === 'jarvis'){{
+
+    d.style.background = '#0f2742';
+
+    d.style.color = '#cbe9ff';
+
+    d.style.alignSelf = 'flex-start';
+
+    d.innerHTML = '<strong style="color:var(--accent)">JARVIS:</strong> ' + escapeHtml(text);
+
+  }} else {{
+
+    d.style.background = '#1a3a5f';
+
+    d.style.color = '#fff';
+
+    d.style.alignSelf = 'flex-end';
+
+    d.innerHTML = '<strong style="color:#7ee0ff">SIR:</strong> ' + escapeHtml(text);
+
+  }}
+
+  box.appendChild(d);
+
+  box.scrollTop = box.scrollHeight;
+
+}}
+
+
+
+function escapeHtml(t){{
+
+  return t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+}}
+
+
+
+// ── Native Audio Streaming Pipeline (PCM 16kHz in, PCM 24kHz out) ───
+
+function playPcmChunk(arrayBuffer){{
+
+  if(!isCallSpeakerActive || !liveAudioCtx || liveAudioCtx.state === 'closed') return;
+
+  const pcm16 = new Int16Array(arrayBuffer);
+
+  const sampleRate = 24000;
+
+  const audioBuffer = liveAudioCtx.createBuffer(1, pcm16.length, sampleRate);
+
+  const channelData = audioBuffer.getChannelData(0);
+
+  
+
+  for(let i = 0; i < pcm16.length; i++){{
+
+    channelData[i] = pcm16[i] / 32768.0;
+
+  }}
+
+  
+
+  const source = liveAudioCtx.createBufferSource();
+
+  source.buffer = audioBuffer;
+
+  source.connect(liveAudioCtx.destination);
+
+  
+
+  const currentTime = liveAudioCtx.currentTime;
+
+  if(nextPlayTime < currentTime){{
+
+    nextPlayTime = currentTime;
+
+  }}
+
+  source.start(nextPlayTime);
+
+  nextPlayTime += audioBuffer.duration;
+
+}}
+
+
+
+function downsampleTo16k(input, inputSampleRate){{
+
+  if(inputSampleRate === 16000) return input;
+
+  const ratio = inputSampleRate / 16000;
+
+  const outputLength = Math.round(input.length / ratio);
+
+  const result = new Float32Array(outputLength);
+
+  for(let i = 0; i < outputLength; i++){{
+
+    const originIndex = Math.min(Math.round(i * ratio), input.length - 1);
+
+    result[i] = input[originIndex];
+
+  }}
+
+  return result;
+
+}}
+
+
+
+function floatTo16BitPCM(input){{
+
+  const output = new Int16Array(input.length);
+
+  for(let i = 0; i < input.length; i++){{
+
+    let s = Math.max(-1, Math.min(1, input[i]));
+
+    output[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+
+  }}
+
+  return output.buffer;
+
+}}
+
+
+
+async function startLiveSession(){{
+
+  updateCallStatus('Connecting Live Stream…', '#ffaa00');
+
+  if(!window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1'){{
+
+    updateCallStatus('HTTPS required for microphone', '#ff3366');
+
+    addCallBubble('jarvis', 'The live call needs the HTTPS Tailscale link to access your microphone.');
+
+    return false;
+
+  }}
+
+  
+
+  // 1. Initialize AudioContext
+
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+
+  liveAudioCtx = new AudioCtx();
+
+  if(liveAudioCtx.state === 'suspended'){{
+
+    await liveAudioCtx.resume();
+
+  }}
+
+  nextPlayTime = liveAudioCtx.currentTime;
+
+  
+
+  // 2. Open Mic Stream
+
+  if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){{
+
+    updateCallStatus('Microphone unavailable', '#ff3366');
+
+    addCallBubble('jarvis', 'This browser did not expose microphone access. Open the HTTPS link in Chrome or Edge and allow Microphone for this site.');
+
+    return false;
+
+  }}
+
+  try{{
+
+    liveMicStream = await navigator.mediaDevices.getUserMedia({{
+
+      audio: {{
+
+        channelCount: 1,
+
+        echoCancellation: true,
+
+        noiseSuppression: true,
+
+        autoGainControl: true
+
+      }}
+
+    }});
+
+  }}catch(err){{
+
+    console.error('Mic access error:', err);
+
+    updateCallStatus('Microphone permission denied', '#ff3366');
+
+    addCallBubble('jarvis', 'Microphone access denied. Please allow microphone permissions in your browser settings.');
+
+    return false;
+
+  }}
+
+  
+
+  // 3. Connect to WebSocket Live Bridge
+
+  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+
+  // Route the live bridge through the same HTTPS Tailscale Serve origin.
+
+  // This avoids exposing a separate insecure WebSocket port to mobile browsers.
+
+  const wsUrl = wsProto + '//' + location.host + '/live';
+
+  console.log('Connecting to Live Audio Bridge at:', wsUrl);
+
+  liveSocket = new WebSocket(wsUrl + '?token=' + encodeURIComponent(token));
+
+  liveSocket.binaryType = 'arraybuffer';
+
+  
+
+  liveSocket.onopen = () => {{
+
+    updateCallStatus('Live with Jarvis (Charon)', '#00e676');
+
+    addCallBubble('jarvis', 'Live audio link established, Sir. I am listening.');
+
+    
+
+    // Set up mic capturing node
+
+    const sourceNode = liveAudioCtx.createMediaStreamSource(liveMicStream);
+
+    const bufferSize = 2048;
+
+    liveInputProcessor = liveAudioCtx.createScriptProcessor(bufferSize, 1, 1);
+
+    
+
+    liveInputProcessor.onaudioprocess = (e) => {{
+
+      if(!callActive || !isCallMicActive) return;
+
+      if(!liveSocket || liveSocket.readyState !== WebSocket.OPEN) return;
+
+      
+
+      const inputData = e.inputBuffer.getChannelData(0);
+
+      const resampled = downsampleTo16k(inputData, liveAudioCtx.sampleRate);
+
+      const pcm16Bytes = floatTo16BitPCM(resampled);
+
+      liveSocket.send(pcm16Bytes);
+
+    }};
+
+    
+
+    sourceNode.connect(liveInputProcessor);
+
+    liveInputProcessor.connect(liveAudioCtx.destination);
+
+  }};
+
+  
+
+  liveSocket.onmessage = (event) => {{
+
+    if(event.data instanceof ArrayBuffer){{
+
+      // Incoming raw 24kHz audio from Gemini Live
+
+      playPcmChunk(event.data);
+
+      updateCallStatus('Jarvis Speaking (Charon)…', '#00d2ff');
+
+    }} else {{
+
+      try{{
+
+        let msg = JSON.parse(event.data);
+
+        if(msg.type === 'transcript'){{
+
+          if(msg.speaker === 'sir' && msg.final){{
+
+            addCallBubble('sir', msg.text);
+
+          }} else if(msg.speaker === 'jarvis'){{
+
+            addCallBubble('jarvis', msg.text);
+
+          }}
+
+        }} else if(msg.type === 'interrupted'){{
+
+          // User interrupted Jarvis: cancel scheduled future audio playout
+
+          if(liveAudioCtx){{
+
+            nextPlayTime = liveAudioCtx.currentTime;
+
+          }}
+
+          updateCallStatus('Listening…', '#00e676');
+
+        }} else if(msg.type === 'tool_start'){{
+
+          updateCallStatus('Executing: ' + msg.name + '…', '#ffaa00');
+
+        }} else if(msg.type === 'tool_result'){{
+
+          updateCallStatus(msg.ok ? 'Tool completed' : 'Tool failed', msg.ok ? '#00e676' : '#ff3366');
+
+        }} else if(msg.type === 'error'){{
+
+          updateCallStatus('Live session error', '#ff3366');
+
+          addCallBubble('jarvis', msg.message || 'Gemini Live ended unexpectedly.');
+
+        }}
+
+      }}catch(err){{
+
+        console.warn('WS message error:', err);
+
+      }}
+
+    }}
+
+  }};
+
+  
+
+  liveSocket.onerror = (e) => {{
+
+    console.error('Live socket error:', e);
+
+    updateCallStatus('Connection Error', '#ff3366');
+
+    addCallBubble('jarvis', 'The live audio connection could not be established. Please try Call Jarvis again.');
+
+  }};
+
+  
+
+  liveSocket.onclose = (event) => {{
+
+    if(callActive){{
+
+      updateCallStatus('Disconnected' + (event.reason ? ': ' + event.reason : ''), '#ff8ba7');
+
+    }}
+
+  }};
+
+  return true;
+
+}}
+
+
+
+async function answerCall(){{
+
+  if(callActive || callStarting) return;
+
+  callStarting = true;
+
+  isCallMicActive = true;
+
+  stopPhoneRingtone();
+
+  document.getElementById('incoming-call-overlay').style.display = 'none';
+
+  let activeOverlay = document.getElementById('active-call-overlay');
+
+  activeOverlay.style.display = 'flex';
+
+  
+
+  callActive = true;
+
+  callStartTime = Date.now();
+
+  let transcript = document.getElementById('call-transcript');
+
+  if(transcript) transcript.innerHTML = '';
+
+  
+
+  if(callTimerInterval) clearInterval(callTimerInterval);
+
+  callTimerInterval = setInterval(() => {{
+
+    if(!callActive) return;
+
+    let sec = Math.floor((Date.now() - callStartTime) / 1000);
+
+    let m = String(Math.floor(sec / 60)).padStart(2, '0');
+
+    let s = String(sec % 60).padStart(2, '0');
+
+    document.getElementById('call-timer').textContent = m + ':' + s;
+
+  }}, 1000);
+
+
+
+  const started = await startLiveSession();
+
+  callStarting = false;
+
+  if(!started){{
+
+    // Keep the active-call panel visible so the user can read the failure
+
+    // message and retry/close it instead of seeing a confusing flash.
+
+    callActive = false;
+
+    isCallMicActive = false;
+
+    if(callTimerInterval){{ clearInterval(callTimerInterval); callTimerInterval = null; }}
+
+  }}
+
+}}
+
+
+
+function startOutboundCall(){{
+
+  if(callActive) return;
+
+  currentCall = {{
+
+    reason: 'Live Voice Call with Jarvis',
+
+    opening_line: 'Good day, Sir. J.A.R.V.I.S. online. Live native audio channel active. How may I be of assistance?'
+
+  }};
+
+  answerCall();
+
+}}
+
+
+
+function simulateIncomingCall(){{
+
+  showIncomingCall({{
+
+    reason: 'Meeting Reminder: Design Strategy at 15:00',
+
+    opening_line: 'Pardon the interruption, Sir. Your calendar indicates a strategy meeting in ten minutes. Shall I confirm your attendance and prepare your briefing notes?'
+
+  }});
+
+}}
+
+
+
+function toggleCallMic(){{
+
+  let btn = document.getElementById('btn-call-mic');
+
+  isCallMicActive = !isCallMicActive;
+
+  if(!isCallMicActive){{
+
+    btn.textContent = 'Mic muted';
+
+    btn.style.background = '#5c182b';
+
+    updateCallStatus('Muted', '#ff8ba7');
+
+  }} else {{
+
+    btn.textContent = 'Mic active';
+
+    btn.style.background = '#1b3d5b';
+
+    updateCallStatus('Live with Jarvis (Charon)', '#00e676');
+
+  }}
+
+}}
+
+
+
+function toggleCallSpeaker(){{
+
+  const btn = document.getElementById('btn-call-speaker');
+
+  isCallSpeakerActive = !isCallSpeakerActive;
+
+  if(!isCallSpeakerActive){{
+
+    btn.textContent = 'Speaker muted';
+
+    btn.style.background = '#5c182b';
+
+    updateCallStatus('Speaker muted', '#ff8ba7');
+
+    if(liveAudioCtx) nextPlayTime = liveAudioCtx.currentTime;
+
+  }} else {{
+
+    btn.textContent = 'Speaker on';
+
+    btn.style.background = '#1b3d5b';
+
+    updateCallStatus('Live with Jarvis (Charon)', '#00e676');
+
+  }}
+
+}}
+
+
+
+function toggleCallKeypad(){{
+
+  const panel = document.getElementById('call-keypad');
+
+  if(panel) panel.style.display = panel.style.display === 'none' ? 'block' : 'none';
+
+}}
+
+function pressCallDigit(digit){{
+
+  const display = document.getElementById('call-keypad-display');
+
+  if(display) display.textContent += digit;
+
+}}
+
+function showCallContacts(){{
+
+  updateCallStatus('Jarvis call active', '#62d98b');
+
+  const hint = document.getElementById('call-live-hint');
+
+  if(hint) hint.textContent = 'You are speaking with Jarvis';
+
+}}
+
+
+
+function endCall(){{
+
+  callStarting = false;
+
+  callActive = false;
+
+  isCallMicActive = true;
+
+  isCallSpeakerActive = true;
+
+  stopPhoneRingtone();
+
+  
+
+  if(liveSocket){{
+
+    try{{ liveSocket.close(); }}catch(e){{}}
+
+    liveSocket = null;
+
+  }}
+
+  if(liveInputProcessor){{
+
+    try{{ liveInputProcessor.disconnect(); }}catch(e){{}}
+
+    liveInputProcessor = null;
+
+  }}
+
+  if(liveMicStream){{
+
+    try{{ liveMicStream.getTracks().forEach(t => t.stop()); }}catch(e){{}}
+
+    liveMicStream = null;
+
+  }}
+
+  if(liveAudioCtx){{
+
+    try{{ liveAudioCtx.close(); }}catch(e){{}}
+
+    liveAudioCtx = null;
+
+  }}
+
+  if(callTimerInterval){{
+
+    clearInterval(callTimerInterval);
+
+    callTimerInterval = null;
+
+  }}
+
+  
+
+  document.getElementById('active-call-overlay').style.display = 'none';
+
+  document.getElementById('incoming-call-overlay').style.display = 'none';
+
+  reply('Live session ended with Jarvis.');
+
+  currentCall = null;
+
+}}
+
+
+
+// Real-time Phone Alarm & Siren Engine
+
+function playAlarmChime(){{
+
+  try{{
+
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+
+    const osc = ctx.createOscillator();
+
+    const gain = ctx.createGain();
+
+    osc.connect(gain);
+
+    gain.connect(ctx.destination);
+
+    osc.type = 'sawtooth';
+
+    let now = ctx.currentTime;
+
+    for(let i=0; i<6; i++){{
+
+      osc.frequency.setValueAtTime(800, now + i*0.25);
+
+      osc.frequency.setValueAtTime(1400, now + i*0.25 + 0.12);
+
+    }}
+
+    gain.gain.setValueAtTime(0.4, now);
+
+    gain.gain.exponentialRampToValueAtTime(0.01, now + 1.8);
+
+    osc.start(now);
+
+    osc.stop(now + 1.8);
+
+    if(navigator.vibrate) navigator.vibrate([400, 200, 400, 200, 800]);
+
+  }}catch(e){{}}
+
+}}
+
+
+
+function showAlertBanner(a){{
+
+  let b = document.getElementById('alert-banner');
+
+  b.textContent = (a.is_alarm ? 'ALARM: ' : '') + a.title + ' - ' + a.message;
+
+  b.style.display = 'block';
+
+  setTimeout(()=>{{b.style.display='none';}}, 10000);
+
+}}
+
+
+
+let isPolling = false;
+
+async function pollAlerts(){{
+
+  if(!token || isPolling || document.hidden) return;
+
+  isPolling = true;
+
+  try{{
+
+    let r = await fetch('/api/alerts', {{headers:{{'X-Jarvis-Token':token}}}});
+
+    if(r.ok){{
+
+      let d = await r.json();
+
+      for(let a of d.alerts || []){{
+
+        if(a.type === 'incoming_call'){{
+
+          showIncomingCall(a);
+
+        }} else {{
+
+          showAlertBanner(a);
+
+          if(a.is_alarm) playAlarmChime();
+
+        }}
+
+      }}
+
+    }}
+
+  }}catch(e){{}}
+
+  finally{{
+
+    isPolling = false;
+
+  }}
+
+}}
+
+pollAlerts();
+
+setInterval(pollAlerts, 2500);
+
+let streamTimer = null; let streamHls = null;
+
+async function startPcStream(){{
+
+  await fetch('/api/mobile/stream/settings', {{method:'POST',headers:{{'X-Jarvis-Token':token,'Content-Type':'application/json'}},body:JSON.stringify({{fps:Number(document.getElementById('stream-fps').value),quality:Number(document.getElementById('stream-quality').value),width:1920}})}});
+
+  const r = await fetch('/api/mobile/stream/start', {{method:'POST',headers:{{'X-Jarvis-Token':token}}}});
+
+  if(!r.ok){{ document.getElementById('stream-status').textContent='Unable to start stream'; return; }}
+
+  document.getElementById('stream-start').style.display='none'; document.getElementById('stream-stop').style.display='inline-block';
+
+  document.getElementById('stream-status').textContent='Starting · detecting GPU encoder…';
+
+  try{{ const sr=await fetch('/api/mobile/stream/status',{{headers:{{'X-Jarvis-Token':token}}}}); const st=await sr.json();
+
+    if(st.encoder==='h264_nvenc'){{
+
+      document.getElementById('stream-status').textContent='Live · NVIDIA GPU · FHD 60 FPS';
+
+      const video=document.getElementById('stream-video'); video.style.display='block'; document.getElementById('stream-preview').style.display='none';
+
+      const src='/api/mobile/stream/index.m3u8?token='+encodeURIComponent(token)+'&cb='+Date.now();
+
+      if(video.canPlayType('application/vnd.apple.mpegurl')) video.src=src;
+
+      else if(window.Hls && Hls.isSupported()){{ streamHls=new Hls({{lowLatencyMode:true,maxBufferLength:3}}); streamHls.loadSource(src); streamHls.attachMedia(video); }}
+
+      else document.getElementById('stream-status').textContent='GPU stream ready; this browser needs HLS support';
+
+    }} else document.getElementById('stream-status').textContent='Live · CPU fallback';
+
+  }}catch(e){{ document.getElementById('stream-status').textContent='Live · CPU fallback'; }}
+
+  if(streamTimer) clearInterval(streamTimer); streamTimer=setInterval(refreshPcStream, 1000/Number(document.getElementById('stream-fps').value)); refreshPcStream();
+
+}}
+
+async function stopPcStream(){{
+
+  await fetch('/api/mobile/stream/stop', {{method:'POST',headers:{{'X-Jarvis-Token':token}}}});
+
+  if(streamTimer) clearInterval(streamTimer); streamTimer=null; if(streamHls){{streamHls.destroy();streamHls=null;}} const video=document.getElementById('stream-video'); video.pause(); video.removeAttribute('src'); video.load(); video.style.display='none'; document.getElementById('stream-preview').style.display='flex'; document.getElementById('stream-start').style.display='inline-block'; document.getElementById('stream-stop').style.display='none'; document.getElementById('stream-status').textContent='Stopped · FHD 1920×1080 · up to 60 FPS';
+
+}}
+
+let streamRemoteCheck = setInterval(async()=>{{
+
+  if(document.hidden) return;
+
+  try{{ const r=await fetch('/api/mobile/stream/status',{{headers:{{'X-Jarvis-Token':token}}}}); if(!r.ok) return; const st=await r.json();
+
+    if(st.active && !streamTimer) await startPcStream();
+
+    if(!st.active && streamTimer) await stopPcStream();
+
+  }}catch(e){{}}
+
+}},2500);
+
+async function refreshPcStream(){{
+
+  try{{ const r=await fetch('/api/mobile/stream/frame?cb='+Date.now(),{{headers:{{'X-Jarvis-Token':token}}}}); if(!r.ok) return; const blob=await r.blob(); const url=URL.createObjectURL(blob); const box=document.getElementById('stream-preview'); box.innerHTML=''; const img=document.createElement('img'); img.src=url; img.style.width='100%'; img.style.borderRadius='10px'; box.appendChild(img); setTimeout(()=>URL.revokeObjectURL(url),1000); }}catch(e){{}}
+
+}}
+
+if(rawHash === '#call' || location.hash === '#call'){{
+
+  setTimeout(() => showIncomingCall({{
+
+    reason: 'Live Voice Call with Jarvis',
+
+    opening_line: 'Jarvis is calling. Tap Answer to begin the conversation.'
+
+  }}), 600);
+
+}}
+
+</script></body></html>

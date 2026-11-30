@@ -1,0 +1,36 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <application android:hardwareAccelerated="true" android:theme="@style/Theme.Jarvis" android:label="JARVIS Companion" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:allowBackup="false" android:supportsRtl="true" android:usesCleartextTraffic="true">
+        <activity android:name=".ui.MainActivity" android:exported="true">
+            <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+        </activity>
+        <activity android:name=".ui.IncomingCallActivity" android:exported="false" android:showWhenLocked="true" android:turnScreenOn="true" android:excludeFromRecents="true" />
+        <activity android:name=".ui.AssistantSearchActivity" android:exported="false" android:showWhenLocked="true" android:turnScreenOn="true" />
+        <receiver android:name=".call.CallActionReceiver" android:exported="false" />
+        <receiver android:name=".core.BootReceiver" android:exported="false"><intent-filter><action android:name="android.intent.action.BOOT_COMPLETED" /></intent-filter></receiver>
+        <receiver android:name=".core.ClipboardReceiver" android:exported="true"><intent-filter><action android:name="com.jarvis.companion.SET_CLIPBOARD" /></intent-filter></receiver>
+        <service android:name=".call.CallService" android:exported="false" android:foregroundServiceType="microphone" />
+        <service android:name=".core.BridgeMonitorService" android:exported="false" android:foregroundServiceType="dataSync" />
+        <service android:name=".core.PhoneStreamService" android:exported="false" android:foregroundServiceType="mediaProjection" />
+        <service android:name=".core.AssistantWakeService" android:exported="false" android:foregroundServiceType="microphone" />
+        <service
+            android:name=".ui.JarvisQuickTileService"
+            android:icon="@drawable/ic_qs_jarvis_mic"
+            android:label="JARVIS"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

@@ -1,0 +1,56 @@
+===============================================================================
+                     STEP 5: TROUBLESHOOTING & FAQ
+===============================================================================
+
+Common issues and quick solutions to keep JARVIS running smoothly.
+
+-------------------------------------------------------------------------------
+1. "PC BRIDGE UNAVAILABLE" OR "DASHBOARD WON'T LOAD"
+-------------------------------------------------------------------------------
+* Solution:
+  1. Make sure "start_jarvis.bat" was executed.
+  2. Check if port 8765 is blocked by a local firewall or antivirus.
+  3. Verify that your ".env" file exists and has a valid "GEMINI_API_KEY".
+  4. Run "stop_jarvis.bat" and then run "start_jarvis.bat" again to restart cleanly.
+
+-------------------------------------------------------------------------------
+2. "MICROPHONE IS NOT PICKING UP MY VOICE"
+-------------------------------------------------------------------------------
+* Solution:
+  1. In Windows Settings -> Sound -> Input, ensure your desired microphone is set 
+     as Default Device and test its input volume.
+  2. In your ".env" file, increase the input gain:
+     JARVIS_INPUT_GAIN=5 (or 6, 7)
+  3. Lower the voice sensitivity threshold in ".env" if you speak softly:
+     JARVIS_SPEECH_RMS_THRESHOLD=500
+  4. Make sure the microphone is not muted in the dashboard (Click "Mute/Unmute Mic").
+
+-------------------------------------------------------------------------------
+3. "GEMINI API RATE LIMIT OR QUOTA REACHED"
+-------------------------------------------------------------------------------
+* Solution:
+  Google AI Studio free tier gives generous quota. However, if you reach the 
+  requests per minute limit:
+  1. You can create a second free API key at https://aistudio.google.com/app/apikey.
+  2. In your ".env" file, use multi-key failover:
+     GEMINI_API_KEYS=key1,key2,key3
+  JARVIS will automatically rotate between keys with zero downtime!
+
+-------------------------------------------------------------------------------
+4. "PHONE APP CANNOT CONNECT TO PC"
+-------------------------------------------------------------------------------
+* Solution:
+  1. Both PC and phone must be on the SAME Wi-Fi network.
+  2. On Windows, check your network profile: set your Wi-Fi network to "Private" 
+     instead of "Public" so Windows allows local connections on port 8765.
+  3. Make sure the token entered in the phone app matches "JARVIS_PHONE_TOKEN" in .env.
+
+-------------------------------------------------------------------------------
+5. "WHERE ARE MY FILES, SCREENSHOTS & CHATS STORED?"
+-------------------------------------------------------------------------------
+* All runtime logs, task ledgers, and database records are kept strictly local:
+  - Task and event history: work/jarvis-tasks.json
+  - Captured screenshots and research reports: outputs/
+  - Conversation context: work/jarvis-context.sqlite3
+  Nothing is ever uploaded to third-party tracking servers.
+===============================================================================

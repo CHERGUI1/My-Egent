@@ -1,0 +1,49 @@
+===============================================================================
+                     STEP 6: TAILSCALE SETUP & REMOTE HUD
+===============================================================================
+
+Tailscale allows you to securely access your JARVIS Command Centre, talk to 
+JARVIS from your phone, and stream your phone's screen from ANYWHERE in the world 
+(even over 4G/5G mobile data) without opening ports or exposing anything to the 
+public internet.
+
+-------------------------------------------------------------------------------
+1. HOW IT WORKS
+-------------------------------------------------------------------------------
+Tailscale creates an encrypted peer-to-peer wireguard mesh network between your 
+devices. Your PC and Phone get secure internal IP addresses (starting with 100.x.y.z) 
+that only you can access.
+
+-------------------------------------------------------------------------------
+2. QUICK SETUP (LESS THAN 3 MINUTES)
+-------------------------------------------------------------------------------
+Step A: Install on your PC
+1. Download Tailscale on your Windows PC: https://tailscale.com/download/windows
+2. Log in with your Google, GitHub, or Microsoft account.
+3. Tailscale will assign your PC an internal IP address (e.g. 100.85.120.45).
+
+Step B: Install on your Android Phone
+1. Install Tailscale from the Google Play Store on your phone.
+2. Sign in with the EXACT SAME account you used on your PC.
+3. Turn the Tailscale switch ON.
+
+Step C: Configure JARVIS to listen on Tailscale
+1. Open your ".env" file in Notepad.
+2. Find the line:
+   # JARVIS_PHONE_BIND=100.x.y.z
+3. Uncomment it (remove the "#") and replace it with your PC's Tailscale IP:
+   JARVIS_PHONE_BIND=100.85.120.45
+   (Or use 0.0.0.0 to listen on both local Wi-Fi and Tailscale simultaneously)
+4. Save the file and restart JARVIS via start_jarvis.bat.
+
+-------------------------------------------------------------------------------
+3. CONNECTING FROM YOUR PHONE FROM ANYWHERE
+-------------------------------------------------------------------------------
+* In the JARVIS Android Companion App:
+  Bridge URL: http://100.85.120.45:8765
+  Token: (Your JARVIS_PHONE_TOKEN from .env)
+  Tap "Connect" -> You are now securely connected from anywhere in the world!
+
+* In any Mobile Web Browser:
+  http://100.85.120.45:8765/desktop?token=YOUR_TOKEN
+===============================================================================

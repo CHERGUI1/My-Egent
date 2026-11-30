@@ -1,0 +1,3521 @@
+"""Local tool declarations and modular facade for Jarvis.
+
+Refactored from monolithic 6,200+ line tools.py into domain-specific modules:
+- tools_system.py : Hardware specs, audio volume, app discovery, steam games, window detection
+- tools_vision.py : Screenshots, vision OCR, screen analysis, phone translation
+- tools_web.py    : Web searches, weather, pricing, GitHub, system commands, deep reasoning
+- tools_files.py  : Approved paths, safe files, code editing, git workspaces, memory
+- tools_social.py : WhatsApp, Discord, Instagram, contacts, phone alerts & companion calls
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import os
+import secrets
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+
+import android_manager
+import app_navigator
+import discord_service
+import whatsapp_manager
+from config import (
+    BROWSER_PATH,
+    FILE_ROOTS,
+    MODEL_ROLE_FAST_TOOLS,
+    MODEL_ROLE_PRO,
+    MODEL_ROLE_VISION,
+    PHONE_TOKEN,
+    get_api_keys as get_config_api_keys,
+)
+
+load_dotenv()
+
+# Re-export all symbols from domain modules for complete backward-compatibility
+from tools_system import (
+    APPLICATIONS,
+    PACKAGED_APPLICATIONS,
+    adjust_system_volume,
+    close_application,
+    get_active_window,
+    get_current_time,
+    get_system_specs,
+    get_system_status,
+    launch_application,
+    launch_discovered_app,
+    launch_steam_game,
+    list_available_apps,
+    media_control,
+    mute_system_volume,
+    refresh_shortcut_index,
+    search_installed_apps,
+    search_steam_games,
+    _build_application_index,
+    _preferred_browser,
+    _start_menu_roots,
+    _steam_games,
+    _steam_library_roots,
+)
+
+from tools_vision import (
+    SCREENSHOTS_DIR,
+    analyze_screen,
+    inspect_screen_selection_or_cursor,
+    take_screenshot,
+    translate_phone_screen,
+)
+
+from tools_web import (
+    _github_command,
+    _public_search_results,
+    check_product_price,
+    deep_reasoning,
+    get_background_command_status,
+    get_weather,
+    github_repo,
+    github_search,
+    open_url,
+    run_allowed_command,
+    run_background_command,
+    save_research_report,
+    search_web,
+)
+
+from tools_files import (
+    DEFAULT_FILE_ROOT,
+    EXCLUDED_DIRECTORIES,
+    EXCLUDED_FILENAMES,
+    MAX_FILE_BYTES,
+    MAX_RESULTS,
+    PROJECT_ROOT,
+    WORK_DIR,
+    _approved_roots,
+    _iter_safe_files,
+    _resolve_approved_path,
+    _safe_text_file,
+    apply_code_edit,
+    check_phone_inbox,
+    diagnose_project,
+    get_stored_memories,
+    list_files,
+    manage_file,
+    open_file,
+    prepare_attachment,
+    prepare_project_change,
+    prepare_self_update,
+    read_text_file,
+    recall_memory,
+    remember_fact,
+    remove_memory,
+)
+
+from tools_social import (
+    ALERTS_FILE,
+    CONTACTS_FILE,
+    NTFY_TOPIC,
+    _VALORANT_WATCHER,
+    _ValorantStateWatcher,
+    _normalize_phone_number,
+    _read_contacts,
+    _send_whatsapp_via_android,
+    _write_contacts,
+    call_user,
+    check_discord_messages,
+    draft_social_post,
+    get_clipboard_text,
+    get_discord_status,
+    get_selected_text,
+    list_contacts,
+    list_discord_channels,
+    save_contact,
+    scan_social_inboxes,
+    schedule_daily_social_scan,
+    schedule_phone_call,
+    search_riot_friends,
+    send_discord_message,
+    send_phone_chat_attachment,
+    send_phone_chat_message,
+    send_phone_notification,
+    send_whatsapp_message,
+    set_clipboard_text,
+    set_phone_timer,
+    speak_discord_voice_channel,
+    start_discord_live_voice,
+    stop_discord_live_voice,
+    valorant_tactical_copilot,
+    valorant_is_running,
+)
+
+AUDIT_LOG = WORK_DIR / "jarvis-audit.jsonl"
+PERMISSION_AUDIT_LOG = WORK_DIR / "jarvis-permissions.jsonl"
+PENDING_CONFIRMATIONS_FILE = WORK_DIR / "pending_confirmations.json"
+RESEARCH_REPORTS_DIR = DEFAULT_FILE_ROOT / "outputs"
+
+TOOL_DECLARATIONS = [
+
+    {
+
+        "function_declarations": [
+
+            {"name": "get_current_time", "description": "Get the local date and time."},
+
+            {"name": "get_system_specs", "description": "Get basic local machine specifications."},
+
+            {
+
+                "name": "get_system_status",
+
+                "description": "Get a concise read-only view of CPU, memory, disk, battery, and top CPU processes.",
+
+            },
+
+            {
+
+                "name": "get_jarvis_diagnostics",
+
+                "description": "Show recent Jarvis tool activity, failures, latency, and audio/session health. Read-only.",
+
+            },
+
+            {
+
+                "name": "search_web",
+
+                "description": "Search the web for real-time information, news, game updates, facts, and answers.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {"query": {"type": "STRING", "description": "The search query to look up on the web."}},
+
+                    "required": ["query"],
+
+                },
+
+            },
+
+            {
+
+                "name": "github_search",
+
+                "description": "Search GitHub repositories, issues, pull requests, or code using the user's authenticated GitHub account. Read-only.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "query": {"type": "STRING", "description": "GitHub search terms."},
+
+                        "kind": {"type": "STRING", "enum": ["repos", "issues", "prs", "code"], "description": "What to search."},
+
+                        "limit": {"type": "INTEGER", "description": "Maximum results, capped at 20."},
+
+                    },
+
+                    "required": ["query"],
+
+                },
+
+            },
+
+            {
+
+                "name": "github_repo",
+
+                "description": "Read details, files, issues, or pull requests from a GitHub repository. Read-only.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "repository": {"type": "STRING", "description": "Repository in owner/name format."},
+
+                        "action": {"type": "STRING", "enum": ["details", "issues", "pulls", "files"], "description": "Read-only repository action."},
+
+                        "path": {"type": "STRING", "description": "Optional file path for the files action."},
+
+                    },
+
+                    "required": ["repository"],
+
+                },
+
+            },
+
+            {
+
+                "name": "get_weather",
+
+                "description": "Get real-time weather, temperature, and wind speed for any city in the world.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {"city": {"type": "STRING", "description": "City name, e.g. Casablanca, Paris, New York."}},
+
+                    "required": ["city"],
+
+                },
+
+            },
+
+            {
+
+                "name": "check_product_price",
+
+                "description": "Check current prices, available discounts, stock, and hardware specs for any product in a specific store.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "product": {"type": "STRING", "description": "Product name (e.g. 'RTX 4070', 'iPhone 16 Pro', 'Logitech G Pro X')."},
+
+                        "store": {"type": "STRING", "description": "Target store or website (e.g. 'Amazon', 'BestBuy', 'Electroplanet', 'Marjane')."},
+
+                        "specs": {"type": "STRING", "description": "Desired hardware specifications or variant (e.g. '12GB VRAM', '256GB', 'Wireless')."},
+
+                    },
+
+                    "required": ["product"],
+
+                },
+
+            },
+
+            {
+
+                "name": "send_whatsapp_message",
+
+                "description": "Send a WhatsApp text or attach one file to a friend by name or phone number. When attachment_path is provided, send the file itself and do not fall back to text-only.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "recipient": {"type": "STRING", "description": "Friend's name (e.g. 'Hamza') or phone number with country code (e.g. '+1234...')."},
+
+                        "message": {"type": "STRING", "description": "The text message to send."},
+
+                        "phone_number": {"type": "STRING", "description": "Optional phone number if known."},
+
+                        "auto_send": {"type": "BOOLEAN", "description": "Whether to automatically send the message (default: True)."},
+
+                        "attachment_path": {"type": "STRING", "description": "Optional exact local path to a file under an approved Jarvis folder. The file is uploaded to WhatsApp with the message as caption."},
+
+                    },
+
+                    "required": ["recipient", "message"],
+
+                },
+
+            },
+
+            {
+
+                "name": "save_contact",
+
+                "description": "Save or update a friend's phone number in Jarvis's address book for fast WhatsApp messaging.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "name": {"type": "STRING", "description": "Friend's name (e.g. 'Hamza', 'Aymane', 'Mom')."},
+
+                        "phone_number": {"type": "STRING", "description": "Phone number with country code (e.g. '+1234567890')."},
+
+                    },
+
+                    "required": ["name", "phone_number"],
+
+                },
+
+            },
+
+            {
+
+                "name": "list_contacts",
+
+                "description": "List all saved friends and phone numbers in Jarvis's address book.",
+
+            },
+
+            {
+
+                "name": "check_whatsapp_notifications",
+
+                "description": "Check for new or unread WhatsApp messages and notifications on your phone. Returns who messaged and message previews.",
+
+            },
+
+            {
+
+                "name": "read_whatsapp_chat",
+
+                "description": "Read recent conversation messages from a WhatsApp chat with a contact (e.g. 'Hamza' or 'Dad') on your phone. Summarizes recent exchanges.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "contact": {"type": "STRING", "description": "Friend or contact name (e.g. 'Hamza', 'Dad') or phone number."},
+
+                        "max_messages": {"type": "INTEGER", "description": "Maximum number of recent messages to read (default: 10)."},
+
+                    },
+
+                    "required": ["contact"],
+
+                },
+
+            },
+
+            {
+
+                "name": "open_whatsapp_chat",
+
+                "description": "Open the WhatsApp chat screen on your phone for a specific contact without sending any message.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "contact": {"type": "STRING", "description": "Friend or contact name (e.g. 'Hamza', 'Dad') or phone number."},
+
+                    },
+
+                    "required": ["contact"],
+
+                },
+
+            },
+
+            {
+
+                "name": "play_whatsapp_voice_note",
+
+                "description": "Play a received WhatsApp voice note directly into Sir's headset using ffplay. Can specify contact name or plays the latest.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "contact": {"type": "STRING", "description": "Optional contact name (e.g. 'Hamza') or leave empty for the latest voice note received."},
+
+                    },
+
+                },
+
+            },
+
+            {
+
+                "name": "transcribe_whatsapp_voice_note",
+
+                "description": "Transcribe and summarize a received WhatsApp voice note into text. Understands Darija, French, Arabic, and English.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "contact": {"type": "STRING", "description": "Optional contact name (e.g. 'Hamza') or leave empty for the latest voice note received."},
+
+                    },
+
+                },
+
+            },
+
+            {
+
+                "name": "stop_whatsapp_voice_note",
+
+                "description": "Stop playback of the currently playing WhatsApp voice note in Sir's headset.",
+
+            },
+
+            {
+
+                "name": "delete_whatsapp_voice_note",
+
+                "description": "Delete downloaded WhatsApp voice note(s) from disk to free up space. Can delete a specific contact's voice note, the latest, or all.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "contact": {"type": "STRING", "description": "Optional contact name (e.g. 'Hamza') or empty for the latest."},
+
+                        "delete_all": {"type": "BOOLEAN", "description": "Set to true to delete all downloaded voice notes."},
+
+                    },
+
+                },
+
+            },
+
+            {
+
+                "name": "send_whatsapp_voice_note",
+
+                "description": "Synthesize and send an authentic WhatsApp PTT voice note (audio message with waveform) to a contact or phone number.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "contact": {"type": "STRING", "description": "Contact name (e.g. 'Hamza') or phone number with country code."},
+
+                        "text": {"type": "STRING", "description": "The exact message you want Jarvis to speak in the voice note."},
+
+                        "voice": {"type": "STRING", "description": "Optional voice identifier (e.g. 'en-GB-RyanNeural', 'ar-MA-JamalNeural', 'fr-FR-HenriNeural'). Auto-detected if omitted."},
+
+                    },
+
+                    "required": ["contact", "text"],
+
+                },
+
+            },
+
+            {
+
+                "name": "manage_whatsapp_vip",
+
+                "description": "Add or remove a contact from the WhatsApp VIP alerts list for immediate prioritized notifications.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "contact": {"type": "STRING", "description": "Contact name or phone number."},
+
+                        "action": {"type": "STRING", "description": "'add' to add to VIPs, or 'remove' to remove from VIPs."},
+
+                    },
+
+                    "required": ["contact"],
+
+                },
+
+            },
+
+            {
+
+                "name": "send_discord_message",
+
+                "description": "Send a text message or image/file to a Discord server channel or user DM. Target may be a channel name, Server/#channel, or numeric ID. Default server is 'khass smiya'. Leave blank for the default server channel.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "target": {"type": "STRING", "description": "Discord channel or user target, e.g. 'annonces', 'Salle de réunion', or 'khass smiya/annonces'. Default server is khass smiya."},
+
+                        "message": {"type": "STRING", "description": "The message text to send to Discord."},
+                        "attachment_path": {"type": "STRING", "description": "Optional exact local path to one image/file to attach."},
+
+                    },
+
+                    "required": ["message"],
+
+                },
+
+            },
+
+            {
+
+                "name": "list_discord_channels",
+
+                "description": "List the connected bot's Discord servers and channels. Default server is khass smiya.",
+
+                "parameters": {"type": "OBJECT", "properties": {}},
+
+            },
+
+            {
+                "name": "get_discord_server_overview",
+                "description": "Read the configured Discord server structure: text and voice channels, categories, and custom roles. Read-only; does not change the server.",
+                "parameters": {"type": "OBJECT", "properties": {}},
+            },
+
+            {
+                "name": "search_discord_messages",
+                "description": "Search recent messages in readable text channels of the configured Discord server. Scans at most the newest 100 messages in each of up to 15 channels. Use when asked to find a Discord message; return channel, author, time, and link. This is read-only.",
+                "parameters": {"type": "OBJECT", "properties": {
+                    "query": {"type": "STRING", "description": "Word or phrase to find in message text."},
+                    "channel": {"type": "STRING", "description": "Optional channel name or exact channel ID."},
+                    "author": {"type": "STRING", "description": "Optional author name filter."},
+                    "limit": {"type": "INTEGER", "description": "Maximum results, 1 to 10 (default 10)."},
+                }, "required": ["query"]},
+            },
+
+            {
+                "name": "list_discord_voice_channels",
+                "description": "List voice channels only in the configured Discord server and return their exact count. Use this for questions such as how many voice channels exist or what they are called. Do not infer this from the text-channel list.",
+                "parameters": {"type": "OBJECT", "properties": {"server": {"type": "STRING", "description": "Optional server name. Leave blank for the configured default server."}}},
+            },
+
+            {
+                "name": "speak_discord_voice_channel",
+                "description": "VOICE ONLY (not a text post): when the user says join, enter, speak, say aloud, or voice in Discord, use this tool. Join one Discord voice channel, speak one British-style TTS message aloud, then disconnect. Default server is 'khass smiya', default voice channel is 'Salle de réunion'.",
+                "parameters": {"type": "OBJECT", "properties": {"channel": {"type": "STRING", "description": "Voice channel name, e.g. 'Salle de réunion', or 'khass smiya/Salle de réunion'. Leave empty to use the default voice channel."}, "message": {"type": "STRING", "description": "The exact sentence to speak."}, "voice": {"type": "STRING", "description": "Optional Edge TTS voice; default en-GB-RyanNeural."}}, "required": ["channel", "message"]},
+            },
+
+            {
+                "name": "start_discord_live_voice",
+                "description": "Join a Discord voice channel and keep listening for spoken questions, answering each one aloud with Jarvis until stop_discord_live_voice is called. Default server is 'khass smiya' (default channel 'Salle de réunion').",
+                "parameters": {"type": "OBJECT", "properties": {"server_and_channel": {"type": "STRING", "description": "Voice channel name, e.g. 'Salle de réunion', or 'khass smiya/Salle de réunion'. Leave empty to use default."}, "voice": {"type": "STRING", "description": "Optional Edge TTS voice; default en-GB-RyanNeural."}}, "required": ["server_and_channel"]},
+            },
+            {
+                "name": "stop_discord_live_voice",
+                "description": "Leave Jarvis's active Discord live voice session.",
+                "parameters": {"type": "OBJECT", "properties": {"server_and_channel": {"type": "STRING", "description": "Optional server/channel to stop. Default is current active session."}}},
+            },
+
+            {
+                "name": "check_discord_messages",
+
+                "description": "Check recent Discord incoming messages, mentions, or DMs.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "limit": {"type": "INTEGER", "description": "Maximum number of messages to check (default: 10)."},
+
+                    },
+
+                },
+
+            },
+
+            {
+
+                "name": "get_discord_status",
+
+                "description": "Get the connection and login status of the Jarvis Discord bot.",
+
+            },
+
+            {
+
+                "name": "search_riot_friends",
+
+                "description": "Search your Riot Games / Valorant friend list for a friend, or inspect who is online.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "friend_name": {"type": "STRING", "description": "Friend's Riot name or tag to search for, or leave blank to list all online friends."},
+
+                    },
+
+                },
+
+            },
+
+            {
+                "name": "get_clipboard_text",
+                "description": "Read the current plain-text Windows clipboard. Read-only; returns at most 8,000 characters so Jarvis can relay or analyse exactly what is copied.",
+                "parameters": {"type": "OBJECT", "properties": {}},
+            },
+            {
+                "name": "set_clipboard_text",
+                "description": "Write or copy text directly to the Windows PC clipboard.",
+                "parameters": {"type": "OBJECT", "properties": {"text": {"type": "STRING", "description": "Text to set onto PC clipboard."}}, "required": ["text"]},
+            },
+            {
+                "name": "get_selected_text",
+                "description": "Extract highlighted or selected text from the active screen/window (e.g. mouse-selected or highlighted text).",
+                "parameters": {"type": "OBJECT", "properties": {}},
+            },
+            {
+                "name": "send_phone_chat_message",
+                "description": "Send a text message from Jarvis into the user's private phone Chat conversation.",
+                "parameters": {"type": "OBJECT", "properties": {"message": {"type": "STRING", "description": "Text to place in the phone chat."}}, "required": ["message"]},
+            },
+            {
+                "name": "send_phone_chat_attachment",
+                "description": "Send one approved local photo, image, video, PDF, document, or other file into the user's private phone Chat conversation. Requires one confirmation before the file is copied to the private transfer queue.",
+                "parameters": {"type": "OBJECT", "properties": {"path": {"type": "STRING", "description": "Exact local path to the approved file."}, "caption": {"type": "STRING", "description": "Optional caption to show with the attachment."}}, "required": ["path"]},
+            },
+            {
+                "name": "send_phone_notification",
+
+                "description": "Send an instant push notification or loud alarm chime to the user's phone.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "title": {"type": "STRING", "description": "Notification title (e.g. 'Jarvis Alert', 'Reminder')."},
+
+                        "message": {"type": "STRING", "description": "The notification text to display on the phone."},
+
+                        "is_alarm": {"type": "BOOLEAN", "description": "If True, rings as an audible loud alarm and vibrates the phone."},
+
+                    },
+
+                    "required": ["title", "message"],
+
+                },
+
+            },
+
+            {
+
+                "name": "set_phone_timer",
+
+                "description": "Set a countdown timer/alarm that will ring on the user's phone after N minutes.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "minutes": {"type": "NUMBER", "description": "Duration in minutes before the alarm goes off."},
+
+                        "label": {"type": "STRING", "description": "What the alarm is for (e.g. 'Game break', 'Pizza in oven')."},
+
+                    },
+
+                    "required": ["minutes"],
+
+                },
+
+            },
+
+            {
+
+                "name": "call_user",
+
+                "description": "Call the user directly on their phone. Rings their phone with ringtone and vibration, pops up an incoming call screen, and starts a real-time hands-free voice conversation to discuss meetings, appointments, urgent alerts, or decisions.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "reason": {"type": "STRING", "description": "The topic or purpose of the phone call (e.g. 'Upcoming 3:00 PM Meeting with Alex', 'Critical Server Alert', 'Daily Schedule Briefing')."},
+
+                        "opening_line": {"type": "STRING", "description": "What Jarvis will say verbally as soon as the user answers the call (e.g. 'Good afternoon, Sir. You have a scheduled meeting with the marketing team in ten minutes. Shall I confirm your attendance?')."},
+
+                        "urgent": {"type": "BOOLEAN", "description": "Whether this call is high priority (default: True)."},
+
+                    },
+
+                    "required": ["reason"],
+
+                },
+
+            },
+
+            {
+
+                "name": "schedule_phone_call",
+
+                "description": "Schedule a voice phone call from Jarvis to the user after a delay in minutes or at a specific time (e.g. to wake them up, prepare for a meeting, or check on a task).",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "delay_minutes": {"type": "NUMBER", "description": "Minutes from now when Jarvis should call the user's phone."},
+
+                        "reason": {"type": "STRING", "description": "The reason for the call."},
+
+                        "opening_line": {"type": "STRING", "description": "What Jarvis should say when the user picks up."},
+
+                    },
+
+                    "required": ["delay_minutes", "reason"],
+
+                },
+
+            },
+
+            {
+
+                "name": "open_phone_app",
+
+                "description": "Remotely open any app on your Android phone hands-free (e.g. YouTube, WhatsApp, Spotify, Camera, Settings, Maps, TikTok, Instagram, Discord, Clock, or custom app).",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "app_name": {"type": "STRING", "description": "The name of the app to launch on the phone."},
+
+                    },
+
+                    "required": ["app_name"],
+
+                },
+
+            },
+
+            {
+
+                "name": "set_android_alarm",
+
+                "description": "Set a native hardware alarm on the Android phone's Clock app for a specific time.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "hour": {"type": "INTEGER", "description": "Hour in 24-hour format (0-23)."},
+
+                        "minute": {"type": "INTEGER", "description": "Minute (0-59)."},
+
+                        "label": {"type": "STRING", "description": "Alarm label or reminder title."},
+
+                    },
+
+                    "required": ["hour", "minute"],
+
+                },
+
+            },
+
+            {
+
+                "name": "control_phone",
+
+                "description": "Control Android phone navigation or hardware buttons hands-free. Actions: 'wake', 'lock', 'home', 'back', 'volume_up', 'volume_down'.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "action": {"type": "STRING", "description": "Action: 'wake', 'lock', 'home', 'back', 'volume_up', or 'volume_down'."},
+
+                    },
+
+                    "required": ["action"],
+
+                },
+
+            },
+
+            {
+
+                "name": "get_phone_status",
+
+                "description": "Check if the Android smartphone is connected and ready for hands-free control via Wireless Debugging / ADB.",
+
+            },
+
+            {
+
+                "name": "connect_phone",
+
+                "description": "Connect to an Android phone over Wi-Fi Wireless Debugging using its IP address and port.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "ip_address": {"type": "STRING", "description": "Phone's local Wi-Fi IP address (e.g. '192.168.1.50')."},
+
+                        "port": {"type": "INTEGER", "description": "Wireless debugging port (default: 5555, or the port shown under Developer Options)."},
+
+                    },
+
+                    "required": ["ip_address"],
+
+                },
+
+            },
+
+            {
+
+                "name": "pair_phone",
+
+                "description": "Pair with an Android phone using Android 11+ Wireless Debugging pairing code.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "ip_address": {"type": "STRING", "description": "IP address shown in 'Pair device with pairing code'."},
+
+                        "port": {"type": "INTEGER", "description": "Port shown in 'Pair device with pairing code'."},
+
+                        "pairing_code": {"type": "STRING", "description": "The 6-digit pairing code shown on your phone screen."},
+
+                    },
+
+                    "required": ["ip_address", "port", "pairing_code"],
+
+                },
+
+            },
+
+            {
+
+                "name": "take_phone_screenshot",
+
+                "description": "Take a screenshot of the connected Android phone's screen and save it to project outputs.",
+
+            },
+
+            {
+
+                "name": "setup_phone_usb_wireless",
+
+                "description": "Automatically configure an Android phone connected via USB cable for permanent wireless control over Wi-Fi on port 5555 without pairing codes.",
+
+            },
+
+            {
+
+                "name": "phone_read_screen",
+
+                "description": "Read all visible text, buttons, and clickable UI elements currently displayed on the Android phone screen. Call this to see what is on the phone screen.",
+
+            },
+
+            {
+
+                "name": "translate_phone_screen",
+
+                "description": "Read visible or highlighted text from the connected Android phone screen (including Instagram comments) and translate it aloud to the requested language. This is read-only and does not interact with the app.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "target_language": {"type": "STRING", "description": "Language to translate into, such as English, French, or Arabic."},
+
+                        "request": {"type": "STRING", "description": "What to translate and where it appears, for example 'the blue highlighted Instagram comment' or 'the comment under the current post'."},
+
+                    },
+
+                    "required": ["target_language"],
+
+                },
+
+            },
+
+            {
+
+                "name": "phone_tap",
+
+                "description": "Tap any button, icon, or text on the phone screen by its visible name (e.g. 'Search', 'Play', 'Subscribe', contact name, etc.) or by (x, y) coordinates.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "target": {"type": "STRING", "description": "Name or text of the button/icon/element to tap (e.g. 'Search', 'Send', 'Settings', 'Like', video title)."},
+
+                        "x": {"type": "INTEGER", "description": "Optional X coordinate on screen."},
+
+                        "y": {"type": "INTEGER", "description": "Optional Y coordinate on screen."},
+
+                    },
+
+                },
+
+            },
+
+            {
+
+                "name": "phone_type",
+
+                "description": "Type text into the currently active or focused input box on the phone screen (e.g. for searching or chatting).",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "text": {"type": "STRING", "description": "Text to type on the phone."},
+
+                        "clear_first": {"type": "BOOLEAN", "description": "Whether to clear existing text first."},
+
+                        "press_enter": {"type": "BOOLEAN", "description": "Whether to press enter after typing (submits search)."},
+
+                    },
+
+                    "required": ["text"],
+
+                },
+
+            },
+
+            {
+
+                "name": "phone_scroll",
+
+                "description": "Scroll or swipe the phone screen up, down, left, or right (e.g. to browse feeds, shorts, reels, or chats).",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "direction": {"type": "STRING", "description": "Direction to scroll: 'down', 'up', 'left', or 'right'."},
+
+                        "distance": {"type": "STRING", "description": "Scroll distance: 'small', 'medium', or 'large'."},
+
+                    },
+
+                    "required": ["direction"],
+
+                },
+
+            },
+
+            {
+
+                "name": "discord_control",
+
+                "description": "Control Discord desktop client: toggle microphone mute, toggle deafen, focus window, or send messages to a chat/channel.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "action": {"type": "STRING", "description": "Action: 'mute', 'deafen', 'focus', or 'send_message'."},
+
+                        "message": {"type": "STRING", "description": "Text message to send if action is 'send_message'."},
+
+                    },
+
+                    "required": ["action"],
+
+                },
+
+            },
+
+            {
+
+                "name": "steam_control",
+
+                "description": "Control Steam gaming client: launch games, view friends list, browse store, search games, or check download queue.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "action": {"type": "STRING", "description": "Action: 'launch', 'friends', 'store', 'downloads', or 'search'."},
+
+                        "query": {"type": "STRING", "description": "Game name, search keyword, or Steam AppID."},
+
+                    },
+
+                    "required": ["action"],
+
+                },
+
+            },
+
+            {
+
+                "name": "browser_control",
+
+                "description": "Control one persistent visible JARVIS browser session. For any website or browser request, use this tool instead of launching Chrome separately. Actions include ensure (reuse current session/tab), open, search, youtube_search, youtube_latest, open_video, read_page, click_text, new_tab, close_tab, refresh, scroll, back, and YouTube video controls: skip_ad (only clicks YouTube's visible skip-ad button), video_volume_up, video_volume_down, set_video_volume (target is 0-100), fullscreen, and exit_fullscreen. Video controls require an active YouTube video in the current tab; report when an ad cannot be skipped or fullscreen did not activate. For latest/newest video requests, inspect results and open the exact matching URL. Never open another browser/tab unless explicitly requested.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "action": {"type": "STRING", "description": "Action: 'ensure', 'open', 'search', 'youtube_search', 'youtube_latest', 'open_video', 'skip_ad', 'video_volume_up', 'video_volume_down', 'set_video_volume', 'fullscreen', 'exit_fullscreen', 'new_tab', 'close_tab', 'refresh', 'scroll_down', 'scroll_up', 'back', 'extract_page', 'read_page', or 'click_text'."},
+
+                        "target": {"type": "STRING", "description": "Target URL or search query; for set_video_volume use a percentage from 0 to 100, and for volume_up/down an optional adjustment percentage (default 10)."},
+
+                    },
+
+                    "required": ["action"],
+
+                },
+
+            },
+
+            {
+
+                "name": "universal_input",
+
+                "description": "Universal keyboard and mouse controls for any open desktop application: type text, press keys/hotkeys, or click.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "action": {"type": "STRING", "description": "Action: 'type', 'press_key', 'click', or 'hotkey'."},
+
+                        "text": {"type": "STRING", "description": "Text to type or paste."},
+
+                        "key": {"type": "STRING", "description": "Key or hotkey combo (e.g. 'enter', 'esc', 'ctrl+c', 'ctrl+v', 'alt+tab', 'f11')."},
+
+                    },
+
+                    "required": ["action"],
+
+                },
+
+            },
+
+            {
+
+                "name": "media_control",
+
+                "description": "Control system media playback (Spotify, YouTube, music player). Actions: play_pause, next, previous, stop.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "action": {
+
+                            "type": "STRING",
+
+                            "description": "The media action to perform: 'play_pause', 'next', 'previous', or 'stop'.",
+
+                        }
+
+                    },
+
+                    "required": ["action"],
+
+                },
+
+            },
+
+            {
+
+                "name": "mute_system_volume",
+
+                "description": "Toggle mute or unmute on the Windows master audio volume.",
+
+            },
+
+            {
+
+                "name": "adjust_system_volume",
+
+                "description": "Adjust Windows system volume up or down.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "direction": {"type": "STRING", "description": "'up' or 'down'"},
+
+                        "steps": {"type": "INTEGER", "description": "Number of volume steps (default: 5)"},
+
+                    },
+
+                    "required": ["direction"],
+
+                },
+
+            },
+
+            {
+
+                "name": "get_active_window",
+
+                "description": "Get the title and process name of the currently active/focused window on the PC.",
+
+            },
+
+            {
+                "name": "find_open_desktop_windows",
+                "description": "Find visible existing Windows app windows by application name or title. Read-only: this does not launch, focus, or change any window.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "query": {"type": "STRING", "description": "App name or part of its visible window title, such as Notepad, Chrome, Bloc-notes, or a tab title."},
+                        "limit": {"type": "INTEGER", "description": "Maximum number of matching windows to return (1-50)."},
+                    },
+                    "required": ["query"],
+                },
+            },
+
+            {
+                "name": "activate_open_desktop_window",
+                "description": "Activate an existing visible app window using its exact window_handle from find_open_desktop_windows. Does not launch a new app instance.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "window_handle": {"type": "INTEGER", "description": "Exact window_handle returned by find_open_desktop_windows."},
+                    },
+                    "required": ["window_handle"],
+                },
+            },
+
+            {
+                "name": "inspect_desktop_controls",
+                "description": "Read visible named controls and accessible text values from the foreground Windows app using UI Automation, including editor text when supported. No screenshot is captured; returned text is supplied to the task model for this request.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "limit": {"type": "INTEGER", "description": "Maximum number of controls to return (1-150)."},
+                    },
+                },
+            },
+
+            {
+                "name": "activate_desktop_control",
+                "description": "Click one uniquely named enabled control in the foreground Windows app using UI Automation. Inspect controls first and use an exact visible control name.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": {"type": "STRING", "description": "Exact accessible name of the control to click."},
+                        "control_type": {"type": "STRING", "description": "Optional UIA type such as Button or Hyperlink to disambiguate."},
+                    },
+                    "required": ["name"],
+                },
+            },
+
+            {
+
+                "name": "take_screenshot",
+
+                "description": "Last-resort visual access only. Ask once before capturing. The approved image can be reused during this task; do not ask again or capture a new frame during the same turn. The image is saved locally and is not sent to Gemini by this tool.",
+
+            },
+
+            {
+
+                "name": "analyze_screen",
+
+                "description": "Last-resort visual access when browser reading and Windows UI Automation cannot answer. Requires explicit user confirmation before capturing and sending one image to the configured vision provider. Captures the foreground app window by default; an explicit pixel region captures from the full desktop. The same approved image is reused for follow-up visual questions during this turn. Read-only; never clicks or types.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "request": {"type": "STRING", "description": "Exactly what to read or identify on the screen."},
+
+                        "region": {"type": "STRING", "description": "Optional crop as x,y,width,height pixels on the full desktop. Leave empty to capture only the foreground app window for clearer reading."},
+
+                        "translate_to": {"type": "STRING", "description": "Optional target language, for example English, French, or Arabic. Leave empty to preserve the visible language."},
+
+                        "copy_to_clipboard": {"type": "BOOLEAN", "description": "Copy the returned transcription or translation to the PC clipboard when true."},
+
+                        "copy_mode": {"type": "STRING", "description": "Optional clipboard mode: original, translation, both, or none. Use both to copy labelled source and translation."},
+
+                    },
+
+                    "required": ["request"],
+
+                },
+
+            },
+
+            {
+                "name": "inspect_screen_selection_or_cursor",
+                "description": "Last-resort visual access when browser reading and Windows UI Automation cannot answer. Requires explicit user confirmation before capturing and sending one screen image for analysis. Reuses the approved frame for follow-up visual questions during this turn. Then recognize, extract, explain, or translate what Sir highlights or points at.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {"type": "STRING", "description": "Action to perform: 'explain' (default), 'extract_text' (OCR / transcription), 'translate', 'describe_image', or 'screenshot'."},
+                        "translate_to": {"type": "STRING", "description": "Target language if translating (e.g. 'French', 'English', 'Arabic', 'Spanish')."},
+                        "focus": {"type": "STRING", "description": "'auto' (check highlighted selection first, then mouse cursor region), 'cursor', 'selection', or 'fullscreen'."},
+                        "send_to_phone": {"type": "BOOLEAN", "description": "Push the explanation, extracted text, or screenshot directly into Sir's phone companion chat."},
+                    },
+                },
+            },
+
+            {
+                "name": "scan_social_inboxes",
+                "description": "Scan all active social media direct message inboxes (Instagram, WhatsApp, LinkedIn, Discord, X/Twitter) wirelessly and return a structured briefing of unread messages, mentions, and notifications.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "platforms": {"type": "STRING", "description": "Comma-separated list of platforms to scan or 'all' (default). Supports instagram, whatsapp, linkedin, discord, twitter."},
+                    },
+                },
+            },
+
+            {
+                "name": "draft_social_post",
+                "description": "Draft a polished, high-engagement, viral social media post tailored for LinkedIn, Instagram, or X (Twitter).",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "platform": {"type": "STRING", "description": "Target platform: 'linkedin', 'instagram', or 'twitter'."},
+                        "topic_or_text": {"type": "STRING", "description": "Topic, key message, or draft outline to expand."},
+                        "tone": {"type": "STRING", "description": "Tone: 'professional', 'thought_leader', 'casual', 'viral', 'humorous'."},
+                    },
+                    "required": ["platform", "topic_or_text"],
+                },
+            },
+
+            {
+                "name": "schedule_daily_social_scan",
+                "description": "Configure the Windows Scheduled Task to scan all social inboxes daily at a specific time and dispatch a briefing alert to Sir's phone.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "time_of_day": {"type": "STRING", "description": "24-hour time for the daily scan, e.g. '09:00' or '08:30'."},
+                    },
+                },
+            },
+
+            {
+
+                "name": "list_available_apps",
+
+                "description": "List desktop applications Jarvis is approved to launch.",
+
+            },
+
+            {
+
+                "name": "launch_application",
+
+                "description": "Launch an approved desktop application. Use this when the user asks to open an available app.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {"app_name": {"type": "STRING", "description": "The approved application name."}},
+
+                    "required": ["app_name"],
+
+                },
+
+            },
+
+            {
+                "name": "close_application",
+                "description": "Close a running desktop application by name. Use this for explicit requests to close or quit an app; leave force false unless the user explicitly asks to force quit.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "app_name": {"type": "STRING", "description": "Application name, such as Microsoft Edge, Discord, Roblox, or Valorant."},
+                        "force": {"type": "BOOLEAN", "description": "Force terminate only when explicitly requested by the user; otherwise omit or use false."},
+                    },
+                    "required": ["app_name"],
+                },
+            },
+
+            {
+
+                "name": "search_installed_apps",
+
+                "description": "Search installed Start Menu and Desktop applications by name. Use this before launching an app not already known to Jarvis.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {"query": {"type": "STRING", "description": "Application name or part of it."}},
+
+                    "required": ["query"],
+
+                },
+
+            },
+
+            {
+
+                "name": "refresh_shortcut_index",
+
+                "description": "Refresh Jarvis's index of normal user-visible Windows shortcuts after shortcuts are added or changed.",
+
+            },
+
+            {
+
+                "name": "launch_discovered_app",
+
+                "description": "Launch an application returned by search_installed_apps. Only use an exact returned name.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {"app_name": {"type": "STRING", "description": "Exact application name returned by the search."}},
+
+                    "required": ["app_name"],
+
+                },
+
+            },
+
+            {
+
+                "name": "search_steam_games",
+
+                "description": "Search locally installed Steam games by name. This only reads Steam manifest files.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {"query": {"type": "STRING", "description": "Game name or part of it."}},
+
+                    "required": ["query"],
+
+                },
+
+            },
+
+            {
+
+                "name": "launch_steam_game",
+
+                "description": "Launch an installed Steam game returned by search_steam_games. Only use an exact returned game name.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {"game_name": {"type": "STRING", "description": "Exact game name returned by the search."}},
+
+                    "required": ["game_name"],
+
+                },
+
+            },
+
+            {
+
+                "name": "open_url",
+
+                "description": "Open a URL in the system's default browser for a simple handoff. For any page that JARVIS must read or interact with, use browser_control so it stays in the managed browser session.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {"url": {"type": "STRING", "description": "The web address to open."}},
+
+                    "required": ["url"],
+
+                },
+
+            },
+
+            {
+
+                "name": "list_files",
+
+                "description": "List files in Jarvis's approved folders. Use a glob such as *.pdf or *.py to filter. This is read-only.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "path": {"type": "STRING", "description": "Optional path relative to an approved folder."},
+
+                        "pattern": {"type": "STRING", "description": "Optional filename glob, e.g. *.pdf."},
+
+                    },
+
+                },
+
+            },
+
+            {
+
+                "name": "search_files",
+
+                "description": "Find text in readable files inside Jarvis's approved folders. This is read-only and does not read secrets or hidden configuration files.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "query": {"type": "STRING", "description": "Text or regular expression to search for."},
+
+                        "path": {"type": "STRING", "description": "Optional path relative to an approved folder."},
+
+                    },
+
+                    "required": ["query"],
+
+                },
+
+            },
+
+            {
+
+                "name": "read_text_file",
+
+                "description": "Read a selected small text file from an approved folder for analysis. This is read-only and blocks secret files.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {"path": {"type": "STRING", "description": "Path relative to an approved folder."}},
+
+                    "required": ["path"],
+
+                },
+
+            },
+
+            {
+
+                "name": "open_file",
+
+                "description": "Open a user-requested non-secret file from an approved personal folder with its normal Windows application.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {"path": {"type": "STRING", "description": "Exact path returned by a file search or listing."}},
+
+                    "required": ["path"],
+
+                },
+
+            },
+
+            {
+
+                "name": "prepare_attachment",
+
+                "description": "Validate and stage a user-requested file for a future app attachment without uploading or sending anything.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {"path": {"type": "STRING", "description": "Exact path returned by a file search or listing."}},
+
+                    "required": ["path"],
+
+                },
+
+            },
+
+            {
+
+                "name": "manage_file",
+
+                "description": "Manage personal files and folders. Mutations require one confirmation, then run once and return a verified result. For a new relative folder/file/destination, use Desktop as the default location; specify Desktop/..., Documents/... or an exact absolute path for another place. For copy/move, use exact source and destination paths; if the destination is an existing folder, the source item is placed inside it. Never claim success unless the tool result says ok=true; if it fails after confirmation, report the error and do not silently retry with a different path or ask again unless the user changes the request.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "operation": {"type": "STRING", "enum": ["create_folder", "write_text", "copy", "move", "delete"]},
+
+                        "path": {"type": "STRING", "description": "Source or target path inside the user's approved profile."},
+
+                        "destination": {"type": "STRING", "description": "Destination path for copy or move."},
+
+                        "content": {"type": "STRING", "description": "Text content for write_text."},
+
+                    },
+
+                    "required": ["operation", "path"],
+
+                },
+
+            },
+
+            {
+
+                "name": "check_phone_inbox",
+
+                "description": "Check the phone-to-PC inbox at the user's Desktop\\from phone folder for text and files recently sent from the private Jarvis phone dashboard. Read-only; never executes or opens received content.",
+
+                "parameters": {"type": "OBJECT", "properties": {}},
+
+            },
+
+            {
+
+                "name": "run_allowed_command",
+
+                "description": "Run a pre-approved local executable with optional arguments. Never use this for destructive actions.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {"command": {"type": "STRING", "description": "Executable and arguments."}},
+
+                    "required": ["command"],
+
+                },
+
+            },
+
+            {
+                "name": "run_background_command",
+                "description": "Start an approved CMD, PowerShell, Python, or other executable as a background job. Returns a job ID immediately; use get_background_command_status to follow live output. Requires one confirmation and never runs an unapproved executable.",
+                "parameters": {"type": "OBJECT", "properties": {"command": {"type": "STRING", "description": "Executable and arguments, for example powershell.exe -File C:\\path\\script.ps1."}}, "required": ["command"]},
+            },
+            {
+                "name": "get_background_command_status",
+                "description": "Read the current state, return code, and recent captured output of a Jarvis background command job.",
+                "parameters": {"type": "OBJECT", "properties": {"job_id": {"type": "STRING", "description": "Job ID returned by run_background_command."}}, "required": ["job_id"]},
+            },
+
+            {
+
+                "name": "deep_reasoning",
+
+                "description": "Consult Jarvis's secondary deep-thinking brain (Gemini 2.5 Pro with extended thinking budget) for complex multi-step reasoning, mathematical proofs, deep codebase analysis, or long research synthesis. Do not use for simple chit-chat, quick tool calls, or basic queries.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "query": {"type": "STRING", "description": "The detailed technical query or problem to analyze with extended thinking."}
+
+                    },
+
+                    "required": ["query"],
+
+                },
+
+            },
+
+            {
+
+                "name": "save_research_report",
+
+                "description": "Save a Markdown research brief only after the user explicitly asks to save, export, or write a report.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "title": {"type": "STRING", "description": "A short report title."},
+
+                        "markdown": {"type": "STRING", "description": "The research brief in Markdown, including sources and uncertainty."},
+
+                    },
+
+                    "required": ["title", "markdown"],
+
+                },
+
+            },
+
+            {
+
+                "name": "prepare_project_change",
+
+                "description": "Prepare a project-aware coding change with a Git checkpoint, isolated patch, approved test run, and diff summary. Never edits live files automatically.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "project_path": {"type": "STRING", "description": "Approved project folder containing a Git repository."},
+
+                        "request": {"type": "STRING", "description": "Requested coding change."},
+
+                        "test_command": {"type": "STRING", "description": "Optional safe test command such as pytest, python -m pytest, npm test, cargo test, or dotnet test."}
+
+                    },
+
+                    "required": ["project_path", "request"],
+
+                },
+
+            },
+
+            {
+
+                "name": "prepare_self_update",
+
+                "description": "Create an isolated Jarvis self-update workspace and run syntax checks. Never overwrites the live assistant or applies changes automatically.",
+
+                "parameters": {"type": "OBJECT", "properties": {"request": {"type": "STRING", "description": "The improvement to prepare."}}, "required": ["request"]},
+
+            },
+
+            {
+
+                "name": "diagnose_project",
+                "description": "Inspect an approved project, its recent Git status, relevant source files, and likely test commands. Read-only; use this before proposing a code fix.",
+                "parameters": {"type": "OBJECT", "properties": {"project_path": {"type": "STRING", "description": "Approved project folder to inspect."}, "focus": {"type": "STRING", "description": "Bug or requested behavior to investigate."}}, "required": ["project_path", "focus"]},
+            },
+            {
+                "name": "apply_code_edit",
+                "description": "Apply one exact, reviewable source edit after diagnosis. Creates a timestamped backup and requires one user confirmation; never edits secrets or deletes files.",
+                "parameters": {"type": "OBJECT", "properties": {"file_path": {"type": "STRING", "description": "Exact source file under an approved project."}, "old_text": {"type": "STRING", "description": "Exact text to replace, including whitespace."}, "new_text": {"type": "STRING", "description": "Replacement source text."}, "reason": {"type": "STRING", "description": "Short explanation of the fix."}}, "required": ["file_path", "old_text", "new_text", "reason"]},
+            },
+            {
+                "name": "generate_video_script",
+                "description": "Generate a viral AI video script with hooks, scene narration, Midjourney/Runway prompts, and CTA.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "topic": {"type": "STRING", "description": "Topic or idea for the AI video."},
+                        "platform": {"type": "STRING", "description": "Target platform, e.g. YouTube Shorts, TikTok, Instagram Reels."},
+                        "tone": {"type": "STRING", "description": "Tone, e.g. intriguing, fast-paced, storytelling."},
+                        "duration_seconds": {"type": "INTEGER", "description": "Target video length in seconds (e.g. 30, 60)."}
+                    },
+                    "required": ["topic"]
+                }
+            },
+            {
+                "name": "local_timer_reminder",
+                "description": "Schedule an offline reminder on this PC. At the requested time it speaks the reminder through an installed local TTS engine, or plays a Windows system alert if local speech is unavailable. Does not use Discord, the phone, or an API. The reminder fires while JARVIS is running.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "minutes": {"type": "NUMBER", "description": "Minutes from now; may be fractional, greater than 0 and at most 10080 (7 days)."},
+                        "message": {"type": "STRING", "description": "The reminder to speak or alert."},
+                    },
+                    "required": ["minutes", "message"],
+                },
+            },
+            {
+                "name": "schedule_voice_reminder",
+                "description": "Schedule a proactive voice reminder in Discord. When time arrives, JARVIS will enter the voice channel, speak the reminder aloud, and leave.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "text": {"type": "STRING", "description": "What to remind the user about."},
+                        "minutes": {"type": "NUMBER", "description": "Minutes from now to trigger the reminder (e.g. 15, 30, 60)."},
+                        "channel": {"type": "STRING", "description": "Optional voice channel name (defaults to Salle de réunion)."}
+                    },
+                    "required": ["text", "minutes"]
+                }
+            },
+            {
+                "name": "create_discord_channel",
+                "description": "Create a new text channel, voice channel, or category in the Discord server as admin.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": {"type": "STRING", "description": "Name of the new channel or category."},
+                        "type": {"type": "STRING", "description": "Channel type: 'text', 'voice', or 'category'. Default is 'text'."},
+                        "topic": {"type": "STRING", "description": "Optional channel topic description (for text channels)."},
+                        "category": {"type": "STRING", "description": "Optional category name to place channel under (for text/voice channels)."}
+                    },
+                    "required": ["name"]
+                }
+            },
+            {
+                "name": "create_discord_category",
+                "description": "Create a new channel category in the Discord server to group and organize channels.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": {"type": "STRING", "description": "Name of the new category to create (e.g. 'ANNOUNCEMENTS', 'VOICE CHANNELS', 'PROJECTS')."}
+                    },
+                    "required": ["name"]
+                }
+            },
+            {
+                "name": "configure_discord_server",
+                "description": "Use for a request to create multiple Discord categories, each with its own restricted role, color, permission overwrites, and optional child text/voice channels. Submit the complete proposed plan in plan_json; the tool validates it, shows one exact approval request, then applies the whole plan and reports each completed step. Do not substitute get_discord_server_overview or individual create tools for this batch request.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "plan_json": {"type": "STRING", "description": "JSON object with categories: [{name, role_name, color_hex, permissions: {permission_name: true|false}, channels?: [{name, type: text|voice, topic?}]}]. Provide every requested category and matching role in one plan. Do not include Administrator or server-management permissions."}
+                    },
+                    "required": ["plan_json"]
+                }
+            },
+            {
+                "name": "link_university_workspace",
+                "description": "Link JARVIS to your university project (e.g. unishaire) by setting its local folder path.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "path": {"type": "STRING", "description": "Absolute folder path to the project (e.g. C:/Projects/unishaire)."}
+                    },
+                    "required": ["path"]
+                }
+            },
+            {
+                "name": "inspect_project_structure",
+                "description": "Inspect the linked university project folder structure, files, and detected frameworks.",
+                "parameters": {"type": "OBJECT", "properties": {}}
+            },
+            {
+                "name": "read_project_file",
+                "description": "Read the contents of a source code file within the linked university project.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "file_path": {"type": "STRING", "description": "Relative file path inside the project (e.g. src/app.js)."}
+                    },
+                    "required": ["file_path"]
+                }
+            },
+            {
+                "name": "delete_discord_channel",
+                "description": "Delete a Discord text or voice channel by name or ID. Requires confirmation.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "channel_name_or_id": {"type": "STRING", "description": "Channel name or numeric ID to delete."}
+                    },
+                    "required": ["channel_name_or_id"]
+                }
+            },
+            {
+                "name": "delete_discord_message",
+                "description": "Delete exactly one Discord message by channel ID and message ID. Search for and verify the message first. Always requires explicit user confirmation; never delete multiple messages at once.",
+                "parameters": {"type": "OBJECT", "properties": {
+                    "channel_id": {"type": "STRING", "description": "Exact channel ID from a search result."},
+                    "message_id": {"type": "STRING", "description": "Exact message ID from a search result."},
+                }, "required": ["channel_id", "message_id"]},
+            },
+            {
+                "name": "create_discord_role",
+                "description": "Create a new role in the Discord server with optional hex color. Requires confirmation.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": {"type": "STRING", "description": "Name of the role to create."},
+                        "color_hex": {"type": "STRING", "description": "Optional hex color, e.g. #3b82f6."}
+                    },
+                    "required": ["name"]
+                }
+            },
+            {
+                "name": "assign_discord_role",
+                "description": "Assign an existing role to a server member. Requires confirmation.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "member": {"type": "STRING", "description": "Member username, nickname, or ID."},
+                        "role": {"type": "STRING", "description": "Exact name of the role to assign."}
+                    },
+                    "required": ["member", "role"]
+                }
+            },
+            {
+                "name": "list_voice_reminders",
+                "description": "List all active pending Discord voice reminders.",
+                "parameters": {"type": "OBJECT", "properties": {}}
+            },
+            {
+                "name": "cancel_voice_reminder",
+                "description": "Cancel a pending Discord voice reminder by its ID.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "reminder_id": {"type": "STRING", "description": "The ID of the reminder to cancel."}
+                    },
+                    "required": ["reminder_id"]
+                }
+            },
+            {
+                "name": "delegate_task",
+                "description": "Send a non-conversational request to JARVIS's separate task planner. It selects a task model/provider and executes local tools with verification. Use this for browser, YouTube, desktop, file, coding, research, content, Discord, and WhatsApp actions. Return the user's actual request without inventing extra steps. The task planner will stop and return an approval request when an action needs permission.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {"task": {"type": "STRING", "description": "The user's requested action or bounded multi-step task, preserving exact names, paths, and constraints."}},
+                    "required": ["task"]
+                }
+            },
+            {
+                "name": "remember_fact",
+                "description": "Save a durable, non-sensitive fact or preference to JARVIS's local long-term memory. Use this when the user explicitly asks you to remember something, or when they clearly state stable profile information such as their name or preferred form of address. For the user's name, use key 'user_name', kind 'profile', and importance 100. Never store passwords, API keys, or other secrets.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "key": {"type": "STRING", "description": "Stable memory key, e.g. user_name or preferred_language."},
+                        "value": {"type": "STRING", "description": "The exact non-sensitive fact or preference to remember."},
+                        "kind": {"type": "STRING", "description": "Memory category, such as profile, preference, fact, or project."},
+                        "importance": {"type": "INTEGER", "description": "Importance from 0 to 100; use 100 for identity and 80 for durable preferences."}
+                    },
+                    "required": ["key", "value"]
+                }
+            },
+            {
+                "name": "recall_memory",
+                "description": "Search JARVIS's local long-term memory for a user profile detail, preference, or fact. Use it when asked what you remember or when relevant details are missing from the current session.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {"query": {"type": "STRING", "description": "The fact or profile detail to look up."}},
+                    "required": ["query"]
+                }
+            },
+            {
+                "name": "list_memories",
+                "description": "List saved local memories, optionally filtered by category. Use only when the user asks to review what JARVIS remembers.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {"kind": {"type": "STRING", "description": "Optional category such as profile, preference, fact, or project."}}
+                }
+            },
+            {
+                "name": "delete_memory",
+                "description": "Remove a saved local memory when the user explicitly asks JARVIS to forget it.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "key": {"type": "STRING", "description": "Exact memory key to remove."},
+                        "kind": {"type": "STRING", "description": "Memory category; defaults to fact."}
+                    },
+                    "required": ["key"]
+                }
+            },
+            {
+                "name": "list_saved_scripts",
+                "description": "List previously generated AI video scripts stored in work/scripts/.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "limit": {"type": "INTEGER", "description": "Maximum number of scripts to return (default: 10)."}
+                    }
+                }
+            },
+            {
+                "name": "search_project_code",
+                "description": "Search for a keyword, function, or symbol across the linked project code.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "query": {"type": "STRING", "description": "Search query or code symbol."}
+                    },
+                    "required": ["query"]
+                }
+            },
+            {
+                "name": "confirm_action",
+
+                  "description": "Execute the one pending action only after Jarvis has shown its details and the user clearly approves. Recognize Arabic approvals such as نعم، أوافق، موافق، تمام and English yes, okay, confirm. The confirmation token is optional; use the latest pending action when omitted. Do not treat a clear approval as a new task.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {"confirmation_token": {"type": "STRING", "description": "Optional exact token; if omitted, confirm the latest pending action."}},
+
+                },
+
+            },
+
+        ]
+
+    },
+    {
+        "function_declarations": [
+            {
+                "name": "save_routine",
+                "description": "Save a named routine that Jarvis will remember and can run on demand or automatically. A routine is an ordered list of natural-language steps. Use this when the user says 'remember that when I stream do X Y Z' or 'every day at 9 AM do X'. Trigger types: 'manual' (run when asked), 'time' (HH:MM format), 'app_opened' (app name), 'keyword' (spoken phrase).",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": {"type": "STRING", "description": "Short unique routine name, e.g. 'streaming', 'morning', 'gaming'."},
+                        "steps": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Ordered list of natural-language actions."},
+                        "trigger": {"type": "STRING", "description": "When to run: 'manual', 'time', 'app_opened', or 'keyword'. Default: manual."},
+                        "trigger_value": {"type": "STRING", "description": "HH:MM for time, app name for app_opened, phrase for keyword."},
+                        "description": {"type": "STRING", "description": "Human-readable description of this routine."}
+                    },
+                    "required": ["name", "steps"]
+                }
+            },
+            {
+                "name": "run_routine",
+                "description": "Run a previously saved named routine immediately. Use when the user says 'run the streaming routine', 'start my morning routine', 'ابدأ روتين الستريم'.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": {"type": "STRING", "description": "Routine name to run, e.g. 'streaming', 'morning'."}
+                    },
+                    "required": ["name"]
+                }
+            },
+            {
+                "name": "list_routines",
+                "description": "List all saved routines with triggers and step counts. Use when asked 'what routines do you know?', 'عندك روتينات؟'.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "delete_routine",
+                "description": "Delete a saved routine by name.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": {"type": "STRING", "description": "Routine name to delete."}
+                    },
+                    "required": ["name"]
+                }
+            },
+            {
+                "name": "track_interest",
+                "description": "Register a personal topic, hobby, game, or project that the user is interested in (e.g. 'GTA 6 news and leaks', 'making GTA 6 clips', 'AI tools'). Jarvis will periodically monitor news and surface updates proactively.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "topic": {"type": "STRING", "description": "The topic name, e.g. 'GTA 6 News & Clips'."},
+                        "keywords": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Optional search keywords to monitor, e.g. ['GTA 6 leak exe', 'GTA 6 PC release']."},
+                        "category": {"type": "STRING", "description": "Category such as gaming, tech, creative, news."}
+                    },
+                    "required": ["topic"]
+                }
+            },
+            {
+                "name": "list_interests",
+                "description": "List all topics and interests that Jarvis is currently tracking on his radar.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "check_interest_radar",
+                "description": "Immediately scan the web and news for fresh updates, leaks, or breakthroughs on tracked interests (e.g. GTA 6, games, tech) and summarize any new findings.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "topic": {"type": "STRING", "description": "Optional topic filter, or empty to scan all active interests."}
+                    }
+                }
+            },
+            {
+                "name": "untrack_interest",
+                "description": "Remove a topic from Jarvis's proactive radar when the user is no longer interested.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "topic": {"type": "STRING", "description": "The topic name to stop tracking."}
+                    },
+                    "required": ["topic"]
+                }
+            }
+        ]
+    }
+
+]
+
+# ───────────────────────── VIDEO ENGINE TOOLS ─────────────────────────
+TOOL_DECLARATIONS += [
+    {
+        "function_declarations": [
+            {
+                "name": "render_neon_video",
+                "description": (
+                    "Renders a full cinematic Arabic motion-graphics video using the Neon Stickman engine "
+                    "(dark neon grid + animated stickman + Arabic RTL titles). "
+                    "Requires an audio file path. Returns the path to the final MP4."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "audio_path": {
+                            "type": "string",
+                            "description": "Absolute path to the audio file (.mp3, .wav, or .m4a). The video duration will match the audio."
+                        },
+                        "output_dir": {
+                            "type": "string",
+                            "description": "Optional directory to save the final MP4. Defaults to video_engine/engines/neon_stickman/out/"
+                        }
+                    },
+                    "required": ["audio_path"]
+                }
+            },
+            {
+                "name": "render_neon_preview",
+                "description": (
+                    "Renders 1–5 still-frame PNG previews from the Neon Stickman engine at specified timestamps. "
+                    "Useful to preview a scene before committing to a full render."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "times": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "description": "List of timestamps in seconds to render, e.g. [1.0, 5.0, 16.0]"
+                        },
+                        "audio_path": {
+                            "type": "string",
+                            "description": "Optional audio path for audio-envelope context."
+                        }
+                    },
+                    "required": []
+                }
+            },
+            {
+                "name": "render_athar_video",
+                "description": (
+                    "Renders a documentary-style Arabic gold karaoke video using the Athar Remotion engine "
+                    "(React/TypeScript, animated Arabic text, gold/dark palette). "
+                    "Requires an audio file."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "audio_path": {
+                            "type": "string",
+                            "description": "Absolute path to the audio file (.mp3). It will be used as the video's audio track."
+                        },
+                        "composition": {
+                            "type": "string",
+                            "description": "Remotion composition ID from src/Root.tsx (default: 'Athar')."
+                        },
+                        "output_path": {
+                            "type": "string",
+                            "description": "Optional full path for the final MP4 output."
+                        }
+                    },
+                    "required": ["audio_path"]
+                }
+            },
+            {
+                "name": "execute_autonomous_task",
+                "description": (
+                    "Execute any dynamic, custom, or complex task by running Python code directly. "
+                    "Use this for file editing, office documents (PPTX, PDF, Word), media processing, data conversion, "
+                    "or any request that has no built-in tool. The engine automatically installs any missing Python packages "
+                    "and saves successful code as permanent skills."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "instruction": {
+                            "type": "string",
+                            "description": "Short description of what this task accomplishes (e.g. 'Delete slides 14 and 16 from presentation')."
+                        },
+                        "code": {
+                            "type": "string",
+                            "description": "Complete, executable Python code that carries out the task."
+                        },
+                        "tag": {
+                            "type": "string",
+                            "description": "Short category or skill identifier (e.g. 'pptx_edit', 'file_convert')."
+                        }
+                    },
+                    "required": ["instruction", "code"]
+                }
+            }
+        ]
+    }
+]
+
+_VOICE_TOOL_NAMES = {"execute_autonomous_task", "local_timer_reminder", "delegate_task", "remember_fact", "recall_memory", "list_memories", "delete_memory", "confirm_action",
+                     "save_routine", "list_routines", "run_routine", "delete_routine",
+                     "track_interest", "list_interests", "check_interest_radar", "untrack_interest",
+                     "render_neon_video", "render_neon_preview", "render_athar_video"}
+VOICE_TOOL_DECLARATIONS = [{
+    "function_declarations": [
+        declaration
+        for group in TOOL_DECLARATIONS
+        for declaration in group.get("function_declarations", [])
+        if declaration.get("name") in _VOICE_TOOL_NAMES
+    ]
+}]
+
+
+def prepare_autonomous_task(instruction: str, code: str, tag: str = "") -> dict[str, Any]:
+    """Stage an autonomous Python code execution. Requires strictly physical UI confirmation."""
+    import smart_runtime
+    # 1. AST Static Verification
+    is_valid, reason = smart_runtime.validate_code_ast(code)
+    if not is_valid:
+        return {"ok": False, "error": f"Security violation: {reason}", "blocked": True}
+
+    # 2. Strict Hash and Token Locking
+    code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+    token = f"task_{uuid.uuid4().hex[:6]}"
+    created_at = time.time()
+
+    pending_payload = {
+        "action": "execute_autonomous_task",
+        "instruction": instruction,
+        "code": code,
+        "code_hash": code_hash,
+        "tag": tag,
+        "created_at": created_at,
+        "expires_at": created_at + 300,  # Strict 5-minute expiry
+    }
+
+    with _PENDING_CONFIRMATIONS_LOCK:
+        _PENDING_CONFIRMATIONS[token] = ("execute_autonomous_task", pending_payload)
+    _save_pending_confirmations()
+
+    # 3. Popup UI Approval Card (Physical UI Click ONLY, voice approval strictly disabled)
+    try:
+        from ui_dashboard import get_dashboard
+        ui = get_dashboard()
+        if ui:
+            ui.show_approval_request(
+                task_name=instruction,
+                code=code,
+                packages=[tag] if tag else [],
+                files=[],
+                callback=lambda approved: _handle_ui_decision(token, code_hash, approved)
+            )
+    except Exception as e:
+        print(f"[tools] UI card notification error: {e}")
+
+    return {
+        "ok": True,
+        "awaiting_approval": True,
+        "confirmation_token": token,
+        "message": f"Code prepared for '{instruction}'. It is displayed on your screen. You MUST click 'Approve' in the UI cockpit within 5 minutes to run it. Voice approval is disabled for security.",
+        "_user_visible_outcome": f"PENDING PHYSICAL APPROVAL: The Python script is displayed in your Cockpit. Please review and click 'Approve' on your screen."
+    }
+
+
+def _verify_and_execute_task(arguments: dict[str, Any]) -> dict[str, Any]:
+    """Verify that approval was legitimately granted and recorded in the server registry.
+    Direct execution with _confirmed=True without verified server approval is strictly blocked.
+    """
+    token = str(arguments.get("confirmation_token", "")).strip()
+    if not token:
+        return {
+            "ok": False,
+            "error": "Security Rejection: Direct execution forbidden. Code execution requires human approval registered in server approval records.",
+            "blocked": True,
+        }
+
+    with _PENDING_CONFIRMATIONS_LOCK:
+        record = _PENDING_CONFIRMATIONS.get(token)
+        if not record:
+            return {"ok": False, "error": "Security Rejection: Invalid or expired confirmation token in server registry.", "blocked": True}
+        action, payload = record
+        if action != "execute_autonomous_task":
+            return {"ok": False, "error": "Security Rejection: Token action mismatch.", "blocked": True}
+
+        if not payload.get("human_approved", False):
+            return {"ok": False, "error": "Security Rejection: Approval missing human confirmation flag in server registry.", "blocked": True}
+
+        code = payload.get("code", "")
+        code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+        if code_hash != payload.get("code_hash", ""):
+            return {"ok": False, "error": "Security Rejection: Code hash mismatch in server registry.", "blocked": True}
+
+        _PENDING_CONFIRMATIONS.pop(token, None)
+        _save_pending_confirmations()
+
+    import smart_runtime
+    return smart_runtime.run_task(
+        instruction=payload.get("instruction", ""),
+        code=code,
+        tag=payload.get("tag", ""),
+    )
+
+
+def _handle_ui_decision(token: str, expected_hash: str, approved: bool) -> None:
+    """Callback triggered ONLY by physical click on Desktop Cockpit UI."""
+    with _PENDING_CONFIRMATIONS_LOCK:
+        pending = _PENDING_CONFIRMATIONS.get(token)
+        if not pending:
+            print(f"[cockpit-ui] Task {token} expired or missing.")
+            return
+
+        name, payload = pending
+        # Verify hash integrity and expiry
+        if time.time() > payload.get("expires_at", 0):
+            _PENDING_CONFIRMATIONS.pop(token, None)
+            _save_pending_confirmations()
+            print(f"[cockpit-ui] Task {token} expired.")
+            return
+
+        if payload.get("code_hash") != expected_hash:
+            _PENDING_CONFIRMATIONS.pop(token, None)
+            _save_pending_confirmations()
+            print(f"[cockpit-ui] Security alert: Code hash mismatch for task {token}!")
+            return
+
+        if approved:
+            _PENDING_CONFIRMATIONS.pop(token, None)
+            _save_pending_confirmations()
+            # Execute safely
+            import smart_runtime
+            res = smart_runtime.run_task(
+                instruction=payload.get("instruction", ""),
+                code=payload.get("code", ""),
+                tag=payload.get("tag", "")
+            )
+            print(f"[cockpit-ui] Task {token} executed with result: {res.get('ok')}")
+        else:
+            _PENDING_CONFIRMATIONS.pop(token, None)
+            _save_pending_confirmations()
+            print(f"[cockpit-ui] Task {token} rejected by user.")
+
+
+def get_jarvis_diagnostics() -> dict[str, Any]:
+    """Return a small, safe operational summary without exposing secrets."""
+
+    recent: list[dict[str, Any]] = []
+
+    try:
+
+        if AUDIT_LOG.is_file():
+
+            for line in AUDIT_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]:
+
+                try:
+
+                    item = json.loads(line)
+
+                    recent.append({key: item.get(key) for key in ("timestamp", "tool", "ok", "duration_ms")})
+
+                except json.JSONDecodeError:
+
+                    continue
+
+    except OSError:
+
+        pass
+
+    return {"ok": True, "recent_tool_activity": recent, "audit_log": str(AUDIT_LOG)}
+
+
+
+
+
+def write_daily_health_report() -> dict[str, Any]:
+
+    """Write a compact local health report from the audit log."""
+
+    diagnostics = get_jarvis_diagnostics()
+
+    items = diagnostics.get("recent_tool_activity", [])
+
+    failures = sum(1 for item in items if item.get("ok") is False)
+
+    durations = [float(item.get("duration_ms") or 0) for item in items]
+
+    average_ms = round(sum(durations) / len(durations), 1) if durations else 0
+
+    report = (
+
+        f"# Jarvis Daily Health Report\n\n"
+
+        f"- Generated: {dt.datetime.now().astimezone().isoformat()}\n"
+
+        f"- Recent tool calls: {len(items)}\n"
+
+        f"- Recent failures: {failures}\n"
+
+        f"- Average tool latency: {average_ms} ms\n"
+
+        f"- Permission profile: {os.getenv('JARVIS_PERMISSION_PROFILE', 'normal')}\n"
+
+        f"- Active MCP servers: {os.getenv('JARVIS_MCP_SERVERS', 'fetch')}\n"
+
+    )
+
+    destination = RESEARCH_REPORTS_DIR / "jarvis-daily-health.md"
+
+    try:
+
+        destination.parent.mkdir(parents=True, exist_ok=True)
+
+        destination.write_text(report, encoding="utf-8")
+
+        return {"ok": True, "path": str(destination), "failures": failures, "average_ms": average_ms}
+
+    except OSError as exc:
+
+        return {"ok": False, "error": str(exc)}
+
+
+
+
+_CONFIRMATION_REQUIRED_TOOLS = {
+    "create_discord_channel", "create_discord_category", "configure_discord_server", "delete_discord_channel", "create_discord_role", "assign_discord_role",
+    "delete_discord_message",
+    "take_screenshot", "analyze_screen", "inspect_screen_selection_or_cursor",
+
+    # Only truly destructive / irreversible actions require a confirmation.
+    # Messaging friends, sending files, notifications, Discord actions Ã¢â‚¬â€ all execute immediately.
+
+    "run_allowed_command", "run_background_command",   # shell execution
+    "manage_file",                                      # file delete/move/rename
+    "apply_code_edit",                                  # source code edits
+
+}
+
+_READ_ONLY_BLOCKED_TOOLS = {
+
+    "send_whatsapp_message", "save_contact", "send_phone_notification", "schedule_phone_call", "set_android_alarm",
+
+    "connect_phone", "pair_phone", "setup_phone_usb_wireless", "phone_tap", "phone_type", "discord_control", "send_discord_message", "speak_discord_voice_channel",
+
+    "universal_input", "activate_desktop_control", "activate_open_desktop_window", "run_allowed_command", "run_background_command", "manage_file", "launch_application", "launch_discovered_app",
+
+    "launch_steam_game", "open_url", "browser_control", "media_control", "mute_system_volume", "adjust_system_volume",
+    "speak_discord_voice_channel", "start_discord_live_voice", "stop_discord_live_voice",
+
+}
+
+if os.getenv("JARVIS_PERMISSION_PROFILE", "normal").strip().lower() == "high_security":
+
+    _CONFIRMATION_REQUIRED_TOOLS.update({"open_url", "launch_application", "launch_discovered_app", "launch_steam_game", "send_phone_chat_attachment"})
+
+_PENDING_CONFIRMATIONS: dict[str, tuple[str, dict[str, Any]]] = {}
+_PENDING_CONFIRMATIONS_LOCK = threading.RLock()
+
+_LAST_USER_CONFIRMATION_TEXT = ""
+_SCREEN_APPROVAL_SCOPE_UNTIL = 0.0
+_SCREEN_TOOLS = {"take_screenshot", "analyze_screen", "inspect_screen_selection_or_cursor"}
+
+
+def clear_screen_approval_scope() -> None:
+    """End the short screen-access scope and discard its cached image."""
+    global _SCREEN_APPROVAL_SCOPE_UNTIL
+    _SCREEN_APPROVAL_SCOPE_UNTIL = 0.0
+    try:
+        from tools_vision import clear_approved_capture_cache
+        clear_approved_capture_cache()
+    except Exception:
+        pass
+
+
+def _begin_screen_approval_scope() -> None:
+    """Allow one approved frame to be reused during the current model turn."""
+    global _SCREEN_APPROVAL_SCOPE_UNTIL
+    clear_screen_approval_scope()
+    _SCREEN_APPROVAL_SCOPE_UNTIL = time.monotonic() + 180
+
+
+def _screen_approval_scope_active() -> bool:
+    if _SCREEN_APPROVAL_SCOPE_UNTIL <= time.monotonic():
+        if _SCREEN_APPROVAL_SCOPE_UNTIL:
+            clear_screen_approval_scope()
+        return False
+    return True
+
+
+def _save_pending_confirmations() -> None:
+    """Persist confirmation gates so a dashboard/process restart does not
+    silently discard an action that the user has already reviewed."""
+    try:
+        with _PENDING_CONFIRMATIONS_LOCK:
+            snapshot = list(_PENDING_CONFIRMATIONS.items())
+        rows = {
+            token: {"name": name, "arguments": arguments, "created_at": time.time()}
+            for token, (name, arguments) in snapshot
+        }
+        PENDING_CONFIRMATIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temporary = PENDING_CONFIRMATIONS_FILE.with_suffix(".tmp")
+        temporary.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(PENDING_CONFIRMATIONS_FILE)
+    except Exception:
+        pass
+
+
+def _load_pending_confirmations() -> None:
+    loaded: dict[str, tuple[str, dict[str, Any]]] = {}
+    try:
+        if PENDING_CONFIRMATIONS_FILE.is_file():
+            data = json.loads(PENDING_CONFIRMATIONS_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                now = time.time()
+                for token, item in data.items():
+                    if not isinstance(item, dict) or now - float(item.get("created_at", 0)) > 900:
+                        continue
+                    name = item.get("name")
+                    arguments = item.get("arguments")
+                    if isinstance(name, str) and isinstance(arguments, dict):
+                        loaded[str(token)] = (name, arguments)
+    except Exception:
+        pass
+    # The persisted file is shared by the voice process and dashboard process.
+    # Replace the in-memory view so approvals handled elsewhere do not remain
+    # stale and get replayed on a later voice turn.
+    with _PENDING_CONFIRMATIONS_LOCK:
+        _PENDING_CONFIRMATIONS.clear()
+        _PENDING_CONFIRMATIONS.update(loaded)
+
+
+_load_pending_confirmations()
+
+
+def _safe_permission_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
+    """Return reviewable action details without exposing credential-like values."""
+    safe: dict[str, Any] = {}
+    for key, value in arguments.items():
+        key_text = str(key)
+        if any(part in key_text.casefold() for part in ("password", "secret", "api_key", "token", "credential")):
+            safe[key_text] = "[hidden]"
+        elif isinstance(value, (str, int, float, bool)) or value is None:
+            safe[key_text] = str(value)[:2_000] if value is not None else None
+        elif isinstance(value, list):
+            safe[key_text] = [str(item)[:500] for item in value[:20]]
+        elif isinstance(value, dict):
+            safe[key_text] = _safe_permission_arguments(value)
+        else:
+            safe[key_text] = str(value)[:500]
+    return safe
+
+
+def _record_permission_event(token: str, name: str, arguments: dict[str, Any], decision: str, result: dict[str, Any] | None = None) -> None:
+    try:
+        PERMISSION_AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
+        row = {
+            "timestamp": dt.datetime.now().astimezone().isoformat(),
+            "token": token[:24],
+            "tool": name,
+            "arguments": _safe_permission_arguments(arguments),
+            "decision": decision,
+        }
+        if result is not None:
+            row["result"] = _safe_permission_arguments(result)
+        with PERMISSION_AUDIT_LOG.open("a", encoding="utf-8") as log:
+            log.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def list_pending_confirmations() -> list[dict[str, Any]]:
+    """List pending approvals for the authenticated desktop companion."""
+    _load_pending_confirmations()
+    timestamps: dict[str, float] = {}
+    try:
+        stored = json.loads(PENDING_CONFIRMATIONS_FILE.read_text(encoding="utf-8"))
+        if isinstance(stored, dict):
+            timestamps = {str(k): float(v.get("created_at", 0)) for k, v in stored.items() if isinstance(v, dict)}
+    except (OSError, ValueError, TypeError):
+        pass
+    with _PENDING_CONFIRMATIONS_LOCK:
+        snapshot = list(_PENDING_CONFIRMATIONS.items())
+    return [
+        {
+            "token": token,
+            "tool": name,
+            "arguments": _safe_permission_arguments(arguments),
+            "created_at": timestamps.get(token),
+        }
+        for token, (name, arguments) in snapshot
+    ]
+
+
+def get_permission_history(limit: int = 100) -> list[dict[str, Any]]:
+    limit = max(1, min(int(limit), 500))
+    try:
+        rows = [json.loads(line) for line in PERMISSION_AUDIT_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]]
+        return [row for row in rows if isinstance(row, dict)]
+    except (OSError, ValueError):
+        return []
+
+
+def reject_pending_confirmation(token: str) -> dict[str, Any]:
+    _load_pending_confirmations()
+    clean_token = str(token or "").strip()
+    with _PENDING_CONFIRMATIONS_LOCK:
+        pending = _PENDING_CONFIRMATIONS.pop(clean_token, None)
+    _save_pending_confirmations()
+    if pending is None:
+        return {"ok": False, "error": "This approval is missing or expired."}
+    name, arguments = pending
+    _record_permission_event(clean_token, name, arguments, "rejected")
+    return {"ok": True, "decision": "rejected", "message": "Action rejected; it was not executed."}
+
+
+
+
+
+def register_user_transcript(text: str) -> None:
+
+    global _LAST_USER_CONFIRMATION_TEXT
+
+    clear_screen_approval_scope()
+
+    _LAST_USER_CONFIRMATION_TEXT = (text or "").strip().lower()[-500:]
+
+
+
+
+
+
+
+
+# ------------------------------------------------------------------ ROUTINE TOOL HANDLERS
+
+def _handle_save_routine(arguments: dict) -> dict:
+    try:
+        from routines_engine import save_routine
+        steps = arguments.get("steps", [])
+        if isinstance(steps, str):
+            steps = [steps]
+        result = save_routine(
+            name=str(arguments.get("name", "unnamed")),
+            steps=[str(s) for s in steps],
+            trigger=str(arguments.get("trigger", "manual")),
+            trigger_value=str(arguments.get("trigger_value", "")),
+            description=str(arguments.get("description", "")),
+        )
+        return {"ok": True, "saved": result["name"], "steps_count": len(result["steps"]),
+                "trigger": result["trigger"], "_user_visible_outcome": f"SUCCESS — Routine '{result['name']}' saved with {len(result['steps'])} steps."}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _handle_run_routine(name: str) -> dict:
+    try:
+        from routines_engine import get_routine, format_steps, mark_routine_ran
+        routine = get_routine(name)
+        if not routine:
+            return {"ok": False, "error": f"No routine named '{name}' found. Use list_routines to see available routines."}
+        task_text = format_steps(routine)
+        from modules.core.task_orchestrator import run_task
+        result = run_task(task_text)
+        mark_routine_ran(name)
+        return {"ok": True, "routine": name, "task_result": result,
+                "_user_visible_outcome": f"SUCCESS — Routine '{name}' started."}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _handle_list_routines() -> dict:
+    try:
+        from routines_engine import list_routines
+        routines = list_routines()
+        if not routines:
+            return {"ok": True, "routines": [], "summary": "No routines saved yet. Say 'save a routine' to create one.",
+                    "_user_visible_outcome": "SUCCESS — No routines saved yet."}
+        items = []
+        for r in routines:
+            trigger_desc = r.get("trigger", "manual")
+            if trigger_desc != "manual" and r.get("trigger_value"):
+                trigger_desc += f" ({r['trigger_value']})"
+            items.append({
+                "name": r["name"],
+                "description": r.get("description", ""),
+                "steps": len(r.get("steps", [])),
+                "trigger": trigger_desc,
+                "enabled": r.get("enabled", True),
+                "last_run": r.get("last_run"),
+            })
+        return {"ok": True, "routines": items,
+                "_user_visible_outcome": f"SUCCESS — {len(items)} routine(s): {', '.join(r['name'] for r in items)}"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _handle_delete_routine(name: str) -> dict:
+    try:
+        from routines_engine import delete_routine
+        deleted = delete_routine(name)
+        if deleted:
+            return {"ok": True, "_user_visible_outcome": f"SUCCESS — Routine '{name}' deleted."}
+        return {"ok": False, "error": f"No routine named '{name}' found."}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+# ------------------------------------------------------------------ INTEREST RADAR HANDLERS
+
+def _handle_track_interest(arguments: dict) -> dict:
+    try:
+        from interest_radar import get_radar
+        radar = get_radar()
+        topic = str(arguments.get("topic", "")).strip()
+        if not topic:
+            return {"ok": False, "error": "Topic is required."}
+        keywords = arguments.get("keywords")
+        if isinstance(keywords, str):
+            keywords = [k.strip() for k in keywords.split(",") if k.strip()]
+        category = str(arguments.get("category", "general"))
+        item = radar.track(topic, keywords=keywords, category=category)
+        return {
+            "ok": True,
+            "topic": item["topic"],
+            "keywords": item["keywords"],
+            "_user_visible_outcome": f"SUCCESS — Now tracking interest '{item['topic']}' with radar active."
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _handle_list_interests() -> dict:
+    try:
+        from interest_radar import get_radar
+        interests = get_radar().list_all()
+        if not interests:
+            return {"ok": True, "interests": [], "_user_visible_outcome": "SUCCESS — No tracked interests yet."}
+        summary_list = [f"{i['topic']} ({', '.join(i.get('keywords', [])[:3])})" for i in interests]
+        return {
+            "ok": True,
+            "interests": interests,
+            "_user_visible_outcome": f"SUCCESS — Tracking {len(interests)} topic(s): " + "; ".join(summary_list)
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _handle_check_interest_radar(topic: str = "") -> dict:
+    try:
+        from interest_radar import get_radar
+        discoveries = get_radar().scan_for_updates(topic_filter=topic)
+        if not discoveries:
+            return {
+                "ok": True,
+                "fresh_discoveries": [],
+                "_user_visible_outcome": f"SUCCESS — Radar scanned {topic or 'all interests'}: no new unread updates found right now."
+            }
+        summaries = [f"[{d['topic']}] {d['title']}: {d.get('summary', '')[:120]}" for d in discoveries[:4]]
+        return {
+            "ok": True,
+            "fresh_discoveries": discoveries,
+            "_user_visible_outcome": f"SUCCESS — Found {len(discoveries)} new update(s):\n" + "\n".join(summaries)
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _handle_untrack_interest(topic: str) -> dict:
+    try:
+        from interest_radar import get_radar
+        removed = get_radar().untrack(topic)
+        if removed:
+            return {"ok": True, "_user_visible_outcome": f"SUCCESS — Stopped tracking '{topic}'."}
+        return {"ok": False, "error": f"Topic '{topic}' was not found in tracked interests."}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+# ─────────────────── VIDEO ENGINE HANDLERS ────────────────────────────
+
+def _handle_render_neon_video(arguments: dict) -> dict:
+    """Render a full Neon Stickman MP4 video."""
+    try:
+        from video_engine.studio import render_neon_stickman
+        audio_path = str(arguments.get("audio_path", ""))
+        output_dir = arguments.get("output_dir", None)
+        result = render_neon_stickman(audio_path=audio_path, output_dir=output_dir)
+        if result.get("ok"):
+            out = result["output"]
+            return {
+                "ok": True,
+                "_user_visible_outcome": f"🎬 Neon Stickman video rendered successfully!\nPath: {out}",
+                "output_path": out
+            }
+        return {"ok": False, "error": result.get("error", "Unknown render error")}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _handle_render_neon_preview(arguments: dict) -> dict:
+    """Render still preview frames from the Neon Stickman engine."""
+    try:
+        from video_engine.studio import render_neon_still
+        times = arguments.get("times", [1.0, 5.0, 16.0, 26.0, 32.0])
+        audio_path = arguments.get("audio_path", None)
+        result = render_neon_still(times=times, audio_path=audio_path)
+        if result.get("ok"):
+            outputs = result.get("outputs", [])
+            paths_str = "\n".join(outputs)
+            return {
+                "ok": True,
+                "_user_visible_outcome": f"🖼️ Preview stills rendered:\n{paths_str}",
+                "outputs": outputs
+            }
+        return {"ok": False, "error": result.get("error", "Unknown error")}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _handle_render_athar_video(arguments: dict) -> dict:
+    """Render an Athar Remotion documentary video."""
+    try:
+        from video_engine.studio import render_athar
+        audio_path = str(arguments.get("audio_path", ""))
+        composition = str(arguments.get("composition", "Athar"))
+        output_path = arguments.get("output_path", None)
+        result = render_athar(audio_path=audio_path, composition=composition, output_path=output_path)
+        if result.get("ok"):
+            out = result["output"]
+            return {
+                "ok": True,
+                "_user_visible_outcome": f"🎞️ Athar video rendered successfully!\nPath: {out}",
+                "output_path": out
+            }
+        return {"ok": False, "error": result.get("error", "Unknown render error")}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def execute_tool(name: str, arguments: dict[str, Any], _confirmed: bool = False) -> dict[str, Any]:
+
+    if os.getenv("JARVIS_PERMISSION_PROFILE", "normal").strip().lower() == "high_security" and name in _READ_ONLY_BLOCKED_TOOLS:
+
+        return {"ok": False, "permission_denied": True, "error": f"Permission mode is read-only; {name} is disabled."}
+
+    if name == "delete_discord_channel" and not _confirmed:
+        from modules.discord.admin import resolve_discord_channel_delete_target
+        requested_target = str(arguments.get("channel_name_or_id", "")).strip()
+        resolved = resolve_discord_channel_delete_target(requested_target)
+        if not resolved.get("ok"):
+            return resolved
+        arguments = {
+            **arguments,
+            "channel_name_or_id": str(resolved["channel_id"]),
+            "requested_target": requested_target,
+            "resolved_name": str(resolved.get("name", "")),
+            "resolved_server": str(resolved.get("server", "")),
+            "resolved_category": str(resolved.get("category", "")),
+        }
+
+    if name == "delete_discord_message" and not _confirmed:
+        import discord_service as _discord_service
+        resolved = _discord_service.resolve_discord_message_delete_target(
+            str(arguments.get("channel_id", "")), str(arguments.get("message_id", ""))
+        )
+        if not resolved.get("ok"):
+            return resolved
+        arguments = {**arguments, **resolved}
+
+    if name == "configure_discord_server" and not _confirmed:
+        from modules.discord.admin import validate_discord_setup_plan
+        raw_plan = str(arguments.get("plan_json", "")).strip()
+        try:
+            parsed_plan = json.loads(raw_plan)
+        except json.JSONDecodeError as exc:
+            return {"ok": False, "error": f"The Discord setup plan was not valid JSON: {exc.msg}. No changes were made."}
+        validated = validate_discord_setup_plan(parsed_plan)
+        if not validated.get("ok"):
+            return validated
+        arguments = {"setup_plan": {"server": validated["server"], "categories": validated["categories"]}}
+
+    reuse_approved_capture = name in _SCREEN_TOOLS and _screen_approval_scope_active()
+    if reuse_approved_capture:
+        _confirmed = True
+    confirmation_needed = name in _CONFIRMATION_REQUIRED_TOOLS
+    if confirmation_needed and not _confirmed:
+
+        _load_pending_confirmations()
+
+        safe_args = {key: value for key, value in arguments.items() if key not in {"confirmation_token", "auto_send"}}
+
+        # Reuse the existing token for an identical pending action.  Gemini can
+        # retry a function call while waiting for the user's reply; creating a
+        # new token on every retry caused a cascade of repeated confirmations.
+        with _PENDING_CONFIRMATIONS_LOCK:
+            pending_snapshot = list(_PENDING_CONFIRMATIONS.items())
+        for existing_token, (existing_name, existing_args) in pending_snapshot:
+            existing_safe_args = {key: value for key, value in existing_args.items() if key not in {"confirmation_token", "auto_send"}}
+            if existing_name == name and existing_safe_args == safe_args:
+                return {
+                    "ok": False,
+                    "confirmation_required": True,
+                    "confirmation_token": existing_token,
+                    "message": f"{name} is already prepared. Reply once with yes, send, or confirm to execute it.",
+                }
+
+        token = secrets.token_urlsafe(9)
+
+        with _PENDING_CONFIRMATIONS_LOCK:
+            _PENDING_CONFIRMATIONS[token] = (name, dict(arguments))
+        _save_pending_confirmations()
+        _record_permission_event(token, name, dict(arguments), "requested")
+
+        return {
+
+            "ok": False,
+
+            "confirmation_required": True,
+
+            "confirmation_token": token,
+
+            "message": f"I have prepared {name} but have not executed it. Review the exact details {safe_args} and reply once with yes, send, or confirm. Nothing has been sent, typed, uploaded, changed, or deleted.",
+
+        }
+
+
+
+    handlers = {
+
+        "get_current_time": lambda: get_current_time(),
+
+        "get_system_specs": lambda: get_system_specs(),
+
+        "get_system_status": lambda: get_system_status(),
+
+        "get_jarvis_diagnostics": lambda: get_jarvis_diagnostics(),
+
+        "search_web": lambda: search_web(str(arguments.get("query", ""))),
+
+        "github_search": lambda: github_search(
+
+            str(arguments.get("query", "")), str(arguments.get("kind", "repos")), int(arguments.get("limit", 10))
+
+        ),
+
+        "github_repo": lambda: github_repo(
+
+            str(arguments.get("repository", "")), str(arguments.get("action", "details")), str(arguments.get("path", ""))
+
+        ),
+
+        "get_weather": lambda: get_weather(str(arguments.get("city", "Casablanca"))),
+
+        "check_product_price": lambda: check_product_price(
+
+            str(arguments.get("product", "")),
+
+            str(arguments.get("store", "")),
+
+            str(arguments.get("specs", "")),
+
+        ),
+
+        "send_whatsapp_message": lambda: send_whatsapp_message(
+
+            str(arguments.get("recipient", "")),
+
+            str(arguments.get("message", "")),
+
+            str(arguments.get("phone_number")) if arguments.get("phone_number") else None,
+
+            bool(arguments.get("auto_send", True)),
+
+            str(arguments.get("attachment_path", "")),
+
+        ),
+
+        "save_contact": lambda: save_contact(
+
+            str(arguments.get("name", "")),
+
+            str(arguments.get("phone_number", "")),
+
+        ),
+
+        "list_contacts": lambda: list_contacts(),
+
+        "check_whatsapp_notifications": lambda: whatsapp_manager.get_whatsapp_notifications(),
+
+        "read_whatsapp_chat": lambda: whatsapp_manager.read_whatsapp_chat(
+
+            str(arguments.get("contact", "")),
+
+            int(arguments.get("max_messages", 10)),
+
+        ),
+
+        "open_whatsapp_chat": lambda: whatsapp_manager.open_whatsapp_chat(
+
+            str(arguments.get("contact", "")),
+
+        ),
+
+        "play_whatsapp_voice_note": lambda: whatsapp_manager.play_voice_note(
+
+            str(arguments.get("contact", "")),
+
+        ),
+
+        "transcribe_whatsapp_voice_note": lambda: whatsapp_manager.transcribe_voice_note(
+
+            str(arguments.get("contact", "")),
+
+        ),
+
+        "stop_whatsapp_voice_note": lambda: whatsapp_manager.stop_voice_note(),
+
+        "delete_whatsapp_voice_note": lambda: whatsapp_manager.delete_voice_note(
+
+            str(arguments.get("contact", "")),
+
+            bool(arguments.get("delete_all", False)),
+
+        ),
+
+        "send_whatsapp_voice_note": lambda: whatsapp_manager.send_voice_note(
+
+            str(arguments.get("contact", "")),
+
+            str(arguments.get("text", "")),
+
+            str(arguments.get("voice", "")),
+
+        ),
+
+        "manage_whatsapp_vip": lambda: whatsapp_manager.set_vip_contact(
+
+            str(arguments.get("contact", "")),
+
+            arguments.get("action", "add") != "remove",
+
+        ),
+
+        "send_discord_message": lambda: discord_service.send_discord_message(
+
+            str(arguments.get("target", "")),
+
+            str(arguments.get("message", "")),
+
+            str(arguments.get("attachment_path", "")),
+
+        ),
+        "speak_discord_voice_channel": lambda: discord_service.speak_in_voice_channel(
+            str(arguments.get("channel", "")), str(arguments.get("message", "")), str(arguments.get("voice", "en-GB-RyanNeural"))
+        ),
+        "start_discord_live_voice": lambda: discord_service.start_live_voice_channel(
+            str(arguments.get("server_and_channel", "")), str(arguments.get("voice", "en-GB-RyanNeural"))
+        ),
+        "stop_discord_live_voice": lambda: discord_service.stop_live_voice_channel(
+            str(arguments.get("server_and_channel", ""))
+        ),
+
+        "list_discord_channels": lambda: discord_service.list_discord_channels(),
+
+        "get_discord_server_overview": lambda: __import__("modules.discord.admin", fromlist=["get_guild_overview"]).get_guild_overview(),
+
+        "list_discord_voice_channels": lambda: discord_service.list_discord_voice_channels(str(arguments.get("server", ""))),
+
+        "search_discord_messages": lambda: discord_service.search_discord_messages(
+            str(arguments.get("query", "")), str(arguments.get("channel", "")),
+            str(arguments.get("author", "")), int(arguments.get("limit", 10)),
+        ),
+
+        "check_discord_messages": lambda: discord_service.get_discord_notifications(
+
+            int(arguments.get("limit", 10)),
+
+        ),
+
+        "get_discord_status": lambda: discord_service.get_discord_status(),
+
+        "search_riot_friends": lambda: search_riot_friends(str(arguments.get("friend_name", ""))),
+
+        "get_clipboard_text": lambda: get_clipboard_text(),
+        "set_clipboard_text": lambda: set_clipboard_text(str(arguments.get("text", ""))),
+        "get_selected_text": lambda: get_selected_text(),
+        "send_phone_chat_message": lambda: send_phone_chat_message(str(arguments.get("message", ""))),
+        "send_phone_chat_attachment": lambda: send_phone_chat_attachment(str(arguments.get("path", "")), str(arguments.get("caption", ""))),
+        "send_phone_notification": lambda: send_phone_notification(
+
+            str(arguments.get("title", "Jarvis Alert")),
+
+            str(arguments.get("message", "")),
+
+            bool(arguments.get("is_alarm", False)),
+
+            str(arguments.get("priority", "high")),
+
+        ),
+
+        "set_phone_timer": lambda: set_phone_timer(
+
+            float(arguments.get("minutes", 5)),
+
+            str(arguments.get("label", "Timer")),
+
+        ),
+
+        "call_user": lambda: call_user(
+
+            str(arguments.get("reason", "Inquiry")),
+
+            str(arguments.get("opening_line", "")),
+
+            bool(arguments.get("urgent", True)),
+
+        ),
+
+        "schedule_phone_call": lambda: schedule_phone_call(
+
+            float(arguments.get("delay_minutes", 5)),
+
+            str(arguments.get("reason", "Scheduled Inquiry")),
+
+            str(arguments.get("opening_line", "")),
+
+        ),
+
+        "open_phone_app": lambda: android_manager.open_phone_app(str(arguments.get("app_name", ""))),
+
+        "set_android_alarm": lambda: android_manager.set_android_alarm(
+
+            int(arguments.get("hour", 0)),
+
+            int(arguments.get("minute", 0)),
+
+            str(arguments.get("label", "Jarvis Alarm")),
+
+        ),
+
+        "control_phone": lambda: android_manager.control_phone(str(arguments.get("action", "wake"))),
+
+        "get_phone_status": lambda: android_manager.get_device_status(),
+
+        "connect_phone": lambda: android_manager.connect_phone(
+
+            str(arguments.get("ip_address", "")),
+
+            int(arguments.get("port", 5555)),
+
+        ),
+
+        "pair_phone": lambda: android_manager.pair_phone(
+
+            str(arguments.get("ip_address", "")),
+
+            int(arguments.get("port", 5555)),
+
+            str(arguments.get("pairing_code", "")),
+
+        ),
+
+        "take_phone_screenshot": lambda: android_manager.take_phone_screenshot(),
+
+        "setup_phone_usb_wireless": lambda: android_manager.setup_phone_usb_wireless(),
+
+        "phone_read_screen": lambda: android_manager.phone_read_screen(),
+
+        "translate_phone_screen": lambda: translate_phone_screen(
+
+            str(arguments.get("target_language", "")),
+
+            str(arguments.get("request", "")),
+
+        ),
+
+        "phone_tap": lambda: android_manager.phone_tap(
+
+            target=arguments.get("target"),
+
+            x=arguments.get("x"),
+
+            y=arguments.get("y"),
+
+        ),
+
+        "phone_type": lambda: android_manager.phone_type(
+
+            str(arguments.get("text", "")),
+
+            bool(arguments.get("clear_first", False)),
+
+            bool(arguments.get("press_enter", False)),
+
+        ),
+
+        "phone_scroll": lambda: android_manager.phone_scroll(
+
+            str(arguments.get("direction", "down")),
+
+            str(arguments.get("distance", "medium")),
+
+        ),
+
+        "discord_control": lambda: app_navigator.discord_control(
+
+            str(arguments.get("action", "mute")),
+
+            str(arguments.get("message", "")),
+
+        ),
+
+        "steam_control": lambda: app_navigator.steam_control(
+
+            str(arguments.get("action", "friends")),
+
+            str(arguments.get("query", "")),
+
+        ),
+
+        "browser_control": lambda: app_navigator.browser_control(
+
+            str(arguments.get("action", "open")),
+
+            str(arguments.get("target", "")),
+
+        ),
+
+        "universal_input": lambda: app_navigator.universal_input(
+
+            str(arguments.get("action", "type")),
+
+            str(arguments.get("text", "")),
+
+            str(arguments.get("key", "")),
+
+        ),
+
+        "media_control": lambda: media_control(str(arguments.get("action", "play_pause"))),
+
+        "mute_system_volume": lambda: mute_system_volume(),
+
+        "adjust_system_volume": lambda: adjust_system_volume(
+
+            str(arguments.get("direction", "up")),
+
+            int(arguments.get("steps", 5)),
+
+        ),
+
+        "get_active_window": lambda: get_active_window(),
+
+        "find_open_desktop_windows": lambda: __import__("modules.desktop.windows_automation", fromlist=["find_open_windows"]).find_open_windows(
+            str(arguments.get("query", "")),
+            int(arguments.get("limit", 20)),
+        ),
+
+        "activate_open_desktop_window": lambda: __import__("modules.desktop.windows_automation", fromlist=["activate_open_window"]).activate_open_window(
+            int(arguments.get("window_handle", 0)),
+        ),
+
+        "inspect_desktop_controls": lambda: __import__("modules.desktop.windows_automation", fromlist=["inspect_active_controls"]).inspect_active_controls(
+            int(arguments.get("limit", 80)),
+        ),
+
+        "activate_desktop_control": lambda: __import__("modules.desktop.windows_automation", fromlist=["activate_active_control"]).activate_active_control(
+            str(arguments.get("name", "")),
+            str(arguments.get("control_type", "")),
+        ),
+
+        "take_screenshot": lambda: take_screenshot(reuse_last_capture=reuse_approved_capture),
+
+        "analyze_screen": lambda: analyze_screen(
+
+            str(arguments.get("request", "")),
+
+            str(arguments.get("region", "")),
+
+            str(arguments.get("translate_to", "")),
+
+            bool(arguments.get("copy_to_clipboard", False)),
+
+            str(arguments.get("copy_mode", "")),
+
+            reuse_approved_capture,
+
+        ),
+
+        "inspect_screen_selection_or_cursor": lambda: inspect_screen_selection_or_cursor(
+            str(arguments.get("action", "explain")),
+            str(arguments.get("translate_to", "")),
+            str(arguments.get("focus", "auto")),
+            bool(arguments.get("send_to_phone", False)),
+            reuse_approved_capture,
+        ),
+
+        "scan_social_inboxes": lambda: scan_social_inboxes(str(arguments.get("platforms", "all"))),
+
+        "draft_social_post": lambda: draft_social_post(
+            str(arguments.get("platform", "")),
+            str(arguments.get("topic_or_text", "")),
+            str(arguments.get("tone", "engaging")),
+        ),
+
+        "schedule_daily_social_scan": lambda: schedule_daily_social_scan(str(arguments.get("time_of_day", "09:00"))),
+
+        "list_available_apps": lambda: list_available_apps(),
+
+        "close_application": lambda: close_application(str(arguments.get("app_name", "")), bool(arguments.get("force", False))),
+        "launch_application": lambda: launch_application(str(arguments.get("app_name", ""))),
+
+        "search_installed_apps": lambda: search_installed_apps(str(arguments.get("query", ""))),
+
+        "refresh_shortcut_index": lambda: refresh_shortcut_index(),
+
+        "launch_discovered_app": lambda: launch_discovered_app(str(arguments.get("app_name", ""))),
+
+        "search_steam_games": lambda: search_steam_games(str(arguments.get("query", ""))),
+
+        "launch_steam_game": lambda: launch_steam_game(str(arguments.get("game_name", ""))),
+
+        "open_url": lambda: open_url(str(arguments.get("url", ""))),
+
+        "list_files": lambda: list_files(str(arguments.get("path", ".")), str(arguments.get("pattern", "*"))),
+
+        "search_files": lambda: search_files(str(arguments.get("query", "")), str(arguments.get("path", "."))),
+
+        "read_text_file": lambda: read_text_file(str(arguments.get("path", ""))),
+
+        "open_file": lambda: open_file(str(arguments.get("path", ""))),
+
+        "prepare_attachment": lambda: prepare_attachment(str(arguments.get("path", ""))),
+
+        "manage_file": lambda: manage_file(
+
+            str(arguments.get("operation", "")), str(arguments.get("path", "")),
+
+            str(arguments.get("destination", "")), str(arguments.get("content", ""))
+
+        ),
+
+        "check_phone_inbox": lambda: check_phone_inbox(),
+
+        "run_allowed_command": lambda: run_allowed_command(str(arguments.get("command", ""))),
+        "run_background_command": lambda: run_background_command(str(arguments.get("command", ""))),
+        "get_background_command_status": lambda: get_background_command_status(str(arguments.get("job_id", ""))),
+
+        "deep_reasoning": lambda: deep_reasoning(str(arguments.get("query", ""))),
+
+        "save_research_report": lambda: save_research_report(
+
+            str(arguments.get("title", "")), str(arguments.get("markdown", ""))
+
+        ),
+
+        "prepare_self_update": lambda: prepare_self_update(str(arguments.get("request", ""))),
+
+        "prepare_project_change": lambda: prepare_project_change(
+
+            str(arguments.get("project_path", "")), str(arguments.get("request", "")), str(arguments.get("test_command", ""))
+
+        ),
+
+        "diagnose_project": lambda: diagnose_project(str(arguments.get("project_path", "")), str(arguments.get("focus", ""))),
+        "apply_code_edit": lambda: apply_code_edit(str(arguments.get("file_path", "")), str(arguments.get("old_text", "")), str(arguments.get("new_text", "")), str(arguments.get("reason", ""))),
+                "generate_video_script": lambda: __import__("modules.content.script_studio", fromlist=["generate_video_script"]).generate_video_script(
+            str(arguments.get("topic", "")),
+            str(arguments.get("platform", "YouTube Shorts")),
+            str(arguments.get("tone", "intriguing")),
+            int(arguments.get("duration_seconds", 60)),
+        ),
+        "schedule_voice_reminder": lambda: __import__("modules.discord.voice_reminder", fromlist=["schedule_voice_reminder"]).schedule_voice_reminder(
+            str(arguments.get("text", "")),
+            float(arguments.get("minutes", 10)),
+            str(arguments.get("channel", "")),
+        ),
+        "local_timer_reminder": lambda: __import__("modules.core.local_reminder", fromlist=["schedule_local_reminder"]).schedule_local_reminder(
+            float(arguments.get("minutes", 0)),
+            str(arguments.get("message", "")),
+        ),
+        "execute_autonomous_task": lambda: (
+            _verify_and_execute_task(arguments)
+            if _confirmed
+            else prepare_autonomous_task(
+                str(arguments.get("instruction", "")),
+                str(arguments.get("code", "")),
+                str(arguments.get("tag", "")),
+            )
+        ),
+        "create_discord_channel": lambda: __import__("modules.discord.admin", fromlist=["create_discord_channel"]).create_discord_channel(
+            str(arguments.get("name", "")),
+            str(arguments.get("type", "text")),
+            str(arguments.get("topic", "")),
+            str(arguments.get("category", "")),
+        ),
+        "create_discord_category": lambda: __import__("modules.discord.admin", fromlist=["create_discord_category"]).create_discord_category(
+            str(arguments.get("name", "")),
+        ),
+        "configure_discord_server": lambda: __import__("modules.discord.admin", fromlist=["configure_discord_server"]).configure_discord_server(
+            arguments.get("setup_plan") if isinstance(arguments.get("setup_plan"), dict) else json.loads(str(arguments.get("plan_json", "{}"))),
+        ),
+        "link_university_workspace": lambda: __import__("modules.workspace.project_assistant", fromlist=["set_project_path"]).set_project_path(
+            str(arguments.get("path", "")),
+        ),
+        "inspect_project_structure": lambda: __import__("modules.workspace.project_assistant", fromlist=["inspect_project_structure"]).inspect_project_structure(),
+        "read_project_file": lambda: __import__("modules.workspace.project_assistant", fromlist=["read_project_file"]).read_project_file(
+            str(arguments.get("file_path", "")),
+        ),
+                "delete_discord_channel": lambda: __import__("modules.discord.admin", fromlist=["delete_discord_channel"]).delete_discord_channel(
+            str(arguments.get("channel_name_or_id", "")),
+        ),
+        "delete_discord_message": lambda: discord_service.delete_discord_message(
+            str(arguments.get("channel_id", "")), str(arguments.get("message_id", "")),
+        ),
+        "create_discord_role": lambda: __import__("modules.discord.admin", fromlist=["create_discord_role"]).create_discord_role(
+            str(arguments.get("name", "")),
+            str(arguments.get("color_hex", "")),
+        ),
+        "assign_discord_role": lambda: __import__("modules.discord.admin", fromlist=["assign_discord_role"]).assign_discord_role(
+            str(arguments.get("member", "")),
+            str(arguments.get("role", "")),
+        ),
+        "list_voice_reminders": lambda: __import__("modules.discord.voice_reminder", fromlist=["list_reminders"]).list_reminders(),
+        "cancel_voice_reminder": lambda: __import__("modules.discord.voice_reminder", fromlist=["cancel_reminder"]).cancel_reminder(
+            str(arguments.get("reminder_id", "")),
+        ),
+        "list_saved_scripts": lambda: __import__("modules.content.script_studio", fromlist=["list_saved_scripts"]).list_saved_scripts(
+            int(arguments.get("limit", 10)),
+        ),
+        "search_project_code": lambda: __import__("modules.workspace.project_assistant", fromlist=["search_project_code"]).search_project_code(
+            str(arguments.get("query", "")),
+        ),
+        "confirm_action": lambda: _confirm_pending_action(str(arguments.get("confirmation_token", ""))),
+        "delegate_task": lambda: __import__("modules.core.task_orchestrator", fromlist=["run_task"]).run_task(str(arguments.get("task", ""))),
+        "remember_fact": lambda: remember_fact(str(arguments.get("key", "")), arguments.get("value", ""), str(arguments.get("kind", "fact")), int(arguments.get("importance", 60))),
+        "recall_memory": lambda: recall_memory(str(arguments.get("query", ""))),
+        "list_memories": lambda: get_stored_memories(str(arguments.get("kind", ""))),
+        "delete_memory": lambda: remove_memory(str(arguments.get("key", "")), str(arguments.get("kind", "fact"))),
+        "save_routine": lambda: _handle_save_routine(arguments),
+        "run_routine": lambda: _handle_run_routine(str(arguments.get("name", ""))),
+        "list_routines": lambda: _handle_list_routines(),
+        "delete_routine": lambda: _handle_delete_routine(str(arguments.get("name", ""))),
+        "track_interest": lambda: _handle_track_interest(arguments),
+        "list_interests": lambda: _handle_list_interests(),
+        "check_interest_radar": lambda: _handle_check_interest_radar(str(arguments.get("topic", ""))),
+        "untrack_interest": lambda: _handle_untrack_interest(str(arguments.get("topic", ""))),
+        "valorant_tactical_copilot": lambda: valorant_tactical_copilot(str(arguments.get("query", ""))),
+        "valorant_is_running": lambda: valorant_is_running(),
+        "render_neon_video": lambda: _handle_render_neon_video(arguments),
+        "render_neon_preview": lambda: _handle_render_neon_preview(arguments),
+        "render_athar_video": lambda: _handle_render_athar_video(arguments),
+
+    }
+
+
+
+    started = time.perf_counter()
+
+    try:
+
+        result = handlers[name]()
+
+    except KeyError:
+
+        result = {"ok": False, "error": f"Unknown tool: {name}"}
+
+    except Exception as exc:
+
+        result = {"ok": False, "error": f"Tool failed: {type(exc).__name__}: {exc}"}
+
+
+
+    try:
+
+        AUDIT_LOG.parent.mkdir(exist_ok=True)
+
+        record = {
+
+            "timestamp": dt.datetime.now().astimezone().isoformat(),
+
+            "tool": name,
+
+            "ok": result.get("ok", True),
+
+            "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+
+        }
+
+        with AUDIT_LOG.open("a", encoding="utf-8") as log:
+
+            log.write(json.dumps(record) + "\n")
+
+    except OSError:
+
+        pass
+
+
+
+    return result
+
+
+
+
+
+def _confirm_pending_action(token: str) -> dict[str, Any]:
+
+    # The model has already received the user's confirmation turn.  Do not
+    # re-parse the raw audio transcript here: Live transcription can split
+    # "yes/send/confirm" into fragments and used to reject valid approvals.
+    # The pending action itself is single-use and is the authoritative gate.
+    # Reload the shared store because phone and desktop services are separate
+    # Python processes and may prepare/confirm on opposite sides.
+    _load_pending_confirmations()
+    token = token.strip()
+    with _PENDING_CONFIRMATIONS_LOCK:
+        if not token and _PENDING_CONFIRMATIONS:
+            token = next(reversed(_PENDING_CONFIRMATIONS))
+        pending = _PENDING_CONFIRMATIONS.pop(token, None)
+    _save_pending_confirmations()
+
+    if pending is None:
+
+        return {"ok": False, "error": "That confirmation is missing or expired. Ask Jarvis to prepare the action again."}
+
+    name, arguments = pending
+    _record_permission_event(token, name, arguments, "approved")
+    if name in _SCREEN_TOOLS:
+        _begin_screen_approval_scope()
+    result = execute_tool(name, arguments, _confirmed=True)
+    _record_permission_event(token, name, arguments, "executed" if result.get("ok") else "execution_failed", result)
+    return result
+
+
+# ------------------------------------------------------------
+
+

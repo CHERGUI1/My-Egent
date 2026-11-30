@@ -1,0 +1,96 @@
+"""Central configuration for model roles and local Jarvis settings.
+
+Environment variables override the safe defaults below. Secrets are read from
+Windows Credential Manager first, then from the project's .env/environment.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+
+ROOT = Path(__file__).resolve().parent
+load_dotenv(ROOT / ".env", override=False)
+
+
+def get_setting(name: str, default: str = "") -> str:
+    """Read a trimmed setting, treating empty values as unset."""
+    return os.getenv(name, "").strip() or default
+
+
+def get_secret(name: str) -> str:
+    """Read a secret from the OS credential store, with environment fallback."""
+    try:
+        from secret_store import get as read_secret
+
+        return read_secret(name) or ""
+    except Exception:
+        return get_setting(name)
+
+
+def get_api_keys() -> list[str]:
+    """Return unique, supported Gemini keys without exposing their values."""
+    raw = get_secret("GEMINI_API_KEYS") or get_secret("GEMINI_API_KEY")
+    candidates = [
+        key.strip()
+        for key in re.split(r"[,;\n]+", raw)
+        if key.strip() and key.strip() != "replace_me"
+    ]
+    valid = [key for key in candidates if key.startswith(("AIza", "AQ."))]
+    return list(dict.fromkeys(valid))
+
+
+def get_openrouter_api_keys() -> list[str]:
+    """Return unique OpenRouter keys, keeping them separate from Gemini keys."""
+    raw = get_secret("OPENROUTER_API_KEYS") or get_secret("OPENROUTER_API_KEY")
+    candidates = [key.strip() for key in re.split(r"[,;\n]+", raw) if key.strip()]
+    return list(dict.fromkeys(key for key in candidates if key.startswith("sk-or-")))
+
+
+def _model_list(value: str) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(item.strip() for item in value.split(",") if item.strip()))
+
+
+# Models are assigned by capability. Live audio and text generation use
+# different APIs, so keep their roles separate even when their IDs are set
+# from one place.
+MODEL_ROLE_LIVE_VOICE = get_setting("JARVIS_MODEL", "gemini-3.8-live")
+MODEL_ROLE_LIVE_VOICE_FALLBACKS = _model_list(
+    get_setting(
+        "JARVIS_LIVE_MODEL_FALLBACKS",
+        "gemini-3.1-flash-live-preview,gemini-2.5-flash-native-audio-preview-12-2025",
+    )
+)
+MODEL_ROLE_FAST_TOOLS = get_setting("JARVIS_FAST_MODEL", "gemini-3.1-flash-lite")
+MODEL_ROLE_FAST_TOOLS_FALLBACKS = _model_list(
+    get_setting("JARVIS_FAST_MODEL_FALLBACKS", "gemini-3-flash-preview,gemini-3.1-flash-lite-preview,gemini-3.8-flash")
+)
+MODEL_ROLE_VISION = get_setting("JARVIS_VISION_MODEL", "gemini-3.1-flash-lite")
+MODEL_ROLE_PRO = get_setting("JARVIS_PRO_MODEL", "gemini-3.8-flash")
+MODEL_ROLE_TASK = get_setting("JARVIS_TASK_MODEL", MODEL_ROLE_PRO)
+MODEL_ROLE_TASK_FALLBACKS = _model_list(
+    get_setting(
+        "JARVIS_TASK_MODEL_FALLBACKS",
+        "gemini-3-flash-preview,gemini-3.1-flash-lite,gemini-3.8-flash",
+    )
+)
+TASK_PROVIDER_ORDER = _model_list(get_setting("JARVIS_TASK_PROVIDER_ORDER", "auto"))
+OPENROUTER_TASK_MODELS = _model_list(get_setting("OPENROUTER_TASK_MODELS", ""))
+
+PHONE_MODEL = get_setting("JARVIS_PHONE_MODEL", MODEL_ROLE_FAST_TOOLS)
+PHONE_TOKEN = get_secret("JARVIS_PHONE_TOKEN") or "jarvis_local_token_8765"
+ENGLISH_TTS_VOICE = get_setting("JARVIS_ENGLISH_TTS_VOICE", "en-GB-RyanNeural")
+ARABIC_TTS_VOICE = get_setting("JARVIS_ARABIC_TTS_VOICE", "ar-MA-JamalNeural")
+# Local-only is the least surprising default. Set an explicit LAN or Tailscale
+# address in .env when phone access from another device is desired.
+PHONE_BIND = get_setting("JARVIS_PHONE_BIND", "127.0.0.1")
+BROWSER_PATH = get_setting("JARVIS_BROWSER")
+FILE_ROOTS = tuple(
+    Path(path.strip())
+    for path in get_setting("JARVIS_FILE_ROOTS").split(";")
+    if path.strip()
+)

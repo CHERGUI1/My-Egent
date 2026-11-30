@@ -1,0 +1,883 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>J.A.R.V.I.S. · Overview Preview</title>
+  <style>
+    :root{color-scheme:dark;--bg:#07101b;--panel:#0e1928;--panel2:#101f31;--line:#20364e;--text:#e8f4ff;--muted:#8ba4bd;--cyan:#54dcff;--blue:#399dff;--green:#62e5b2;--amber:#ffd27a;--red:#ff7283;--shadow:0 22px 70px #02081299}
+    *{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 52% -20%,#123456 0,transparent 44%),linear-gradient(150deg,#07101b,#060a12 70%);color:var(--text);font:14px Inter,"Segoe UI",Arial,sans-serif;min-height:100vh}button,select,input{font:inherit}button{border:1px solid var(--line);border-radius:10px;background:#12243a;color:var(--text);padding:10px 14px;font-weight:700;cursor:pointer;transition:.18s}button:hover{border-color:var(--cyan);transform:translateY(-1px)}button:disabled{opacity:.55;cursor:wait;transform:none}.primary{background:linear-gradient(120deg,#29bde6,#55ddff);color:#04121a;border:0}.danger{background:#321923;color:#ffb9c2;border-color:#66303d}.quiet{background:#0b1522}.shell{max-width:1600px;margin:auto;padding:24px 30px 32px}.top{display:flex;align-items:center;justify-content:space-between;gap:20px;margin-bottom:22px}.brand{display:flex;align-items:center;gap:14px}.brand-mark{width:42px;height:42px;border:1px solid #27749b;border-radius:13px;display:grid;place-items:center;color:var(--cyan);font-weight:900;letter-spacing:1px;background:#0a1d2c;box-shadow:0 0 24px #27c9f333}.brand h1{font-size:15px;letter-spacing:2.8px;margin:0}.brand p{color:var(--muted);font-size:11px;margin:4px 0 0}.top-actions{display:flex;align-items:center;gap:9px}.top-link{color:var(--muted);text-decoration:none;font-size:12px;margin-right:8px}.top-link:hover{color:var(--cyan)}.mic-state{min-width:128px}.service-state{color:var(--muted);font-size:12px;margin-right:8px;white-space:nowrap}.led{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px;background:#536479;box-shadow:0 0 10px currentColor}.led.on{color:var(--green);background:var(--green)}.led.off{color:#78889a;background:#78889a}.led.wait{color:var(--amber);background:var(--amber)}
+    .overview-nav{display:flex;gap:8px;margin-bottom:18px;border-bottom:1px solid #1c2e42;padding-bottom:12px}.nav-item{background:transparent;border-color:transparent;color:var(--muted);padding:8px 13px}.nav-item.active{color:var(--cyan);background:#10243a;border-color:#244965}.page{display:none}.page.active{display:block}
+    .overview-grid{display:grid;grid-template-columns:minmax(275px,.78fr) minmax(430px,1.35fr) minmax(280px,.85fr);gap:16px;align-items:stretch}.panel{background:linear-gradient(155deg,#101b2aee,#0b1421f5);border:1px solid var(--line);border-radius:17px;padding:19px;box-shadow:var(--shadow)}.eyebrow{color:var(--cyan);font-size:10px;font-weight:800;letter-spacing:1.8px;text-transform:uppercase}.section-title{font-size:17px;margin:7px 0 0}.orb-panel{min-height:440px;display:flex;flex-direction:column;align-items:center;justify-content:center;position:relative;overflow:hidden}.orb-panel:before{content:"";position:absolute;inset:auto -20% -23%;height:48%;background:radial-gradient(ellipse,#087db02b,transparent 68%);pointer-events:none}.orb-wrap{width:min(270px,78vw);aspect-ratio:1;position:relative;display:grid;place-items:center;margin:8px 0 0}.orb-glow{position:absolute;inset:14%;border-radius:50%;background:radial-gradient(circle,#28c8ff16 0,#1574bc12 42%,transparent 70%);filter:blur(12px);animation:breathe 4s ease-in-out infinite}.orb{width:84%;height:84%;filter:drop-shadow(0 0 19px #25c8ff33);animation:orbFloat 5s ease-in-out infinite}.orb .globe{transform-origin:150px 150px;animation:globeTurn 22s linear infinite}.orb .orbit{transform-origin:150px 150px;animation:orbitTurn 12s linear infinite}.orb .orbit.delay{animation-duration:17s;animation-direction:reverse}.orb-wrap[data-state="working"] .orb-glow,.orb-wrap[data-state="speaking"] .orb-glow{animation-duration:1.2s;filter:blur(18px)}.orb[data-state="working"] .globe,.orb[data-state="speaking"] .globe{animation-duration:7s}.orb[data-state="approval"] .core{fill:#ffce7140;stroke:#ffd27a}.orb[data-state="error"] .core{fill:#ff728330;stroke:#ff7283}.orb[data-state="listening"] .core{fill:#38d8ff2b;stroke:#54dcff}.orb-label{text-align:center;position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;pointer-events:none}.orb-name{font-size:25px;letter-spacing:7px;color:#80edff;text-shadow:0 0 22px #22caffb5;font-weight:500}.orb-sub{font-size:9px;letter-spacing:4px;color:#8dcadd;margin-top:7px}.orb-version{font-size:9px;color:#648ba1;margin-top:9px}.state-label{color:#9bb5cb;font-size:12px;margin-top:3px}.model-pill{margin-top:15px;border:1px solid #25425a;border-radius:999px;padding:8px 12px;color:#b7cbe0;font-size:11px;background:#0a1522;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.connection-row{display:flex;gap:7px;justify-content:center;flex-wrap:wrap;margin-top:13px}.connection{border:1px solid #25374b;background:#0a1420;border-radius:999px;padding:6px 9px;color:var(--muted);font-size:10px;white-space:nowrap}.connection .led{width:6px;height:6px;margin-right:5px}.exchange-label{color:#72dfff;font-size:9px;font-weight:800;letter-spacing:1px;text-transform:uppercase;margin:9px 0 4px}.exchange-copy{white-space:pre-wrap;overflow-wrap:anywhere;max-height:180px;overflow:auto;color:#c5d8e9;font-size:11px;line-height:1.5}.exchange-time{display:block;margin-top:9px;color:#718ba3;font-size:10px}
+    .mission-panel{min-height:440px;display:flex;flex-direction:column}.mission-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}.mission-state{font-size:11px;color:var(--muted);border:1px solid #294059;border-radius:999px;padding:6px 10px;white-space:nowrap}.mission-request{margin:20px 0 17px;padding:13px 14px;border-left:2px solid var(--cyan);background:#0a1521;border-radius:0 10px 10px 0;color:#dcecff;line-height:1.5;min-height:48px;white-space:pre-wrap;overflow-wrap:anywhere}.steps{display:grid;gap:0;position:relative;margin:0 0 12px}.step{display:grid;grid-template-columns:22px 1fr auto;gap:10px;align-items:start;min-height:43px;position:relative;color:#70879d;font-size:12px}.step:not(:last-child):before{content:"";position:absolute;left:8px;top:18px;bottom:-1px;width:1px;background:#26394d}.step-dot{width:17px;height:17px;border-radius:50%;background:#172537;border:1px solid #30465d;z-index:1;display:grid;place-items:center;font-size:9px;color:#8ba4bd}.step.done{color:#bed3e6}.step.done .step-dot{background:#103829;border-color:#2aa97b;color:var(--green)}.step.current{color:#eaf8ff}.step.current .step-dot{background:#0b3d53;border-color:var(--cyan);box-shadow:0 0 12px #54dcff66}.step small{color:#71869c;font-size:10px}.mission-empty{margin:auto;text-align:center;color:var(--muted);line-height:1.7;padding:22px}.mission-empty b{display:block;color:#d7e7f7;margin-bottom:6px}.wait-note{padding:14px;border:1px solid #674e24;background:#2b2111;border-radius:12px;color:#ffe3a5;font-size:12px;line-height:1.5}.approval-list{display:grid;gap:10px;margin-top:14px}.approval-card{border:1px solid #785a28;background:linear-gradient(145deg,#291f11,#151722);border-radius:12px;padding:13px}.approval-card h3{font-size:13px;margin:0 0 7px;color:#ffdc91}.approval-card p{font-size:12px;color:#d8cba9;line-height:1.5;margin:0 0 8px}.approval-details{font:11px/1.5 Consolas,monospace;color:#b6c3d0;background:#0b1119;padding:8px;border-radius:7px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:120px;overflow:auto}.approval-actions{display:flex;gap:8px;margin-top:10px}.approval-actions button{padding:8px 12px;font-size:11px}.approval-history-link{font-size:11px;color:var(--cyan);text-decoration:none}.approval-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}.approval-heading .count{font-size:11px;color:var(--amber)}
+    .lower-grid{display:grid;grid-template-columns:minmax(280px,.78fr) minmax(430px,1.35fr) minmax(280px,.85fr);gap:16px;margin-top:16px}.usage-panel,.hotbar-panel,.result-panel{min-height:185px}.usage-line{display:grid;grid-template-columns:42px 1fr 44px;gap:10px;align-items:center;margin:15px 0;color:#9cb1c7;font-size:11px}.meter{height:7px;background:#1a2939;border-radius:99px;overflow:hidden}.meter i{height:100%;display:block;width:0;background:linear-gradient(90deg,#228dcb,#54dcff);border-radius:99px;transition:width .4s}.meter.ram i{background:linear-gradient(90deg,#32b994,#77e0a8)}.usage-foot{font-size:10px;color:#738ba2;margin-top:10px}.hotbar-head{display:flex;justify-content:space-between;align-items:center;gap:8px}.hotbar{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px;margin-top:17px}.hotkey{min-height:76px;text-align:left;padding:11px;background:#0b1725;border-color:#233b52}.hotkey span{display:block;color:#bdeeff;font-size:12px}.hotkey small{display:block;color:#7e97ae;font-size:10px;margin-top:6px;font-weight:500}.result-panel{display:flex;flex-direction:column}.result-card{margin-top:12px;padding:12px;border-radius:11px;border:1px solid #21374c;background:#0a1521;flex:1;min-height:250px;display:flex;flex-direction:column;gap:10px}.result-card h3{margin:0;font-size:13px}.result-card p{margin:0;color:#8ea6bd;font-size:11px;line-height:1.5}.result-request{padding:9px 10px;border-left:2px solid #54dcff;border-radius:0 8px 8px 0;background:#0d1b2a;color:#b9cee2;font-size:11px;line-height:1.45;overflow-wrap:anywhere}.result-response{white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:220px;color:#d9e9f6;font-size:12px;line-height:1.6}.result-steps{border-top:1px solid #1d3044;padding-top:8px;color:#8198ae;font-size:10px;line-height:1.5}.result-steps summary{cursor:pointer;color:#9fb5ca}.result-steps ul{margin:6px 0 0;padding-left:17px}.result-actions{display:flex;gap:8px;margin-top:auto}.result-actions button,.result-actions a{font-size:10px;padding:7px 10px;text-decoration:none}.footer-line{display:flex;justify-content:space-between;align-items:center;color:#607a93;font-size:10px;margin-top:18px}.modal-backdrop{position:fixed;inset:0;background:#01060bd9;z-index:20;display:none;align-items:center;justify-content:center;padding:18px}.modal-backdrop.show{display:flex}.modal{width:min(680px,100%);max-height:85vh;overflow:auto;background:#0e1928;border:1px solid #2a4963;border-radius:16px;padding:20px;box-shadow:var(--shadow)}.modal-head{display:flex;justify-content:space-between;gap:10px;align-items:center}.modal h2{margin:0;font-size:17px}.script-content{white-space:pre-wrap;line-height:1.65;color:#bed1e3}.permission-log{display:grid;gap:10px;margin-top:14px}.permission-row{border:1px solid var(--line);border-radius:12px;background:#0a1420;padding:14px}.permission-row-head{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}.permission-row strong{font-size:13px}.permission-row time{font-size:10px;color:#71899f}.decision{font-size:10px;text-transform:uppercase;letter-spacing:.8px;border-radius:999px;padding:5px 8px}.decision.requested{color:var(--amber);background:#3a2b12}.decision.approved,.decision.executed{color:var(--green);background:#12352a}.decision.rejected,.decision.execution_failed{color:#ff9ba8;background:#3a1720}.permission-row pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#070d15;color:#aabdd0;padding:9px;border-radius:7px;font-size:10px}.error-banner{border:1px solid #63313d;background:#27131b;color:#ffc0c8;padding:11px 14px;border-radius:10px;margin:12px 0;display:none}
+    @keyframes globeTurn{to{transform:rotate(360deg)}}@keyframes orbitTurn{to{transform:rotate(360deg)}}@keyframes orbFloat{50%{transform:translateY(-4px)}}@keyframes breathe{50%{transform:scale(1.17);opacity:.7}}
+    @media(max-width:1150px){.overview-grid,.lower-grid{grid-template-columns:1fr 1fr}.orb-panel{grid-row:span 2}.mission-panel{min-height:440px}.result-panel{grid-column:1/-1}}
+    @media(max-width:760px){.shell{padding:16px}.top{align-items:flex-start;flex-direction:column}.top-actions{width:100%;flex-wrap:wrap}.overview-grid,.lower-grid{grid-template-columns:1fr}.orb-panel{grid-row:auto;min-height:355px}.mission-panel{min-height:370px}.hotbar{grid-template-columns:1fr 1fr}.result-panel{grid-column:auto}.service-state{width:100%;order:5}.overview-nav{overflow-x:auto}.footer-line{gap:12px;align-items:flex-start;flex-direction:column}}
+    @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation-duration:.01ms!important;animation-iteration-count:1!important;scroll-behavior:auto!important;transition-duration:.01ms!important}}
+  </style>
+  <style>
+    .discord-heading{display:flex;justify-content:space-between;align-items:center;gap:18px;margin-bottom:16px}.discord-summary,.discord-intro{color:var(--muted);font-size:12px;line-height:1.6}.discord-summary{margin:7px 0 0}.discord-heading-actions{display:flex;align-items:center;gap:9px}.discord-grid{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(330px,.9fr);gap:16px;align-items:start}.discord-grid>.panel{min-width:0}.discord-radar,.discord-assistant{min-height:370px}.discord-map,.discord-reminders{min-height:220px}.discord-intro{margin:10px 0 14px}.discord-notifications,.discord-reminders-list,.discord-search-results{display:grid;gap:9px;max-height:360px;overflow:auto}.discord-search-form{display:grid;grid-template-columns:1.3fr 1fr 1fr auto;gap:7px}.discord-search-form input{min-width:0;border:1px solid #29415a;border-radius:9px;padding:9px;background:#08121d;color:var(--text)}.discord-search-form button{padding:8px 10px;font-size:10px}.discord-search-note{font-size:10px;color:#718ba3;margin:7px 0}.discord-search-results:empty{display:none}.discord-search-result{padding:10px 11px;border:1px solid #27435b;border-radius:10px;background:#0a1521}.discord-search-result p{margin:7px 0;color:#b8cadd;font-size:11px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}.discord-search-result a{color:var(--cyan);font-size:10px;text-decoration:none}.discord-search-result .result-actions{margin-top:7px}.discord-search-result button{font-size:10px;padding:6px 8px}.discord-notice{padding:11px 12px;border:1px solid #20364e;border-radius:10px;background:#0a1521}.discord-notice-head{display:flex;justify-content:space-between;gap:10px;color:#dcecff;font-size:11px;font-weight:700}.discord-notice small{color:#728ba3;font-size:10px;font-weight:500}.discord-notice p{margin:7px 0 0;color:#a7bad0;font-size:11px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}.discord-command-form,.discord-reminder-form{display:grid;gap:9px}.discord-command-form textarea,.discord-reminder-form input{width:100%;resize:vertical;border:1px solid #29415a;border-radius:9px;padding:11px;background:#08121d;color:var(--text)}.discord-command-form button{justify-self:start}.discord-command-reply{min-height:60px;margin-top:12px;padding:11px;border:1px solid #20364e;border-radius:10px;background:#0a1521;color:#c3d5e5;font-size:12px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}.discord-suggestions{display:flex;flex-wrap:wrap;gap:7px;margin:11px 0}.discord-suggestions button{font-size:10px;padding:7px 9px}.discord-structure{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px;margin-top:13px}.discord-stat{padding:12px;border:1px solid #20364e;border-radius:10px;background:#0a1521}.discord-stat b{display:block;color:var(--cyan);font-size:19px}.discord-stat span{color:var(--muted);font-size:10px}.discord-server-list{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:6px}.discord-chip{padding:5px 8px;border:1px solid #233a51;border-radius:999px;color:#a8bed2;font-size:10px}.discord-reminder-row{display:grid;grid-template-columns:130px 1fr;gap:8px}.discord-reminder-row label{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:11px}.discord-reminder-row input[type=number]{min-width:55px}.discord-reminder{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 10px;border:1px solid #20364e;border-radius:9px;background:#0a1521}.discord-reminder span{font-size:11px;color:#bfd0e0}.discord-reminder small{display:block;color:#718ba3;font-size:10px;margin-top:3px}.discord-reminder button{padding:6px 8px;font-size:10px}.discord-loading{color:var(--muted);font-size:11px;padding:12px}
+    .conversation-panel{min-height:calc(100vh - 155px);display:flex;flex-direction:column;gap:14px}.conversation-toolbar{display:flex;gap:8px}.conversation-toolbar input{flex:1;min-width:0;border:1px solid #29415a;border-radius:9px;padding:10px 12px;background:#08121d;color:var(--text)}.conversation-log{display:flex;flex-direction:column;gap:13px;flex:1;min-height:300px;max-height:calc(100vh - 370px);overflow:auto;padding:4px 8px 10px;border:1px solid #1b2e42;border-radius:12px;background:#091320}.conversation-turn{display:grid;gap:7px;padding:10px 0;border-bottom:1px solid #17283a}.conversation-turn:last-child{border-bottom:0}.conversation-meta{display:flex;justify-content:space-between;gap:12px;color:#7690a9;font-size:10px}.conversation-meta span:last-child{text-transform:capitalize}.chat-bubble{max-width:min(900px,94%);padding:11px 13px;border:1px solid #20364e;border-radius:12px;background:#101e2d;color:#d9e8f7;font-size:13px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}.chat-bubble.user{justify-self:end;border-color:#22516a;background:#0d2635}.chat-bubble.assistant{justify-self:start}.chat-speaker{display:block;margin-bottom:4px;color:var(--cyan);font-size:9px;font-weight:800;letter-spacing:1px;text-transform:uppercase}.conversation-form{display:grid;gap:8px}.conversation-form textarea{width:100%;resize:vertical;border:1px solid #29415a;border-radius:10px;padding:12px;background:#08121d;color:var(--text);font:inherit;line-height:1.5}.conversation-compose{display:flex;align-items:center;justify-content:space-between;gap:10px}.conversation-status{color:var(--muted);font-size:11px}.conversation-status.error{color:#ff9daa}.conversation-empty{color:var(--muted);text-align:center;margin:auto;padding:25px;font-size:12px}
+    .screenshot-history-head{display:flex;justify-content:space-between;align-items:center;gap:12px}.screenshot-history-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:12px;margin-top:14px}.screenshot-history-card{min-width:0;border:1px solid #20364e;border-radius:12px;background:#091522;padding:11px}.screenshot-history-card img{display:block;width:100%;max-height:250px;object-fit:contain;background:#05080d;border-radius:8px;margin:9px 0}.screenshot-history-card .meta{font-size:10px;color:#8ba4bd;line-height:1.55;overflow-wrap:anywhere}.screenshot-history-card button{font-size:10px;padding:7px 9px}.screenshot-history-empty{color:var(--muted);padding:18px 8px;text-align:center;font-size:12px}
+    @media(max-width:950px){.discord-grid{grid-template-columns:1fr}.discord-radar,.discord-assistant{min-height:unset}.discord-search-form{grid-template-columns:1fr 1fr}}
+    @media(max-width:600px){.discord-heading{align-items:flex-start;flex-direction:column}.discord-heading-actions{width:100%;justify-content:space-between}.discord-reminder-row{grid-template-columns:1fr}.discord-structure{grid-template-columns:repeat(3,1fr)}.discord-search-form{grid-template-columns:1fr}.conversation-toolbar{flex-wrap:wrap}.conversation-toolbar input{flex-basis:100%}.conversation-compose{align-items:flex-start;flex-direction:column}.conversation-log{max-height:calc(100vh - 420px)}}
+
+    /* ── VIDEO STUDIO STYLES ── */
+    .video-studio-grid{display:grid;grid-template-columns:minmax(390px,1.18fr) minmax(360px,1fr);gap:16px;align-items:start}
+    .vs-card{background:linear-gradient(155deg,#0d1827,#09121d);border:1px solid var(--line);border-radius:15px;padding:18px;margin-bottom:16px}
+    .vs-card h3{font-size:13px;margin:0 0 12px;display:flex;align-items:center;justify-content:space-between;color:#bed3e6;text-transform:uppercase;letter-spacing:1px}
+    .vs-audio-row{display:grid;grid-template-columns:1fr auto;gap:8px;align-items:center}
+    .vs-audio-select{background:#08121d;color:var(--text);border:1px solid #29415a;border-radius:9px;padding:9px;width:100%}
+    .vs-engine-cards{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0}
+    .vs-engine-option{border:1px solid #243c54;background:#0a1624;border-radius:11px;padding:12px;cursor:pointer;transition:.2s}
+    .vs-engine-option:hover,.vs-engine-option.active{border-color:var(--cyan);background:#0d2338;box-shadow:0 0 18px #54dcff26}
+    .vs-engine-title{font-weight:700;color:#fff;font-size:13px;display:flex;align-items:center;gap:6px}
+    .vs-engine-desc{font-size:11px;color:var(--muted);margin-top:5px;line-height:1.4}
+    .vs-scenes-scroll{max-height:360px;overflow-y:auto;padding-right:6px;display:grid;gap:8px}
+    .vs-scenes-scroll::-webkit-scrollbar{width:6px}
+    .vs-scenes-scroll::-webkit-scrollbar-thumb{background:#233e57;border-radius:4px}
+    .vs-scene-row{border:1px solid #1f354c;background:#081320;border-radius:10px;padding:9px;display:grid;grid-template-columns:85px 1fr 125px auto;gap:8px;align-items:center}
+    .vs-scene-row input,.vs-scene-row select{background:#060e18;border:1px solid #21374f;border-radius:6px;padding:7px;color:#fff;font-size:12px}
+    .vs-stills-gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:10px;margin-top:12px}
+    .vs-still-card{background:#060e18;border:1px solid #20364d;border-radius:9px;overflow:hidden;position:relative}
+    .vs-still-card img{width:100%;aspect-ratio:9/16;object-fit:cover;display:block}
+    .vs-still-card span{position:absolute;bottom:4px;right:4px;background:#000000bb;padding:2px 6px;font-size:10px;border-radius:4px;color:#54dcff}
+    .vs-terminal{background:#04080f;border:1px solid #1c2e42;border-radius:9px;padding:10px;font:11px Consolas,monospace;color:#9bc5e6;max-height:140px;overflow-y:auto;white-space:pre-wrap;line-height:1.5}
+    .vs-progress-bar{height:8px;background:#132233;border-radius:99px;overflow:hidden;margin:12px 0}
+    .vs-progress-fill{height:100%;width:0%;background:linear-gradient(90deg,#2294d2,#54dcff);border-radius:99px;transition:width .3s ease}
+    @media(max-width:980px){.video-studio-grid{grid-template-columns:1fr}}
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header class="top">
+      <div class="brand"><div class="brand-mark">J</div><div><h1>J.A.R.V.I.S.</h1><p>Voice-first companion · Overview preview</p></div></div>
+      <div class="top-actions">
+        <a class="top-link" href="/desktop" id="oldUiLink">Open current panel ↗</a>
+        <span id="serviceState" class="service-state"><i class="led"></i>Checking service…</span>
+        <button id="micButton" class="quiet mic-state" type="button">Checking mic…</button>
+        <button id="serviceButton" class="primary" type="button">Start JARVIS</button>
+      </div>
+    </header>
+
+    <nav class="overview-nav" aria-label="JARVIS sections">
+      <button class="nav-item active" type="button" data-page="overview">⌂ &nbsp;Overview</button>
+      <button class="nav-item" type="button" data-page="chat">◉ &nbsp;Chat</button>
+      <button class="nav-item" type="button" data-page="discord">🎮 &nbsp;Discord Manager</button>
+      <button class="nav-item" type="button" data-page="permissions">⛨ &nbsp;Permission history <span id="permissionNavCount"></span></button>
+      <button class="nav-item" type="button" data-page="video-studio">🎬 &nbsp;Video Studio</button>
+    </nav>
+
+    <section class="page active" id="page-overview">
+      <div id="errorBanner" class="error-banner" role="status"></div>
+      <div class="overview-grid">
+        <section class="panel orb-panel">
+          <div class="eyebrow">JARVIS live state</div>
+          <div class="orb-wrap">
+            <div class="orb-glow"></div>
+            <svg class="orb" id="jarvisOrb" data-state="idle" viewBox="0 0 300 300" role="img" aria-label="JARVIS state orb">
+              <defs>
+                <radialGradient id="coreFill"><stop offset="0" stop-color="#66ebff" stop-opacity=".14"/><stop offset=".75" stop-color="#158fca" stop-opacity=".035"/><stop offset="1" stop-color="#07101b" stop-opacity="0"/></radialGradient>
+                <linearGradient id="wire" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#7beeff" stop-opacity=".76"/><stop offset=".52" stop-color="#48bfff" stop-opacity=".22"/><stop offset="1" stop-color="#9b8cff" stop-opacity=".58"/></linearGradient>
+                <filter id="softGlow"><feGaussianBlur stdDeviation="2.2" result="blur"/><feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+              </defs>
+              <g class="globe" fill="none" stroke="url(#wire)" stroke-width=".85" filter="url(#softGlow)">
+                <circle class="core" cx="150" cy="150" r="98" fill="url(#coreFill)" stroke="#54dcff" stroke-opacity=".55" stroke-width="1.4"/>
+                <ellipse cx="150" cy="150" rx="31" ry="98"/><ellipse cx="150" cy="150" rx="62" ry="98"/><ellipse cx="150" cy="150" rx="82" ry="98"/>
+                <ellipse cx="150" cy="150" rx="98" ry="27"/><ellipse cx="150" cy="150" rx="98" ry="56"/><ellipse cx="150" cy="150" rx="98" ry="80"/>
+                <path d="M58 150h184M67 112h166M67 188h166" stroke-opacity=".34"/>
+              </g>
+              <g class="orbit" fill="none" stroke="#58dbff" stroke-opacity=".58" stroke-width="1">
+                <ellipse cx="150" cy="150" rx="134" ry="36" transform="rotate(-24 150 150)"/><circle cx="18" cy="91" r="3" fill="#a2f6ff"/><circle cx="278" cy="211" r="2.6" fill="#67dfff"/>
+              </g>
+              <g class="orbit delay" fill="none" stroke="#7b9cff" stroke-opacity=".42" stroke-width=".8">
+                <ellipse cx="150" cy="150" rx="126" ry="28" transform="rotate(27 150 150)"/><circle cx="42" cy="207" r="2.5" fill="#a7d7ff"/><circle cx="254" cy="83" r="2.2" fill="#a7d7ff"/>
+              </g>
+            </svg>
+            <div class="orb-label"><span class="orb-name">JARVIS</span><span class="orb-sub">AI CORE</span><span class="orb-version">LIVE COMPANION</span></div>
+          </div>
+          <div id="orbStateLabel" class="state-label">Standby</div>
+          <div id="modelPill" class="model-pill">Voice model · —</div>
+          <div id="connections" class="connection-row" aria-label="Connections"></div>
+        </section>
+
+        <section class="panel mission-panel">
+          <div class="mission-head">
+            <div><div class="eyebrow">Live mission</div><h2 class="section-title">What JARVIS is doing</h2></div>
+            <span id="missionState" class="mission-state">Ready</span>
+          </div>
+          <div id="missionRequest" class="mission-request" hidden></div>
+          <div id="missionEmpty" class="mission-empty"><b>Ready when you are</b>Speak to JARVIS as usual. The current task and its real progress will appear here.</div>
+          <div id="missionSteps" class="steps" hidden></div>
+          <div id="missionWait" class="wait-note" hidden></div>
+          <div class="approval-heading" style="margin-top:auto;padding-top:10px">
+            <div><div class="eyebrow">Your decision</div><div class="section-title" style="font-size:14px">Permissions requested</div></div>
+            <span id="approvalCount" class="count">None waiting</span>
+          </div>
+          <div id="approvalList" class="approval-list"><div class="mission-empty" style="padding:12px">No action is waiting for approval.</div></div>
+          <a class="approval-history-link" href="#permissions" data-goto="permissions" style="margin-top:10px">View permission history →</a>
+        </section>
+
+        <section class="panel result-panel">
+          <div class="eyebrow">Latest result</div><h2 class="section-title">Work to review</h2>
+          <div id="resultCard" class="result-card"><h3>No saved result yet</h3><p>When JARVIS creates a script, report, or other saved work, it will appear here for review.</p></div>
+          <div class="footer-line"><span id="clock">—</span><span>Results stay in their own workspace.</span></div>
+        </section>
+      </div>
+
+      <div class="lower-grid">
+        <section class="panel usage-panel">
+          <div class="eyebrow">This PC</div><h2 class="section-title">System usage</h2>
+          <div class="usage-line"><span>CPU</span><div class="meter"><i id="cpuMeter"></i></div><b id="cpuValue">—</b></div>
+          <div class="usage-line"><span>RAM</span><div class="meter ram"><i id="ramMeter"></i></div><b id="ramValue">—</b></div>
+          <div class="usage-foot" id="diskValue">Disk availability · —</div>
+        </section>
+        <section class="panel hotbar-panel">
+          <div class="hotbar-head"><div><div class="eyebrow">Your four actions</div><h2 class="section-title">Hotbar</h2></div><button id="customizeHotbar" class="quiet" type="button">Customize</button></div>
+          <div id="hotbar" class="hotbar"></div>
+        </section>
+        <section class="panel result-panel">
+          <div class="eyebrow">Session</div><h2 class="section-title">Last voice exchange</h2>
+          <div id="lastExchange" class="result-card"><h3>Waiting for a voice turn</h3><p>When the live voice session provides its transcript, the latest exchange will be summarized here.</p></div>
+        </section>
+      </div>
+
+      <!-- API & Model Consumption Matrix -->
+      <section class="panel" style="margin-top:14px;padding:16px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
+          <div>
+            <div class="eyebrow">Telemetry & Quota Tracking</div>
+            <h2 class="section-title" style="margin:0">API & Model Consumption</h2>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span id="nextApiOverallBadge" class="mission-state" style="color:#10b981;border-color:rgba(16,185,129,0.3)">All Systems Healthy</span>
+            <button class="quiet" type="button" onclick="resetNextApiUsage()">Reset stats</button>
+          </div>
+        </div>
+
+        <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(200px, 1fr));gap:12px;margin-bottom:12px;">
+          <div style="background:rgba(255,255,255,0.02);border:1px solid var(--line, #1c2b3d);border-radius:10px;padding:12px;">
+            <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--muted);font-weight:600;">
+              <span>Google Gemini</span>
+              <span id="nextGeminiHealth" style="color:#10b981;font-size:11px">● Healthy</span>
+            </div>
+            <div style="font-size:20px;font-weight:700;color:#fff;margin:6px 0;" id="nextGeminiTotal">0 reqs</div>
+            <div style="font-size:11px;color:var(--muted);display:flex;justify-content:space-between;">
+              <span>Success: <strong id="nextGeminiSuccess" style="color:#38bdf8">0</strong></span>
+              <span>429 RateLimit: <strong id="nextGemini429" style="color:#f43f5e">0</strong></span>
+            </div>
+          </div>
+
+          <div style="background:rgba(255,255,255,0.02);border:1px solid var(--line, #1c2b3d);border-radius:10px;padding:12px;">
+            <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--muted);font-weight:600;">
+              <span>OpenRouter</span>
+              <span id="nextOpenrouterHealth" style="color:#64748b;font-size:11px">● Standby</span>
+            </div>
+            <div style="font-size:20px;font-weight:700;color:#fff;margin:6px 0;" id="nextOpenrouterTotal">0 reqs</div>
+            <div style="font-size:11px;color:var(--muted);display:flex;justify-content:space-between;">
+              <span>Success: <strong id="nextOpenrouterSuccess" style="color:#38bdf8">0</strong></span>
+              <span>429 RateLimit: <strong id="nextOpenrouter429" style="color:#f43f5e">0</strong></span>
+            </div>
+          </div>
+        </div>
+
+        <div style="background:rgba(0,0,0,0.25);border:1px solid var(--line, #1c2b3d);border-radius:10px;padding:12px;">
+          <div style="font-size:11px;font-weight:700;color:var(--muted);margin-bottom:8px;text-transform:uppercase;letter-spacing:0.5px;">Active Models Breakdown</div>
+          <div id="nextModelsList" style="display:flex;flex-direction:column;gap:6px;max-height:160px;overflow-y:auto;">
+            <div style="font-size:12px;color:var(--muted);padding:4px 0;">No model activity recorded yet in this session.</div>
+          </div>
+        </div>
+      </section>
+    </section>
+
+    <section class="page" id="page-chat">
+      <section class="panel conversation-panel">
+        <div class="mission-head"><div><div class="eyebrow">Conversation archive</div><h2 class="section-title">Chat with JARVIS</h2><p class="discord-intro">Spoken and typed exchanges are gathered here and saved locally on this PC.</p></div><span class="mission-state">Local · private</span></div>
+        <div class="conversation-toolbar"><input id="conversationSearch" type="search" placeholder="Search this conversation…" aria-label="Search conversation history"><button id="loadOlderConversation" class="quiet" type="button" hidden>Load older messages</button><button id="refreshConversation" class="quiet" type="button">Refresh</button></div>
+        <div id="conversationLog" class="conversation-log" aria-live="polite"><div class="mission-empty">Loading your conversation…</div></div>
+        <form id="conversationForm" class="conversation-form"><textarea id="conversationInput" rows="3" placeholder="Write a message to JARVIS…" aria-label="Message to JARVIS"></textarea><div class="conversation-compose"><span id="conversationStatus" class="conversation-status">Your voice conversations will appear here too.</span><button id="sendConversation" class="primary" type="submit">Send to JARVIS</button></div></form>
+      </section>
+      <section class="panel" style="margin-top:16px">
+        <div class="screenshot-history-head"><div><div class="eyebrow">Visual audit trail</div><h2 class="section-title">JARVIS screenshot history</h2><p class="discord-intro">Review the exact captures JARVIS made, with time, capture method, and original resolution.</p></div><button id="refreshScreenshotHistory" class="quiet" type="button">Refresh</button></div>
+        <div id="screenshotHistoryStatus" class="screenshot-history-empty">Loading local screenshot history…</div>
+        <div id="screenshotHistoryGrid" class="screenshot-history-grid"></div>
+      </section>
+    </section>
+
+    <section class="page" id="page-discord">
+      <div id="discordBanner" class="error-banner" role="status"></div>
+      <div class="discord-heading panel">
+        <div><div class="eyebrow">Discord command centre</div><h2 class="section-title">Your server, with JARVIS context</h2><p id="discordSummary" class="discord-summary">Connecting to Discord status…</p></div>
+        <div class="discord-heading-actions"><span id="discordConnection" class="mission-state">Checking…</span><button id="refreshDiscord" class="quiet" type="button">Refresh</button></div>
+      </div>
+      <div class="discord-grid">
+        <section class="panel discord-radar">
+          <div class="mission-head"><div><div class="eyebrow">Server radar</div><h2 class="section-title">Recent messages & mentions</h2></div><span id="discordMessageCount" class="mission-state">—</span></div>
+          <p class="discord-intro">A compact inbox of recent activity the bot can see. Choose what JARVIS should summarize or help you answer.</p>
+          <form id="discordSearchForm" class="discord-search-form"><input id="discordSearchQuery" placeholder="Search recent messages…" aria-label="Message search phrase" required><input id="discordSearchChannel" placeholder="Channel (optional)" aria-label="Optional channel filter"><input id="discordSearchAuthor" placeholder="Author (optional)" aria-label="Optional author filter"><button class="quiet" type="submit">Search messages</button></form>
+          <p class="discord-search-note">Search checks up to the latest 100 messages in each of 15 text channels at a time.</p>
+          <div id="discordSearchResults" class="discord-search-results" aria-live="polite"></div>
+          <div id="discordNotifications" class="discord-notifications"><div class="mission-empty">Loading recent Discord activity…</div></div>
+          <div class="result-actions"><button id="summarizeDiscord" class="quiet" type="button">Summarize recent activity</button><button id="refreshDiscordMessages" class="quiet" type="button">Refresh activity</button></div>
+        </section>
+        <section class="panel discord-assistant">
+          <div class="eyebrow">Work with JARVIS</div><h2 class="section-title">Ask for a Discord action</h2>
+          <p class="discord-intro">Ask in your own words: “Draft an announcement for #general” or “Create a study channel.” JARVIS will request approval before protected changes.</p>
+          <form id="discordCommandForm" class="discord-command-form"><textarea id="discordCommand" rows="4" placeholder="What should JARVIS do with Discord?"></textarea><button class="primary" type="submit">Send to JARVIS</button></form>
+          <div id="discordCommandReply" class="discord-command-reply" aria-live="polite">JARVIS’s reply and any requested approval will appear here.</div>
+          <div id="discordSuggestions" class="discord-suggestions"><button class="quiet" data-discord-command="Check recent Discord mentions and tell me what needs a reply." type="button">Check mentions</button><button class="quiet" data-discord-action="voice-test" type="button">Test voice audio</button><button class="quiet" data-discord-command="Use the read-only Discord server overview tool to summarize my configured server's channels, categories, voice rooms, and custom roles. Do not use command execution or change anything." type="button">Review server setup</button></div>
+          <a class="approval-history-link" href="#permissions" data-goto="permissions">Review permission history →</a>
+        </section>
+        <section class="panel discord-map">
+          <div class="eyebrow">Server map</div><h2 class="section-title">Structure at a glance</h2>
+          <p class="discord-intro">Read-only overview; use the JARVIS command box for changes instead of duplicating Discord’s controls.</p>
+          <div id="discordStructure" class="discord-structure"><div class="mission-empty">Loading server structure…</div></div>
+        </section>
+        <section class="panel discord-reminders">
+          <div class="eyebrow">Optional voice feature</div><h2 class="section-title">Voice reminders</h2>
+          <p class="discord-intro">Use this when you specifically want JARVIS to speak in Discord. General reminders can still be requested conversationally.</p>
+          <form id="voiceReminderForm" class="discord-reminder-form"><input id="discordReminderText" placeholder="What should JARVIS say?" required><div class="discord-reminder-row"><label>In <input id="discordReminderMinutes" type="number" min="1" max="720" value="15" required> minutes</label><input id="discordReminderChannel" placeholder="Voice channel (optional)"></div><button class="quiet" type="submit">Schedule voice reminder</button></form>
+          <div id="discordReminders" class="discord-reminders-list"><div class="mission-empty">Loading reminders…</div></div>
+        </section>
+      </div>
+    </section>
+
+    <section class="page" id="page-permissions">
+      <section class="panel">
+        <div class="mission-head"><div><div class="eyebrow">Security record</div><h2 class="section-title">Permission history</h2><p style="color:var(--muted);line-height:1.6">Requests to perform protected actions, your decision, and whether the action completed.</p></div><button id="refreshPermissions" class="quiet" type="button">Refresh</button></div>
+        <div id="permissionHistory" class="permission-log"><div class="mission-empty">Loading permission history…</div></div>
+      </section>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════ -->
+    <!-- VIDEO STUDIO SECTION                                    -->
+    <!-- ═══════════════════════════════════════════════════════ -->
+    <section class="page" id="page-video-studio">
+      <div id="videoStudioBanner" class="error-banner" role="status"></div>
+
+      <!-- Studio Header -->
+      <div class="panel" style="margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:14px">
+        <div>
+          <div class="eyebrow">Production Hub · Motion Graphics</div>
+          <h2 class="section-title" style="margin:4px 0 0">🎬 AI Motion Video Studio</h2>
+          <p style="color:var(--muted);font-size:12px;margin:5px 0 0">أنشئ فيديوهات موشن احترافية باللغة العربية والدارجة متزامنة مع الصوت وقوالب جاهزة.</p>
+        </div>
+        <div style="display:flex;align-items:center;gap:10px">
+          <span id="videoStudioStatusBadge" class="mission-state"><span class="led on"></span> جاهز للإنتاج</span>
+          <button id="refreshVideoStudio" class="quiet" type="button">تحديث</button>
+        </div>
+      </div>
+
+      <div class="video-studio-grid">
+        <!-- ── Left Column: Audio & Script & Config ── -->
+        <div>
+          <!-- 1. مساحة الصوت -->
+          <div class="vs-card">
+            <h3><span>🎵 1. الصوت والتعليق الصوتي</span> <small id="audioDurationBadge" style="color:var(--cyan);font-weight:600">0s</small></h3>
+            <p style="color:var(--muted);font-size:11px;margin:0 0 10px">اختر صوتاً مسجلاً مسبقاً أو ارفع ملف تعليق صوتي جديد (.mp3, .wav):</p>
+            <div class="vs-audio-row">
+              <select id="vsAudioSelect" class="vs-audio-select" aria-label="Audio selection">
+                <option value="">جاري تحميل الأصوات المتوفرة…</option>
+              </select>
+              <label class="quiet" style="padding:9px 12px;border-radius:9px;border:1px solid #29415a;cursor:pointer;font-size:12px;font-weight:700;display:inline-flex;align-items:center;gap:5px">
+                <span>📁 رفع صوت</span>
+                <input id="vsAudioFileInput" type="file" accept="audio/*" style="display:none">
+              </label>
+            </div>
+            <div style="margin-top:10px">
+              <audio id="vsAudioPlayer" controls style="width:100%;height:32px;border-radius:6px;outline:none"></audio>
+            </div>
+          </div>
+
+          <!-- 2. اختيار القالب والمحرك -->
+          <div class="vs-card">
+            <h3><span>🎨 2. القالب والمظهر البصري</span> <span style="font-size:10px;color:var(--muted)">2 ENGINES</span></h3>
+            <div class="vs-engine-cards">
+              <label class="vs-engine-option active" id="engineNeonCard">
+                <input type="radio" name="vsEngine" value="neon_stickman" checked>
+                <div class="vs-engine-title"><span style="color:#54dcff">⚡</span> Neon Stickman</div>
+                <div class="vs-engine-desc">خلفية سوداء، شبكة نيون ثلاثية الأبعاد، رجل العصا المتحرك، وأسلوب تقني/جيمنغ وسريع.</div>
+              </label>
+              <label class="vs-engine-option" id="engineAtharCard">
+                <input type="radio" name="vsEngine" value="athar_remotion">
+                <div class="vs-engine-title"><span style="color:#ffd27a">📜</span> Athar (أثر)</div>
+                <div class="vs-engine-desc">أسلوب وثائقي راقٍ، خطوط عربية فخمة، نصوص ذهبية متحركة بنظام كاريوكي.</div>
+              </label>
+            </div>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px">
+              <div>
+                <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;font-weight:700">الأبعاد (ASPECT RATIO)</label>
+                <select id="vsAspectRatio" class="vs-audio-select">
+                  <option value="9:16" selected>عمودي 9:16 (Shorts / Reels / TikTok)</option>
+                  <option value="16:9">أفقي 16:9 (YouTube Standard)</option>
+                </select>
+              </div>
+              <div>
+                <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;font-weight:700">لون النيون الأساسي</label>
+                <select id="vsAccentColor" class="vs-audio-select">
+                  <option value="cyan" selected>سماوي فاقع (Electric Cyan)</option>
+                  <option value="pink">وردي نيون (Neon Pink)</option>
+                  <option value="gold">ذهبي وثائقي (Luxury Gold)</option>
+                  <option value="emerald">أخضر إلكتروني (Cyber Emerald)</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3. محرر السكريبت والمشاهد -->
+          <div class="vs-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+              <h3 style="margin:0"><span>📝 3. السكريبت وتفصيل المشاهد</span></h3>
+              <div style="display:flex;gap:6px">
+                <button id="vsAutoSplitBtn" class="quiet" type="button" style="padding:5px 9px;font-size:11px">✨ تقسيم تلقائي</button>
+                <button id="vsAddSceneBtn" class="quiet" type="button" style="padding:5px 9px;font-size:11px">+ إضافة مشهد</button>
+              </div>
+            </div>
+            <p style="color:var(--muted);font-size:11px;margin:0 0 10px">اكتب السكريبت أو عناوين المشاهد وتوقيتها بالثواني:</p>
+            
+            <textarea id="vsFullScriptInput" rows="3" placeholder="الصق السكريبت الكامل هنا للتقسيم التلقائي..." style="width:100%;resize:vertical;border:1px solid #29415a;border-radius:9px;padding:10px;background:#08121d;color:var(--text);font-size:12px;margin-bottom:12px"></textarea>
+
+            <div style="display:grid;grid-template-columns:85px 1fr 125px 32px;gap:8px;padding:0 8px 4px;font-size:10px;color:var(--cyan);font-weight:700">
+              <span>⏱️ التوقيت</span>
+              <span>🏷️ عنوان المشهد في الفيديو</span>
+              <span>🎭 حركة وتعبير الشخصية</span>
+              <span></span>
+            </div>
+            <div id="vsScenesContainer" class="vs-scenes-scroll">
+              <!-- Dynamically rendered scene rows -->
+            </div>
+          </div>
+        </div>
+
+        <!-- ── Right Column: Previews & Render & Output ── -->
+        <div>
+          <!-- 4. المعاينة السريعة -->
+          <div class="vs-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+              <h3 style="margin:0"><span>👁️ 4. معاينة المشاهد الحالية</span></h3>
+              <button id="vsGenerateStillsBtn" class="quiet" type="button" style="padding:6px 11px;font-size:11px">🖼️ إنشاء صور المعاينة</button>
+            </div>
+            <p style="color:var(--muted);font-size:11px;margin:0">أنشئ صوراً ثابتة سريعة لكل مشهد للتحقق من الخطوط والتنسيق قبل رندر الفيديو الكامل:</p>
+            
+            <div id="vsStillsGallery" class="vs-stills-gallery">
+              <div style="grid-column:1/-1;text-align:center;padding:25px;color:var(--muted);font-size:11px;border:1px dashed #243b52;border-radius:9px">
+                اضغط على "إنشاء صور المعاينة" لعرض لقطات من المشاهد.
+              </div>
+            </div>
+          </div>
+
+          <!-- 5. لوحة الإنتاج والرندر -->
+          <div class="vs-card">
+            <h3><span>🚀 5. إنتاج ورندر الفيديو</span></h3>
+            <button id="vsStartRenderBtn" class="primary" type="button" style="width:100%;padding:14px;font-size:14px;letter-spacing:1px;font-weight:800;display:flex;align-items:center;justify-content:center;gap:8px">
+              <span>🎬 إطلاق إنتاج الفيديو الكامل</span>
+            </button>
+
+            <div class="vs-progress-bar">
+              <div id="vsProgressFill" class="vs-progress-fill"></div>
+            </div>
+            <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:8px">
+              <span id="vsStageLabel">الحالة: جاهز</span>
+              <span id="vsPercentLabel">0%</span>
+            </div>
+
+            <div id="vsTerminalLog" class="vs-terminal">جاهز لبدء الإنتاج...</div>
+          </div>
+
+          <!-- 6. مشغل الفيديو النهائي -->
+          <div class="vs-card">
+            <h3><span>🎥 6. الفيديو النهائي</span></h3>
+            <div id="vsVideoWrap" style="background:#04080f;border:1px solid #1c2e42;border-radius:10px;min-height:220px;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative">
+              <video id="vsVideoPlayer" controls playsinline style="width:100%;max-height:480px;display:none;background:#000;border-radius:9px"></video>
+              <div id="vsVideoPlaceholder" style="text-align:center;padding:20px;color:var(--muted);font-size:12px">
+                <span>📹 سيظهر الفيديو النهائي هنا بمجرد اكتمال الرندر.</span>
+              </div>
+            </div>
+            <div style="display:flex;gap:10px;margin-top:12px">
+              <a id="vsDownloadBtn" class="primary" href="#" download="final_video.mp4" style="flex:1;text-align:center;text-decoration:none;padding:10px;border-radius:9px;font-size:12px;font-weight:700;display:none">⬇️ تحميل الفيديو MP4</a>
+              <button id="vsReloadVideoBtn" class="quiet" type="button" style="display:none">🔄 تحديث المشغل</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <div class="footer-line"><span>New interface preview · current panel remains available</span><a class="top-link" href="/desktop" id="footerOldLink">Return to current panel ↗</a></div>
+  </div>
+
+  <div id="scriptModal" class="modal-backdrop" role="presentation"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="scriptModalTitle"><div class="modal-head"><h2 id="scriptModalTitle">Saved script</h2><button id="closeScriptModal" class="quiet" type="button">Close</button></div><div id="scriptModalBody" class="script-content"></div><div class="result-actions"><a id="classicStudioLink" class="quiet" href="/desktop" target="_blank" rel="noreferrer">Open current panel ↗</a></div></section></div>
+  <div id="hotbarModal" class="modal-backdrop" role="presentation"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="hotbarModalTitle"><div class="modal-head"><h2 id="hotbarModalTitle">Customize four actions</h2><button id="closeHotbarModal" class="quiet" type="button">Close</button></div><p style="color:var(--muted)">Choose the four shortcuts you want on Overview.</p><div id="hotbarChoices" style="display:grid;gap:10px"></div><div class="result-actions"><button id="saveHotbar" class="primary" type="button">Save actions</button></div></section></div>
+
+  <script>
+  (()=>{
+    const token=new URLSearchParams(location.search).get('token')||'';
+    const $=id=>document.getElementById(id);
+    const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const api=async(path,options={})=>fetch(path,{...options,headers:{...(options.headers||{}),'X-Jarvis-Token':token,'Content-Type':'application/json'}});
+    const actionCatalog=[
+      {id:'script',label:'Create a video script',detail:'Open AI Video Studio',icon:'✦',command:'Generate a 60-second AI video script about a topic I choose.'},
+      {id:'whatsapp',label:'Check WhatsApp',detail:'Unread messages',icon:'◉',command:'Check WhatsApp unread messages and notifications.'},
+      {id:'discord',label:'Join Discord voice',detail:'Speak once, then leave',icon:'◖',command:'Use Discord to join my default voice channel and speak a brief greeting, then leave.'},
+      {id:'status',label:'System status',detail:'CPU and memory',icon:'⌁',command:'Show me the current PC system status.'},
+      {id:'browser',label:'Read current page',detail:'Managed browser',icon:'▤',command:'Read the current browser page and summarize it.'},
+      {id:'files',label:'Search project files',detail:'Linked workspace',icon:'⌕',command:'Search the linked workspace for a file or code I specify.'},
+      {id:'reminder',label:'Schedule a reminder',detail:'Discord voice reminder',icon:'◷',command:'Schedule a Discord voice reminder for a time I specify.'},
+      {id:'screen',label:'Inspect my screen',detail:'Asks before capture',icon:'▣',command:'I want you to inspect my screen. First tell me what you need to capture and ask my permission.'}
+    ];
+    let latestTasks=[],pending=[],overview={},permissionEvents=[],conversationTurns=[],conversationHasMore=false,conversationLoading=false,screenshotHistoryUrls=[];
+    const defaultHotbar=['script','whatsapp','discord','status'];
+    const getHotbar=()=>{try{const ids=JSON.parse(localStorage.getItem('jarvis-next-hotbar')||'null');return Array.isArray(ids)&&ids.length===4?ids:defaultHotbar}catch(_){return defaultHotbar}};
+    const stateLabel={starting:'Starting',connecting:'Connecting',listening:'Listening',working:'Working',speaking:'Speaking',reconnecting:'Reconnecting',stopped:'Stopped',approval:'Needs your approval'};
+    function setState(state){const orb=$('jarvisOrb');orb.dataset.state=state;orb.parentElement.dataset.state=state;$('orbStateLabel').textContent=stateLabel[state]||'Standby'}
+    function statusLed(state){if(['connected','ready','listening','speaking'].includes(state))return'on';if(['not_configured','not_paired','disconnected','stopped'].includes(state))return'off';return'wait'}
+    function renderConnections(rows){$('connections').innerHTML=Object.entries(rows).map(([name,state])=>`<span class="connection"><i class="led ${statusLed(state)}"></i>${esc(name)} · ${esc(state.replaceAll('_',' '))}</span>`).join('')}
+    function renderUsage(pc={}){for(const [key,id] of [['cpu_percent','cpu'],['memory_percent','ram']]){const n=Number(pc[key]);$(id+'Value').textContent=Number.isFinite(n)?`${Math.round(n)}%`:'—';$(id+'Meter').style.width=Number.isFinite(n)?`${Math.max(0,Math.min(100,n))}%`:'0%'}$('diskValue').textContent=pc.disk_free_gib!=null?`Disk availability · ${pc.disk_free_gib} GB free`:'Disk availability · unavailable'}
+    function formatTime(iso){if(!iso)return'';try{return new Date(iso).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}catch(_){return''}}
+    function renderMission(task){const req=$('missionRequest'),empty=$('missionEmpty'),steps=$('missionSteps'),wait=$('missionWait'),pill=$('missionState');if(!task){req.hidden=true;empty.hidden=false;steps.hidden=true;wait.hidden=true;pill.textContent='Ready';$('missionSteps').innerHTML='';return}
+      empty.hidden=true;req.hidden=false;steps.hidden=false;req.textContent=task.request||'JARVIS task';pill.textContent=({running:'In progress',queued:'Queued',awaiting_confirmation:'Needs your approval',completed:'Completed',failed:'Could not complete',cancelled:'Cancelled'})[task.state]||task.state;
+      const events=task.events||[];const currentActive=['running','queued','awaiting_confirmation'].includes(task.state);const eventList=events.slice(-7);steps.innerHTML=eventList.map((event,index)=>{const isLast=index===eventList.length-1;const done=!isLast||!currentActive;const label=event.detail||'Task update';return `<div class="step ${done?'done':''} ${isLast&&currentActive?'current':''}"><span class="step-dot">${done?'✓':isLast?'•':'·'}</span><span>${esc(label)}</span><small>${esc(formatTime(event.at))}</small></div>`}).join('')||`<div class="step current"><span class="step-dot">•</span><span>JARVIS received the task</span><small>${esc(formatTime(task.updated_at))}</small></div>`;
+      if(task.state==='awaiting_confirmation'){wait.hidden=false;wait.textContent='JARVIS is waiting for your decision below. The prepared action has not run yet.'}else if(task.state==='failed'){wait.hidden=false;wait.textContent=events.at(-1)?.detail||'JARVIS could not complete this task.'}else{wait.hidden=true}
+      if(currentActive)setState(task.state==='awaiting_confirmation'?'approval':'working');
+    }
+    function friendlyTool(name){return ({take_screenshot:'Capture a screen image',analyze_screen:'Analyze screen contents',inspect_screen_selection_or_cursor:'Inspect selected screen area',run_allowed_command:'Run a computer command',run_background_command:'Run a background command',manage_file:'Change or remove a file',apply_code_edit:'Apply a code edit',create_discord_channel:'Create a Discord channel',create_discord_category:'Create a Discord category',delete_discord_channel:'Delete a Discord channel',delete_discord_message:'Delete a Discord message',create_discord_role:'Create a Discord role',assign_discord_role:'Assign a Discord role'})[name]||String(name||'Protected action').replaceAll('_',' ')}
+    function renderPending(items){pending=items||[];$('approvalCount').textContent=pending.length?`${pending.length} waiting`:'None waiting';$('permissionNavCount').textContent=pending.length?`(${pending.length})`:'';if(pending.length){setState('approval');$('missionState').textContent='Needs your approval'}if(!pending.length){$('approvalList').innerHTML='<div class="mission-empty" style="padding:12px">No action is waiting for approval.</div>';return}
+      $('approvalList').innerHTML=pending.map(item=>`<article class="approval-card" data-token="${esc(item.token)}"><h3>${esc(friendlyTool(item.tool))}</h3><p>Review this exact action before it runs.</p><pre class="approval-details">${esc(JSON.stringify(item.arguments||{},null,2))}</pre><div class="approval-actions"><button class="primary" data-approve="${esc(item.token)}" type="button">Approve & run</button><button class="danger" data-reject="${esc(item.token)}" type="button">Reject</button></div></article>`).join('');
+      $('approvalList').querySelectorAll('[data-approve]').forEach(button=>button.onclick=()=>decide(button.dataset.approve,'approve',button));$('approvalList').querySelectorAll('[data-reject]').forEach(button=>button.onclick=()=>decide(button.dataset.reject,'reject',button));
+    }
+    async function decide(tokenValue,decision,button){button.disabled=true;button.textContent=decision==='approve'?'Running…':'Rejecting…';try{const response=await api('/api/permissions/'+decision,{method:'POST',body:JSON.stringify({token:tokenValue})});const data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'Could not update the approval.');showMessage(decision==='approve'?(data.message||'Approved. The result is recorded.'):'Rejected. The action was not run.');await refreshAll();}catch(error){showMessage(error.message,true);button.disabled=false;button.textContent=decision==='approve'?'Approve & run':'Reject'}}
+    function showMessage(message,isError=false){const banner=$('errorBanner');banner.style.display='block';banner.textContent=message;banner.style.borderColor=isError?'#63313d':'#246050';banner.style.background=isError?'#27131b':'#0e261f';banner.style.color=isError?'#ffc0c8':'#a5efd2';setTimeout(()=>banner.style.display='none',5000)}
+    async function refreshAll(){try{const [overviewResponse,tasksResponse,pendingResponse,feedResponse]=await Promise.all([api('/api/overview'),api('/api/tasks'),api('/api/permissions/pending'),api('/api/jarvis/live-feed')]);
+        if(overviewResponse.ok){overview=await overviewResponse.json();const svc=overview.service||{};const state=svc.state||'stopped';const activeTask=(latestTasks.find(t=>['running','queued','awaiting_confirmation'].includes(t.state))||null);const actualState=activeTask?.state==='awaiting_confirmation'?'approval':(activeTask?'working':state);setState(actualState);$('serviceState').innerHTML=`<i class="led ${statusLed(state)}"></i>${esc(stateLabel[state]||state)}`;$('serviceButton').textContent=['listening','working','speaking','connecting','starting','reconnecting'].includes(state)?'Stop JARVIS':'Start JARVIS';const taskModel=svc.task_model||{};const taskModelActive=['working','awaiting_confirmation'].includes(taskModel.state);$('modelPill').textContent=taskModelActive?`Task model · ${taskModel.provider||'provider'} · ${taskModel.model||'selecting'}`:(state==='listening'||state==='working'||state==='speaking'?`Active voice model · ${svc.active_model||'unknown'}`:`Voice model · ${svc.configured_live_model||'not configured'}`);$('micButton').textContent=overview.microphone_muted?'Unmute microphone':'Mute microphone';$('micButton').classList.toggle('danger',!!overview.microphone_muted);$('micButton').classList.toggle('quiet',!overview.microphone_muted);renderConnections(overview.connections||{});renderUsage(overview.pc||{});renderNextApiUsage(overview.api_usage||{});}
+        if(tasksResponse.ok){const data=await tasksResponse.json();latestTasks=data.all_tasks||[];const active=latestTasks.find(t=>['running','queued','awaiting_confirmation'].includes(t.state));renderMission(active||latestTasks[0]||null);}
+        if(pendingResponse.ok){const data=await pendingResponse.json();renderPending(data.pending||[])}
+        if(feedResponse.ok){const feed=await feedResponse.json();renderLatestResult(feed.scripts||[],latestTasks);renderExchange(latestTasks)}if($('page-chat').classList.contains('active'))loadConversation(false)
+      }catch(error){showMessage('Cannot refresh JARVIS status: '+error.message,true)}}
+    function renderLatestResult(scripts,tasks=[]){const script=scripts&&scripts[0];const recent=tasks.find(task=>['completed','failed','awaiting_confirmation'].includes(task.state));const card=$('resultCard');if(script&&(!recent||new Date(recent.updated_at).getTime()<script.created_at*1000)){card.innerHTML=`<h3>🎬 ${esc(script.title||'Saved video script')}</h3><p>AI Video Studio · ~${esc(script.duration||'—')} seconds · ${esc(new Date((script.created_at||0)*1000).toLocaleString())}</p><div class="result-actions"><button class="quiet" id="previewLatestScript" type="button">Preview script</button><a class="quiet" href="/desktop?token=${encodeURIComponent(token)}" target="_blank" rel="noreferrer">Open AI Video Studio ↗</a></div>`;$('previewLatestScript').onclick=()=>openScript(script.id);return}if(recent){const events=recent.events||[];const last=events.at(-1);const response=recent.assistant_response||'';const meaningful=events.filter(event=>event.metadata?.tool||/Finished |verified|created|opened|moved|saved|deleted|sent|search/i.test(event.detail||''));const status=recent.state==='completed'?'✓ Task completed':recent.state==='failed'?'Task needs attention':'Waiting for approval';card.innerHTML=`<h3>${status}</h3><div class="result-request"><b>You asked</b><br>${esc(recent.request||'Task request')}</div><div><div class="eyebrow" style="font-size:9px;margin-bottom:5px">JARVIS result</div><div class="result-response">${esc(response||last?.detail||'No final response was recorded for this task.')}</div></div>${meaningful.length?`<details class="result-steps"><summary>${meaningful.length} recorded step${meaningful.length===1?'':'s'}</summary><ul>${meaningful.slice(-8).map(event=>`<li>${esc(event.detail||'Completed')}</li>`).join('')}</ul></details>`:''}<div class="result-actions">${response?'<button class="quiet" id="copyLatestResult" type="button">Copy response</button>':''}<span style="margin-left:auto;color:#718ba3;font-size:10px;align-self:center">${esc(formatTime(recent.updated_at))}</span></div>`;const copy=$('copyLatestResult');if(copy)copy.onclick=async()=>{try{await navigator.clipboard.writeText(response);showMessage('Response copied.')}catch{showMessage('Could not copy the response.',true)}};return}card.innerHTML='<h3>No completed task yet</h3><p>Your latest task request and JARVIS’s full response will appear here once a task finishes.</p>'}
+    async function openScript(id){try{const response=await api('/api/ai-studio/script?id='+encodeURIComponent(id));const data=await response.json();if(!response.ok||!data.script)throw new Error(data.error||'Script unavailable');const script=data.script;const scenes=(script.scenes||[]).map(scene=>`Scene ${scene.scene_number||''} · ${scene.timecode||''}\n${scene.narration||''}\nVisual: ${scene.visual_description||''}\nPrompt: ${scene.ai_image_prompt||''}`).join('\n\n');$('scriptModalTitle').textContent=script.title||'Saved script';$('scriptModalBody').textContent=[...(script.hooks||[]).map((hook,index)=>`Hook ${index+1}: ${hook}`),scenes,`Call to action: ${script.call_to_action||''}`,`Music: ${script.soundtrack_suggestion||''}`,`Hashtags: ${(script.hashtags||[]).join(' ')}`].filter(Boolean).join('\n\n');$('classicStudioLink').href='/desktop?token='+encodeURIComponent(token);$('scriptModal').classList.add('show')}catch(error){showMessage(error.message,true)}}
+    function renderExchange(tasks){const task=tasks.find(t=>t.channel==='voice'&&(t.assistant_response||t.events?.some(e=>/Jarvis is responding:/i.test(e.detail||''))));if(!task)return;const chunks=(task.events||[]).filter(e=>/Jarvis is responding:/i.test(e.detail||'')).map(e=>e.detail.replace(/^Jarvis is responding:\s*/i,''));const response=task.assistant_response||chunks.join(' ');$('lastExchange').innerHTML=`<div class="exchange-label">You said</div><div class="exchange-copy">${esc(task.request||'Voice request')}</div><div class="exchange-label">JARVIS replied</div><div class="exchange-copy">${esc(response||'JARVIS completed the voice response.')}</div><small class="exchange-time">${esc(formatTime(task.updated_at))}</small>`}
+    function renderConversation(filter=''){const root=$('conversationLog');const needle=String(filter||'').trim().toLocaleLowerCase();const turns=conversationTurns.filter(turn=>!needle||`${turn.user_text||''} ${turn.assistant_text||''}`.toLocaleLowerCase().includes(needle));if(!turns.length){root.innerHTML=`<div class="conversation-empty">${needle?'No messages match this search.':'Your conversation will appear here. Talk to JARVIS by voice or send a message below.'}</div>`;return}root.innerHTML=turns.map(turn=>{const date=new Date(Number(turn.created_at)*1000);const time=Number.isNaN(date.getTime())?'':date.toLocaleString();const status=turn.status==='in_progress'?' · working':turn.status==='awaiting_confirmation'?' · approval needed':turn.status==='failed'?' · failed':turn.status==='interrupted'?' · interrupted':'';return `<article class="conversation-turn"><div class="conversation-meta"><span>${esc(turn.channel==='voice'?'Voice':'Typed chat')}${esc(status)}</span><time>${esc(time)}</time></div><div class="chat-bubble user"><span class="chat-speaker">You</span>${esc(turn.user_text||'')}</div>${turn.assistant_text?`<div class="chat-bubble assistant"><span class="chat-speaker">JARVIS</span>${esc(turn.assistant_text)}</div>`:turn.status==='in_progress'?'<div class="chat-bubble assistant"><span class="chat-speaker">JARVIS</span>Working on your request…</div>':''}</article>`}).join('')}
+    async function loadConversation(older=false){if(conversationLoading)return;const root=$('conversationLog');const before=older?conversationTurns[0]?.id:null;if(older&&!before)return;conversationLoading=true;if(!older&&!conversationTurns.length)root.innerHTML='<div class="mission-empty">Loading your conversation…</div>';try{const query=new URLSearchParams({limit:'100'});if(before)query.set('before',String(before));const response=await api('/api/conversation?'+query.toString());const data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'Conversation history could not be loaded.');const turns=data.turns||[];if(older)conversationTurns=[...turns,...conversationTurns];else conversationTurns=turns;conversationHasMore=!!data.has_more;$('loadOlderConversation').hidden=!conversationHasMore;const atBottom=root.scrollHeight-root.scrollTop-root.clientHeight<80;renderConversation($('conversationSearch').value);if(!older&&atBottom)root.scrollTop=root.scrollHeight}catch(error){$('conversationStatus').textContent=error.message;$('conversationStatus').classList.add('error');if(!conversationTurns.length)root.innerHTML=`<div class="conversation-empty">${esc(error.message)}</div>`}finally{conversationLoading=false}}
+    async function loadScreenshotHistory(){const status=$('screenshotHistoryStatus'),grid=$('screenshotHistoryGrid'),button=$('refreshScreenshotHistory');if(!status||!grid)return;if(button){button.disabled=true;button.textContent='Loading…'}screenshotHistoryUrls.forEach(url=>URL.revokeObjectURL(url));screenshotHistoryUrls=[];grid.replaceChildren();status.textContent='Loading local screenshot history…';try{const response=await api('/api/screenshot-history?limit=50');const data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'Screenshot history could not be loaded.');const rows=Array.isArray(data.screenshots)?data.screenshots:[];if(!rows.length){status.textContent='No JARVIS screenshots have been saved yet.';return}status.textContent=rows.length+' recent capture'+(rows.length===1?'':'s')+' · stored locally on this PC';const cards=[];for(const row of rows){const card=document.createElement('article');card.className='screenshot-history-card';const time=document.createElement('strong');time.textContent=new Date(row.captured_at).toLocaleString();card.appendChild(time);const meta=document.createElement('div');meta.className='meta';meta.textContent=(row.source||'JARVIS')+' · '+(row.backend||'unknown capture')+(row.width&&row.height?' · '+row.width+'×'+row.height:'');card.appendChild(meta);const image=document.createElement('img');image.alt='JARVIS screenshot '+new Date(row.captured_at).toLocaleString();image.loading='lazy';card.appendChild(image);const original=document.createElement('button');original.type='button';original.className='quiet';original.textContent='Load original resolution';original.onclick=async()=>{original.disabled=true;original.textContent='Loading…';try{const full=await fetch('/api/screenshot-history/image?filename='+encodeURIComponent(row.filename),{headers:{'X-Jarvis-Token':token},cache:'no-store'});if(!full.ok)throw new Error('Screenshot image unavailable');const url=URL.createObjectURL(await full.blob());screenshotHistoryUrls.push(url);image.src=url;image.style.maxHeight='none';original.textContent='Original loaded'}catch(error){original.disabled=false;original.textContent='Retry original'}};card.appendChild(original);grid.appendChild(card);cards.push({row,image})}await Promise.all(cards.map(async item=>{try{const preview=await fetch('/api/screenshot-history/image?filename='+encodeURIComponent(item.row.filename)+'&thumb=1',{headers:{'X-Jarvis-Token':token},cache:'no-store'});if(!preview.ok)throw new Error('Preview unavailable');const url=URL.createObjectURL(await preview.blob());screenshotHistoryUrls.push(url);item.image.src=url}catch(error){item.image.alt='Preview could not be loaded; try the original resolution.'}}))}catch(error){status.textContent=error.message}finally{if(button){button.disabled=false;button.textContent='Refresh'}}}
+    async function sendConversationMessage(event){event.preventDefault();const text=$('conversationInput').value.trim();if(!text)return;const button=$('sendConversation');button.disabled=true;$('conversationStatus').textContent='JARVIS is thinking…';$('conversationStatus').classList.remove('error');try{const clientId=crypto.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random().toString(36).slice(2);const response=await api('/api/chat',{method:'POST',body:JSON.stringify({text,channel:'desktop',workspace_id:'general',client_request_id:clientId})});const data=await response.json();if(!response.ok)throw new Error(data.error||data.reply||'JARVIS could not reply.');$('conversationInput').value='';$('conversationStatus').textContent='Saved locally on this PC.';await loadConversation(false)}catch(error){$('conversationStatus').textContent=error.message;$('conversationStatus').classList.add('error');await loadConversation(false)}finally{button.disabled=false;$('conversationInput').focus()}}
+    async function toggleMic(){const next=!overview.microphone_muted;try{const response=await api('/api/mic/mute',{method:'POST',body:JSON.stringify({muted:next})});const data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'Microphone setting failed');await refreshAll()}catch(error){showMessage(error.message,true)}}
+    async function toggleService(){const state=overview.service?.state||'stopped';const action=['listening','working','speaking','connecting','starting','reconnecting'].includes(state)?'stop':'start';const button=$('serviceButton');button.disabled=true;button.textContent=action==='start'?'Starting…':'Stopping…';try{const response=await api('/api/service/'+action,{method:'POST'});const data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||data.message||'Service control failed');showMessage(data.message||'Request sent.');setTimeout(refreshAll,800)}catch(error){showMessage(error.message,true)}finally{button.disabled=false;button.textContent=action==='start'?'Start JARVIS':'Stop JARVIS'}}
+    async function sendHotbar(action){showMessage('Sending request to JARVIS…');try{const id=crypto.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random().toString(36).slice(2);const response=await api('/api/chat',{method:'POST',body:JSON.stringify({text:action.command,channel:'desktop',workspace_id:'general',client_request_id:id})});const data=await response.json();if(!response.ok)throw new Error(data.error||data.reply||'JARVIS could not complete the action.');showMessage(data.reply||'Request completed.');await refreshAll()}catch(error){showMessage(error.message,true)}}
+    function renderHotbar(){const ids=getHotbar();$('hotbar').innerHTML=ids.map(id=>{const action=actionCatalog.find(item=>item.id===id);return action?`<button class="hotkey" type="button" data-action="${esc(id)}"><span>${esc(action.icon)} &nbsp;${esc(action.label)}</span><small>${esc(action.detail)}</small></button>`:''}).join('');$('hotbar').querySelectorAll('[data-action]').forEach(button=>button.onclick=()=>sendHotbar(actionCatalog.find(item=>item.id===button.dataset.action)))}
+    function openHotbarEditor(){const ids=getHotbar();$('hotbarChoices').innerHTML=[0,1,2,3].map(slot=>`<label style="display:grid;gap:6px;color:var(--muted);font-size:11px">Action ${slot+1}<select data-slot="${slot}" style="background:#08121d;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:10px">${actionCatalog.map(item=>`<option value="${esc(item.id)}" ${ids[slot]===item.id?'selected':''}>${esc(item.label)} — ${esc(item.detail)}</option>`).join('')}</select></label>`).join('');$('hotbarModal').classList.add('show')}
+    async function loadPermissions(){try{const response=await api('/api/permissions/history');const data=await response.json();permissionEvents=data.events||[];renderPermissionHistory(permissionEvents)}catch(error){$('permissionHistory').innerHTML=`<div class="mission-empty">${esc(error.message)}</div>`}}
+    function discordNotice(message,isError=false){const banner=$('discordBanner');banner.style.display='block';banner.textContent=message;banner.style.borderColor=isError?'#63313d':'#246050';banner.style.background=isError?'#27131b':'#0e261f';banner.style.color=isError?'#ffc0c8':'#a5efd2';setTimeout(()=>banner.style.display='none',5000)}
+    function renderDiscordNotifications(data={}){const items=data.notifications||[];$('discordMessageCount').textContent=`${items.length} recent`;if(!items.length){$('discordNotifications').innerHTML='<div class="mission-empty">No recent messages or mentions are available.</div>';return}$('discordNotifications').innerHTML=[...items].reverse().map(item=>`<article class="discord-notice"><div class="discord-notice-head"><span>${esc(item.author||'Discord user')}${item.is_dm?' · Direct message':''}</span><small>${esc(formatTime(item.created_at))}</small></div><p>${esc(item.content||'')}</p><div class="result-actions"><button class="quiet" data-reply-to="${esc(item.id)}" type="button">Ask JARVIS about this</button></div></article>`).join('');$('discordNotifications').querySelectorAll('[data-reply-to]').forEach(button=>button.onclick=()=>{const item=items.find(x=>String(x.id)===button.dataset.replyTo);if(item){$('discordCommand').value=`Draft a reply to this Discord message from ${item.author}, but do not send it. Message: "${item.content}"`;$('discordCommand').focus();$('discordCommandForm').scrollIntoView({behavior:'smooth',block:'center'})}})}
+    async function searchDiscordMessages(event){event.preventDefault();const query=$('discordSearchQuery').value.trim();if(!query)return;const root=$('discordSearchResults');root.innerHTML='<div class="discord-loading">Searching recent channel messages…</div>';const button=$('discordSearchForm').querySelector('button');button.disabled=true;try{const response=await api('/api/discord/search',{method:'POST',body:JSON.stringify({query,channel:$('discordSearchChannel').value.trim(),author:$('discordSearchAuthor').value.trim(),limit:10})});const data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'Message search failed.');const results=data.results||[];root.innerHTML=`<div class="discord-intro">${esc(data.message||'Search complete.')}${data.partial?' Some channels could not be searched or were outside this scan.':''}</div>`+(results.length?results.map((item,index)=>`<article class="discord-search-result"><div class="discord-notice-head"><span>#${esc(item.channel)} · ${esc(item.author)}</span><small>${esc(formatTime(item.timestamp))}</small></div><p>${esc(item.content||'[No text content]')}</p><div class="result-actions">${item.url?`<a href="${esc(item.url)}" target="_blank" rel="noopener noreferrer">Open in Discord ↗</a>`:''}<button class="quiet" data-delete-result="${index}" type="button">Ask JARVIS to delete</button></div></article>`).join(''):'<div class="mission-empty">No matching messages were found in the scanned recent history.</div>');root.querySelectorAll('[data-delete-result]').forEach(button=>button.onclick=()=>{const item=results[Number(button.dataset.deleteResult)];if(item)submitDiscordCommand(`Delete exactly this one Discord message after showing me the confirmation details: channel_id ${item.channel_id}, message_id ${item.message_id}. Do not delete anything else.`)})}catch(error){root.innerHTML=`<div class="mission-empty">${esc(error.message)}</div>`;discordNotice(error.message,true)}finally{button.disabled=false}}
+    function renderDiscordStructure(data={}){if(!data.connected){$('discordStructure').innerHTML=`<div class="mission-empty" style="grid-column:1/-1">${esc(data.error||'Discord bot is offline.')}</div>`;$('discordSummary').textContent=data.error||'Discord connection is unavailable.';$('discordConnection').textContent='Offline';return}const channels=data.channels||[],voice=data.voice_channels||[],roles=data.roles||[],categories=data.categories||[];$('discordSummary').textContent=`Connected to ${data.server||'Discord'} as ${data.bot||'JARVIS bot'}. Use the command area for actions and summaries.`;$('discordConnection').textContent='Connected';$('discordStructure').innerHTML=`<div class="discord-stat"><b>${channels.length}</b><span>Text channels</span></div><div class="discord-stat"><b>${voice.length}</b><span>Voice channels</span></div><div class="discord-stat"><b>${roles.length}</b><span>Custom roles</span></div><div class="discord-server-list">${categories.length?categories.map(category=>`<span class="discord-chip">${esc(category.name)} · ${Number(category.channels_count)||0}</span>`).join(''):'<span class="discord-chip">No categories reported</span>'}</div>`}
+    function renderDiscordReminders(data={}){const items=data.reminders||[];const root=$('discordReminders');if(!items.length){root.innerHTML='<div class="mission-empty">No pending voice reminders.</div>';return}root.innerHTML=items.map(item=>`<article class="discord-reminder"><div><span>${esc(item.text||'Voice reminder')}</span><small>${esc(item.channel||'Default voice channel')} · ${item.trigger_at?esc(new Date(item.trigger_at*1000).toLocaleString()):'Scheduled'}</small></div><button class="quiet" data-cancel-reminder="${esc(item.id)}" type="button">Cancel</button></article>`).join('');root.querySelectorAll('[data-cancel-reminder]').forEach(button=>button.onclick=()=>cancelDiscordReminder(button.dataset.cancelReminder,button))}
+    async function refreshDiscord(){for(const id of ['discordStructure','discordNotifications','discordReminders'])$(id).innerHTML='<div class="discord-loading">Refreshing…</div>';try{const [guildResponse,messagesResponse,remindersResponse]=await Promise.all([api('/api/discord/guild'),api('/api/discord/notifications'),api('/api/discord/reminders')]);const guild=await guildResponse.json(),messages=await messagesResponse.json(),reminders=await remindersResponse.json();renderDiscordStructure(guild);renderDiscordNotifications(messages);renderDiscordReminders(reminders);if(!guildResponse.ok||!guild.ok)discordNotice(guild.error||'Could not load Discord server information.',true)}catch(error){discordNotice('Could not refresh Discord: '+error.message,true)}}
+    async function submitDiscordCommand(text){const command=String(text||$('discordCommand').value||'').trim();if(!command){discordNotice('Write what you want JARVIS to do first.',true);return}const reply=$('discordCommandReply'),button=$('discordCommandForm').querySelector('button[type="submit"]');reply.textContent='JARVIS is working on your Discord request…';button.disabled=true;try{const id=crypto.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random().toString(36).slice(2);const response=await api('/api/chat',{method:'POST',body:JSON.stringify({text:command,channel:'desktop',workspace_id:'discord',client_request_id:id})});const data=await response.json();if(!response.ok)throw new Error(data.error||data.reply||'JARVIS could not handle the request.');reply.textContent=data.reply||'Request sent to JARVIS.';$('discordCommand').value='';await refreshAll();await refreshDiscord()}catch(error){reply.textContent=error.message;discordNotice(error.message,true)}finally{button.disabled=false}}
+    async function testDiscordVoice(button){const reply=$('discordCommandReply');reply.textContent='Sending a short audio test to the configured Discord voice channel…';button.disabled=true;try{const response=await api('/api/discord/voice-test',{method:'POST',body:JSON.stringify({})});const data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'Discord voice test failed.');reply.textContent=data.message||'Voice test completed.';discordNotice('Voice test completed in '+(data.channel||'the configured voice channel')+'.')}catch(error){reply.textContent=error.message;discordNotice(error.message,true)}finally{button.disabled=false}}
+    async function cancelDiscordReminder(id,button){button.disabled=true;try{const response=await api('/api/discord/reminders/cancel',{method:'POST',body:JSON.stringify({id})});const data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'Could not cancel the reminder.');discordNotice(data.message||'Reminder cancelled.');await refreshDiscord()}catch(error){discordNotice(error.message,true);button.disabled=false}}
+    async function createVoiceReminder(event){event.preventDefault();const button=$('voiceReminderForm').querySelector('button[type="submit"]');button.disabled=true;try{const response=await api('/api/discord/reminders',{method:'POST',body:JSON.stringify({task:$('discordReminderText').value,minutes:Number($('discordReminderMinutes').value),channel:$('discordReminderChannel').value})});const data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'Could not schedule this voice reminder.');discordNotice(data.message||'Voice reminder scheduled.');$('discordReminderText').value='';await refreshDiscord()}catch(error){discordNotice(error.message,true)}finally{button.disabled=false}}
+    function renderPermissionHistory(events){const grouped=new Map();for(const event of events){const key=event.token||event.timestamp;if(!grouped.has(key))grouped.set(key,{request:event,events:[]});const group=grouped.get(key);group.events.push(event);if(event.decision==='requested')group.request=event}const rows=[...grouped.values()].reverse();if(!rows.length){$('permissionHistory').innerHTML='<div class="mission-empty">No permission requests recorded yet.</div>';return}$('permissionHistory').innerHTML=rows.map(group=>{const last=group.events.at(-1);const request=group.request;return `<article class="permission-row"><div class="permission-row-head"><div><strong>${esc(friendlyTool(request.tool))}</strong><div style="color:var(--muted);font-size:11px;margin-top:5px">Requested ${esc(new Date(request.timestamp).toLocaleString())}</div></div><span class="decision ${esc(last.decision)}">${esc(last.decision.replaceAll('_',' '))}</span></div><pre>${esc(JSON.stringify(request.arguments||{},null,2))}</pre><div style="color:var(--muted);font-size:10px">${group.events.map(event=>`${esc(event.decision)} · ${esc(new Date(event.timestamp).toLocaleTimeString())}`).join(' → ')}</div>${last.result?`<p style="color:var(--muted);font-size:11px">${esc(JSON.stringify(last.result))}</p>`:''}</article>`}).join('')}
+    // ═══════════════════════════════════════════════════════
+    // VIDEO STUDIO LOGIC
+    // ═══════════════════════════════════════════════════════
+    let vsScenes = [
+      { time: 0.0, title: 'علاش دماغك كيعيا؟', expr: 'tired' },
+      { time: 4.35, title: 'إرهاق اتخاذ القرار', expr: 'tired' },
+      { time: 14.93, title: '30,000 قرار فاليوم', expr: 'stress' },
+      { time: 24.41, title: 'نفاد طاقة التركيز', expr: 'dead' },
+      { time: 30.04, title: 'الحل: التخطيط المسبق', expr: 'ok' },
+    ];
+    let vsPollTimer = null;
+
+    function renderVsScenes() {
+      const container = $('vsScenesContainer');
+      if (!container) return;
+      container.innerHTML = vsScenes.map((sc, i) => `
+        <div class="vs-scene-row" data-index="${i}">
+          <div style="display:flex;align-items:center;gap:3px">
+            <input type="number" step="0.5" min="0" class="vs-sc-time" value="${sc.time}" title="وقت ظهور المشهد بالثواني" style="width:100%">
+            <span style="font-size:10px;color:var(--muted)">ث</span>
+          </div>
+          <input type="text" class="vs-sc-title" value="${esc(sc.title)}" placeholder="عنوان المشهد (2 إلى 4 كلمات)">
+          <select class="vs-sc-expr" title="حالة رجل العصا في هذا المشهد">
+            <option value="ok" ${sc.expr==='ok'?'selected':''}>😊 عادي (واقف)</option>
+            <option value="tired" ${sc.expr==='tired'?'selected':''}>😴 عيان (15% بطارية)</option>
+            <option value="stress" ${sc.expr==='stress'?'selected':''}>⚡ مضغوط (دماغ نيون)</option>
+            <option value="dead" ${sc.expr==='dead'?'selected':''}>💀 مستنزف (طاقة 5%)</option>
+          </select>
+          <button class="quiet danger" type="button" onclick="deleteVsScene(${i})" title="حذف هذا المشهد" style="padding:6px;width:32px;height:32px;display:grid;place-items:center;border-radius:6px">✕</button>
+        </div>
+      `).join('');
+
+      container.querySelectorAll('.vs-sc-time').forEach((el, idx) => {
+        el.onchange = () => { vsScenes[idx].time = parseFloat(el.value) || 0; };
+      });
+      container.querySelectorAll('.vs-sc-title').forEach((el, idx) => {
+        el.onchange = () => { vsScenes[idx].title = el.value.trim(); };
+      });
+      container.querySelectorAll('.vs-sc-expr').forEach((el, idx) => {
+        el.onchange = () => { vsScenes[idx].expr = el.value; };
+      });
+    }
+
+    window.deleteVsScene = function(idx) {
+      if (vsScenes.length <= 1) return;
+      vsScenes.splice(idx, 1);
+      renderVsScenes();
+    };
+
+    function addVsScene() {
+      const lastTime = vsScenes.length ? vsScenes[vsScenes.length - 1].time + 6.0 : 0.0;
+      vsScenes.push({ time: Math.round(lastTime * 10) / 10, title: 'مشهد جديد', expr: 'ok' });
+      renderVsScenes();
+    }
+
+    async function loadVsAudioFiles() {
+      const sel = $('vsAudioSelect');
+      if (!sel) return;
+      try {
+        const res = await api('/api/video/audio-files');
+        const data = await res.json();
+        if (data.ok && Array.isArray(data.files) && data.files.length) {
+          sel.innerHTML = data.files.map((f, idx) =>
+            `<option value="${esc(f.path)}" data-dur="${f.duration}">${esc(f.name)} (${f.duration}s · ${f.size_mb}MB)</option>`
+          ).join('');
+          updateSelectedAudio();
+        } else {
+          sel.innerHTML = '<option value="">لا يوجد ملف صوتي — ارفع صوتاً أولاً</option>';
+        }
+      } catch (e) {
+        sel.innerHTML = '<option value="">تعذر تحميل قائمة الأصوات</option>';
+      }
+    }
+
+    function updateSelectedAudio() {
+      const sel = $('vsAudioSelect');
+      const player = $('vsAudioPlayer');
+      const badge = $('audioDurationBadge');
+      if (!sel || !sel.selectedOptions.length) return;
+      const opt = sel.selectedOptions[0];
+      const dur = opt.getAttribute('data-dur') || '0';
+      if (badge) badge.textContent = `${dur} ثانية`;
+      const audioPath = opt.value;
+      if (player && audioPath) {
+        player.src = `/api/file?path=${encodeURIComponent(audioPath)}&token=${encodeURIComponent(token)}`;
+      }
+    }
+
+    async function handleVsAudioUpload(event) {
+      const file = event.target.files && event.target.files[0];
+      if (!file) return;
+      $('audioDurationBadge').textContent = 'جاري الرفع...';
+      const reader = new FileReader();
+      reader.onload = async () => {
+        try {
+          const b64 = reader.result.split(',')[1];
+          const res = await api('/api/video/upload-audio', {
+            method: 'POST',
+            body: JSON.stringify({ filename: file.name, content: b64 })
+          });
+          const data = await res.json();
+          if (data.ok) {
+            await loadVsAudioFiles();
+            $('vsAudioSelect').value = data.path;
+            updateSelectedAudio();
+            showVsBanner('تم رفع الملف الصوتي بنجاح!', false);
+          } else {
+            showVsBanner(data.error || 'فشل في رفع الصوت', true);
+          }
+        } catch (err) {
+          showVsBanner('خطأ: ' + (err.message || 'فشل في الاتصال'), true);
+        } finally {
+          event.target.value = '';
+        }
+      };
+      reader.readAsDataURL(file);
+    }
+
+    function autoSplitVsScript() {
+      const text = $('vsFullScriptInput').value.trim();
+      if (!text) {
+        showVsBanner('يرجى لصق نص السكريبت أولاً.', true);
+        return;
+      }
+      // Split by newlines first
+      let paragraphs = text.split(/\n+/).map(p => p.trim()).filter(p => p.length > 5);
+      // If user pasted one big block without newlines, split by punctuation (. or ؟ or ! or …)
+      if (paragraphs.length <= 1) {
+        paragraphs = text.split(/(?<=[.!?؟…])\s+/).map(s => s.trim()).filter(s => s.length > 5);
+      }
+      if (!paragraphs.length) paragraphs = [text];
+
+      const opt = $('vsAudioSelect')?.selectedOptions[0];
+      const totalDur = parseFloat(opt?.getAttribute('data-dur')) || (paragraphs.length * 7.0);
+      const step = totalDur / paragraphs.length;
+      const exprCycle = ['tired', 'tired', 'stress', 'dead', 'ok'];
+
+      vsScenes = paragraphs.map((para, i) => {
+        const cleanPara = para.replace(/^[-\d.*•]+\s*/, '');
+        const words = cleanPara.split(/\s+/).slice(0, 4).join(' ');
+        return {
+          time: Math.round((i * step) * 10) / 10,
+          title: words || `مشهد ${i + 1}`,
+          expr: exprCycle[i % exprCycle.length]
+        };
+      });
+      renderVsScenes();
+      showVsBanner(`تم تقسيم السكريبت إلى ${vsScenes.length} مشاهد مع توقيتها بنجاح! يمكنك التمرير (Scroll) في القائمة للتعديل.`, false);
+    }
+
+    async function generateVsStills() {
+      const btn = $('vsGenerateStillsBtn');
+      const gallery = $('vsStillsGallery');
+      const audioPath = $('vsAudioSelect')?.value || '';
+      btn.disabled = true;
+      btn.textContent = '⏳ جاري توليد الصور...';
+      gallery.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:25px;color:var(--cyan)">⏳ جاري معالجة وتوليد صور المعاينة للمشاهد (يستغرق حوالي 6 إلى 8 ثوانٍ)...</div>';
+
+      // Pick preview times (sample slightly into each scene so animations/titles are fully visible)
+      // Limit to at most 4 previews so it's super fast!
+      const sampleScenes = vsScenes.slice(0, 4);
+      const times = sampleScenes.map(s => Math.max(0.6, Math.round((s.time + 1.2) * 10) / 10));
+      const titles = sampleScenes.map(s => s.title);
+
+      try {
+        const res = await api('/api/video/preview', {
+          method: 'POST',
+          body: JSON.stringify({ audio_path: audioPath, times, titles })
+        });
+        const data = await res.json();
+        if (data.ok && Array.isArray(data.previews) && data.previews.length) {
+          gallery.innerHTML = data.previews.map((pv, i) => `
+            <div class="vs-still-card">
+              <img src="${pv.data_url}" alt="المشهد ${i+1}">
+              <span>المشهد ${i+1} (${sampleScenes[i]?.time || 0}ث)</span>
+            </div>
+          `).join('');
+          showVsBanner('تم إنشاء صور المعاينة بنجاح!', false);
+        } else {
+          gallery.innerHTML = `<div style="grid-column:1/-1;text-align:center;color:var(--red);padding:15px">${esc(data.error || 'تعذر إنشاء المعاينة')}</div>`;
+          showVsBanner(data.error || 'تعذر إنشاء المعاينة', true);
+        }
+      } catch (e) {
+        gallery.innerHTML = `<div style="grid-column:1/-1;text-align:center;color:var(--red);padding:15px">فشل الاتصال بمحرك المعاينة: ${esc(e.message)}</div>`;
+        showVsBanner('خطأ: ' + e.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '🖼️ إنشاء صور المعاينة';
+      }
+    }
+
+    async function startVsRender() {
+      const audioPath = $('vsAudioSelect')?.value;
+      if (!audioPath) {
+        showVsBanner('يرجى اختيار أو رفع ملف صوتي أولاً.', true);
+        return;
+      }
+      const engine = document.querySelector('input[name="vsEngine"]:checked')?.value || 'neon_stickman';
+      const times = vsScenes.map(s => s.time);
+      const titles = vsScenes.map(s => s.title);
+
+      const btn = $('vsStartRenderBtn');
+      btn.disabled = true;
+      btn.innerHTML = '<span>⏳ جاري الإنتاج...</span>';
+      $('vsStageLabel').textContent = 'الحالة: جاري إطلاق الرندر...';
+      $('vsProgressFill').style.width = '5%';
+      $('vsPercentLabel').textContent = '5%';
+      $('vsTerminalLog').textContent = `Starting render on engine: ${engine}\nAudio: ${audioPath}\nScenes: ${titles.length}\n`;
+
+      try {
+        const res = await api('/api/video/render', {
+          method: 'POST',
+          body: JSON.stringify({ engine, audio_path: audioPath, titles, times })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          showVsBanner('تم إطلاق عملية الإنتاج في الخلفية بنجاح!', false);
+          pollVsStatus();
+        } else {
+          showVsBanner(data.error || 'تعذر بدء الإنتاج', true);
+          btn.disabled = false;
+          btn.innerHTML = '<span>🎬 إطلاق إنتاج الفيديو الكامل</span>';
+        }
+      } catch (err) {
+        showVsBanner('خطأ في بدء الرندر', true);
+        btn.disabled = false;
+        btn.innerHTML = '<span>🎬 إطلاق إنتاج الفيديو الكامل</span>';
+      }
+    }
+
+    async function pollVsStatus() {
+      if (vsPollTimer) clearInterval(vsPollTimer);
+      vsPollTimer = setInterval(async () => {
+        try {
+          const res = await api('/api/video/status');
+          const data = await res.json();
+          if (!data.ok || !data.status) return;
+          const st = data.status;
+
+          $('vsPercentLabel').textContent = `${st.progress || 0}%`;
+          $('vsProgressFill').style.width = `${st.progress || 0}%`;
+          $('vsStageLabel').textContent = `الحالة: ${st.stage || 'running'}`;
+          if (st.log) {
+            $('vsTerminalLog').textContent = st.log;
+            $('vsTerminalLog').scrollTop = $('vsTerminalLog').scrollHeight;
+          }
+
+          if (!st.running) {
+            clearInterval(vsPollTimer);
+            vsPollTimer = null;
+            $('vsStartRenderBtn').disabled = false;
+            $('vsStartRenderBtn').innerHTML = '<span>🎬 إطلاق إنتاج الفيديو الكامل</span>';
+
+            if (st.stage === 'completed') {
+              showVsBanner('🎉 اكتمل إنتاج الفيديو بنجاح!', false);
+              loadVsFinalVideo();
+            } else if (st.stage === 'failed') {
+              showVsBanner('فشل الإنتاج: ' + (st.error || 'خطأ غير معروف'), true);
+            }
+          }
+        } catch (e) {}
+      }, 1500);
+    }
+
+    function loadVsFinalVideo() {
+      const player = $('vsVideoPlayer');
+      const placeholder = $('vsVideoPlaceholder');
+      const dlBtn = $('vsDownloadBtn');
+      const reloadBtn = $('vsReloadVideoBtn');
+      if (!player) return;
+
+      const videoUrl = `/api/video/stream?cb=${Date.now()}&token=${encodeURIComponent(token)}`;
+      player.src = videoUrl;
+      player.style.display = 'block';
+      if (placeholder) placeholder.style.display = 'none';
+      if (dlBtn) {
+        dlBtn.href = videoUrl;
+        dlBtn.style.display = 'inline-block';
+      }
+      if (reloadBtn) {
+        reloadBtn.style.display = 'inline-block';
+        reloadBtn.onclick = () => { player.currentTime = 0; player.play(); };
+      }
+    }
+
+    function showVsBanner(msg, isError) {
+      const banner = $('videoStudioBanner');
+      if (!banner) return;
+      banner.textContent = msg;
+      banner.style.display = 'block';
+      banner.style.background = isError ? '#3a1720' : '#103829';
+      banner.style.color = isError ? '#ff9ba8' : '#62e5b2';
+      banner.style.borderColor = isError ? '#66303d' : '#2aa97b';
+      setTimeout(() => { banner.style.display = 'none'; }, 6000);
+    }
+
+    async function initVideoStudio() {
+      renderVsScenes();
+      await loadVsAudioFiles();
+      try {
+        const res = await api('/api/video/status');
+        const data = await res.json();
+        if (data.ok && data.status) {
+          if (data.status.running) {
+            pollVsStatus();
+          } else if (data.status.output_path || data.status.stage === 'completed') {
+            loadVsFinalVideo();
+          }
+        }
+      } catch (e) {}
+    }
+
+    function showPage(name){document.querySelectorAll('.page').forEach(page=>page.classList.toggle('active',page.id==='page-'+name));document.querySelectorAll('[data-page]').forEach(button=>button.classList.toggle('active',button.dataset.page===name));if(name==='permissions')loadPermissions();if(name==='discord')refreshDiscord();if(name==='chat'){loadConversation(false);loadScreenshotHistory()}if(name==='video-studio')initVideoStudio();window.scrollTo({top:0,behavior:'smooth'})}
+    document.querySelectorAll('[data-page],[data-goto]').forEach(button=>button.addEventListener('click',event=>{event.preventDefault();showPage(button.dataset.page||button.dataset.goto)}));$('micButton').onclick=toggleMic;$('serviceButton').onclick=toggleService;$('customizeHotbar').onclick=openHotbarEditor;$('closeScriptModal').onclick=()=>$('scriptModal').classList.remove('show');$('closeHotbarModal').onclick=()=>$('hotbarModal').classList.remove('show');$('refreshPermissions').onclick=loadPermissions;
+    $('refreshDiscord').onclick=refreshDiscord;$('refreshDiscordMessages').onclick=refreshDiscord;$('discordSearchForm').addEventListener('submit',searchDiscordMessages);$('discordCommandForm').addEventListener('submit',event=>{event.preventDefault();submitDiscordCommand()});$('discordSuggestions').querySelectorAll('[data-discord-command]').forEach(button=>button.onclick=()=>{ $('discordCommand').value=button.dataset.discordCommand;submitDiscordCommand(button.dataset.discordCommand)});$('discordSuggestions').querySelector('[data-discord-action="voice-test"]').onclick=event=>testDiscordVoice(event.currentTarget);$('summarizeDiscord').onclick=()=>submitDiscordCommand('Summarize the recent Discord messages and mentions I can access. Highlight anything that needs my attention.');$('voiceReminderForm').addEventListener('submit',createVoiceReminder);$('conversationForm').addEventListener('submit',sendConversationMessage);$('conversationSearch').addEventListener('input',()=>renderConversation($('conversationSearch').value));$('loadOlderConversation').onclick=()=>loadConversation(true);$('refreshConversation').onclick=()=>loadConversation(false);$('refreshScreenshotHistory').onclick=loadScreenshotHistory;$('conversationInput').addEventListener('keydown',event=>{if(event.key==='Enter'&&(event.ctrlKey||event.metaKey)){event.preventDefault();$('conversationForm').requestSubmit()}});
+    $('saveHotbar').onclick=()=>{const ids=[...$('hotbarChoices').querySelectorAll('select')].map(select=>select.value);if(new Set(ids).size!==4){showMessage('Choose four different actions.',true);return}localStorage.setItem('jarvis-next-hotbar',JSON.stringify(ids));renderHotbar();$('hotbarModal').classList.remove('show')};
+    $('micButton').textContent='Checking mic…';$('serviceButton').onclick=toggleService;
+    $('oldUiLink').href='/desktop?token='+encodeURIComponent(token);$('footerOldLink').href='/desktop?token='+encodeURIComponent(token);
+    $('scriptModal').addEventListener('click',event=>{if(event.target===$('scriptModal'))$('scriptModal').classList.remove('show')});$('hotbarModal').addEventListener('click',event=>{if(event.target===$('hotbarModal'))$('hotbarModal').classList.remove('show')});
+    
+    // Video Studio listeners
+    $('refreshVideoStudio').onclick = initVideoStudio;
+    $('vsAudioSelect').onchange = updateSelectedAudio;
+    $('vsAudioFileInput').onchange = handleVsAudioUpload;
+    $('vsAddSceneBtn').onclick = addVsScene;
+    $('vsAutoSplitBtn').onclick = autoSplitVsScript;
+    $('vsGenerateStillsBtn').onclick = generateVsStills;
+    $('vsStartRenderBtn').onclick = startVsRender;
+    $('engineNeonCard').onclick = () => {
+      $('engineNeonCard').classList.add('active');
+      $('engineAtharCard').classList.remove('active');
+    };
+    $('engineAtharCard').onclick = () => {
+      $('engineAtharCard').classList.add('active');
+      $('engineNeonCard').classList.remove('active');
+    };
+    function renderNextApiUsage(usage={}){
+      const providers=usage.providers||{};
+      const models=usage.models||{};
+      const gemini=providers.Gemini||{total_requests:0,successful_requests:0,rate_limit_errors:0,status:'healthy'};
+      const openrouter=providers.OpenRouter||{total_requests:0,successful_requests:0,rate_limit_errors:0,status:'healthy'};
+
+      const gTot=$('nextGeminiTotal'),gSuc=$('nextGeminiSuccess'),g429=$('nextGemini429'),gPill=$('nextGeminiHealth');
+      if(gTot)gTot.textContent=`${gemini.total_requests} reqs`;
+      if(gSuc)gSuc.textContent=gemini.successful_requests;
+      if(g429)g429.textContent=gemini.rate_limit_errors;
+      if(gPill){
+        if(gemini.status==='rate_limited'){gPill.textContent='● 429 Quota Exceeded';gPill.style.color='#f43f5e';}
+        else if(gemini.status==='error'){gPill.textContent='● Degraded';gPill.style.color='#f59e0b';}
+        else{gPill.textContent=gemini.total_requests>0?'● Healthy':'● Ready';gPill.style.color='#10b981';}
+      }
+
+      const orTot=$('nextOpenrouterTotal'),orSuc=$('nextOpenrouterSuccess'),or429=$('nextOpenrouter429'),orPill=$('nextOpenrouterHealth');
+      if(orTot)orTot.textContent=`${openrouter.total_requests} reqs`;
+      if(orSuc)orSuc.textContent=openrouter.successful_requests;
+      if(or429)or429.textContent=openrouter.rate_limit_errors;
+      if(orPill){
+        if(openrouter.status==='rate_limited'){orPill.textContent='● 429 Rate Limited';orPill.style.color='#f43f5e';}
+        else if(openrouter.status==='error'){orPill.textContent='● Degraded';orPill.style.color='#f59e0b';}
+        else{orPill.textContent=openrouter.total_requests>0?'● Healthy':'● Standby';orPill.style.color=openrouter.total_requests>0?'#10b981':'#64748b';}
+      }
+
+      const overall=$('nextApiOverallBadge');
+      if(overall){
+        const isRateLimited=(gemini.status==='rate_limited'||openrouter.status==='rate_limited');
+        const any429=(gemini.rate_limit_errors>0||openrouter.rate_limit_errors>0);
+        if(isRateLimited){overall.textContent='Failover Engaged (429)';overall.style.color='#f43f5e';overall.style.borderColor='rgba(244,63,94,0.4)';}
+        else if(any429){overall.textContent='Recovered via Fallback';overall.style.color='#38bdf8';overall.style.borderColor='rgba(56,189,248,0.4)';}
+        else{overall.textContent='All Systems Healthy';overall.style.color='#10b981';overall.style.borderColor='rgba(16,185,129,0.3)';}
+      }
+
+      const list=$('nextModelsList');
+      if(list){
+        const keys=Object.keys(models);
+        if(!keys.length){list.innerHTML='<div style="font-size:12px;color:var(--muted);padding:4px 0;">No model activity recorded yet in this session.</div>';}
+        else{
+          list.innerHTML=keys.map(k=>{
+            const m=models[k];
+            const color=m.status==='rate_limited'?'#f43f5e':(m.status==='error'?'#f59e0b':'#10b981');
+            const label=m.status==='rate_limited'?'429 EXHAUSTED':(m.status==='error'?'ERROR':'ACTIVE');
+            return `<div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;background:rgba(255,255,255,0.02);border:1px solid var(--line,#1c2b3d);border-radius:6px;font-size:12px;">
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${color};"></span>
+                <strong style="color:var(--text);">${esc(k)}</strong>
+                <small style="color:var(--muted);">(${esc(m.provider||'AI')})</small>
+              </div>
+              <div style="display:flex;align-items:center;gap:12px;color:var(--muted);">
+                <span>Total: <b style="color:#fff">${m.total_requests}</b></span>
+                <span>OK: <b style="color:#38bdf8">${m.successful_requests}</b></span>
+                <span>429: <b style="color:${m.rate_limit_errors>0?'#f43f5e':'var(--muted)'}">${m.rate_limit_errors}</b></span>
+                <span style="font-size:10px;font-weight:700;color:${color};padding:2px 6px;background:rgba(255,255,255,0.05);border-radius:4px;">${label}</span>
+              </div>
+            </div>`;
+          }).join('');
+        }
+      }
+    }
+    window.resetNextApiUsage=async function(){try{await api('/api/api-usage/reset',{method:'POST'});await refreshAll();}catch(_){}};
+    function tick(){const d=new Date();$('clock').textContent=d.toLocaleDateString([], {weekday:'long',month:'long',day:'numeric'})+' · '+d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'})}tick();setInterval(tick,1000);renderHotbar();refreshAll();setInterval(refreshAll,2500);
+  })();
+  </script>
+</body>
+</html>

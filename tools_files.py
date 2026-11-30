@@ -1,0 +1,486 @@
+"""File, directory, code-editing, and persistent memory tools for Jarvis."""
+
+from __future__ import annotations
+
+import datetime as dt
+import fnmatch
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+from config import FILE_ROOTS
+from modules.desktop.paths import get_desktop_path
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+DEFAULT_FILE_ROOT = PROJECT_ROOT
+WORK_DIR = PROJECT_ROOT / "work"
+
+EXCLUDED_DIRECTORIES = {
+    ".git", ".venv", "__pycache__", "node_modules", "$recycle.bin",
+    "appdata", ".ssh", ".gnupg", ".aws",
+}
+EXCLUDED_FILENAMES = {".env", ".env.example", "id_rsa", "id_ed25519"}
+MAX_FILE_BYTES = 2_000_000
+MAX_RESULTS = 30
+
+
+def _approved_roots() -> list[Path]:
+    roots: list[Path] = [DEFAULT_FILE_ROOT, Path.home()]
+    desktop = get_desktop_path()
+    if desktop.is_dir():
+        roots.append(desktop.resolve())
+    for folder in ["Desktop", "Downloads", "Documents", "Pictures", "Videos", "Music"]:
+        p = Path.home() / folder
+        if p.is_dir():
+            roots.append(p)
+    for configured_path in FILE_ROOTS:
+        candidate = Path(os.path.expandvars(str(configured_path))).expanduser()
+        if candidate.is_dir():
+            roots.append(candidate.resolve())
+    return roots
+
+
+def _resolve_approved_path(value: str | None, *, must_be_file: bool = False) -> Path | None:
+    requested = (value or ".").strip()
+    candidate = Path(os.path.expandvars(requested)).expanduser()
+    known = {"desktop", "downloads", "documents", "pictures", "videos", "music"}
+    if not candidate.is_absolute() and candidate.parts and candidate.parts[0].casefold() in known:
+        folder = get_desktop_path() if candidate.parts[0].casefold() == "desktop" else Path.home() / candidate.parts[0].title()
+        candidate = folder / Path(*candidate.parts[1:])
+    if candidate.is_absolute() and candidate.exists():
+        resolved = candidate.resolve()
+        inside_roots = False
+        for root in _approved_roots():
+            try:
+                resolved.relative_to(root.resolve())
+                inside_roots = True
+                break
+            except ValueError:
+                continue
+        if inside_roots and not any(part.lower() in EXCLUDED_DIRECTORIES for part in resolved.parts) and resolved.name.lower() not in EXCLUDED_FILENAMES:
+            if not must_be_file or resolved.is_file():
+                return resolved
+
+    for root in _approved_roots():
+        resolved = (candidate if candidate.is_absolute() else (root / candidate if (root / candidate).exists() else DEFAULT_FILE_ROOT / candidate)).resolve()
+        try:
+            resolved.relative_to(root)
+        except ValueError:
+            continue
+        if any(part.lower() in EXCLUDED_DIRECTORIES for part in resolved.parts) or resolved.name.lower() in EXCLUDED_FILENAMES:
+            return None
+        if (must_be_file and resolved.is_file()) or (not must_be_file and resolved.exists()):
+            return resolved
+    return None
+
+
+def _resolve_mutation_target(value: str, *, default_to_desktop: bool = True) -> Path | None:
+    """Resolve an existing path or a safe not-yet-created target under user folders."""
+    requested = str(value or "").strip().strip('"')
+    if not requested:
+        return None
+    candidate = Path(os.path.expandvars(requested)).expanduser()
+    if candidate.exists():
+        return _resolve_approved_path(str(candidate))
+
+    if not candidate.is_absolute():
+        parts = candidate.parts
+        known = {"desktop", "downloads", "documents", "pictures", "videos", "music"}
+        if parts and parts[0].casefold() in known:
+            folder = get_desktop_path() if parts[0].casefold() == "desktop" else Path.home() / parts[0].title()
+            candidate = folder / Path(*parts[1:])
+        elif default_to_desktop:
+            candidate = get_desktop_path() / candidate
+        else:
+            candidate = PROJECT_ROOT / candidate
+    # Keep all missing path components.  The old code walked upward to the
+    # nearest existing parent, then appended only candidate.name, silently
+    # changing e.g. Desktop/a/b/file.txt into Desktop/file.txt.
+    candidate = candidate.resolve()
+    ancestor = candidate.parent
+    while not ancestor.exists() and ancestor != ancestor.parent:
+        ancestor = ancestor.parent
+    approved_ancestor = _resolve_approved_path(str(ancestor))
+    if approved_ancestor is None or not approved_ancestor.is_dir():
+        return None
+    try:
+        missing_suffix = candidate.relative_to(ancestor)
+    except ValueError:
+        return None
+    resolved = (approved_ancestor / missing_suffix).resolve()
+    try:
+        resolved.relative_to(approved_ancestor.resolve())
+    except ValueError:
+        return None
+    if resolved.name.lower() in EXCLUDED_FILENAMES or any(part.lower() in EXCLUDED_DIRECTORIES for part in resolved.parts):
+        return None
+    return resolved
+
+
+def _safe_text_file(path: Path) -> bool:
+    if path.name.lower() in EXCLUDED_FILENAMES or any(part.lower() in EXCLUDED_DIRECTORIES for part in path.parts):
+        return False
+    try:
+        return path.is_file() and path.stat().st_size <= MAX_FILE_BYTES and b"\0" not in path.read_bytes()[:4096]
+    except OSError:
+        return False
+
+
+def _iter_safe_files(directory: Path):
+    for root, directories, files in os.walk(directory):
+        directories[:] = [item for item in directories if item.lower() not in EXCLUDED_DIRECTORIES]
+        for filename in files:
+            path = Path(root) / filename
+            if _safe_text_file(path):
+                yield path
+
+
+# ------------------------------------------------------------
+# Long-Term Persistent Memory Integration (context_store)
+# ------------------------------------------------------------
+
+def remember_fact(key: str, value: Any, kind: str = "fact", importance: int = 60) -> dict[str, Any]:
+    """Store a permanent fact, preference, rule, or piece of knowledge in JARVIS's SQLite brain."""
+    try:
+        import context_store
+        context_store.remember(key, value, kind=kind, importance=importance)
+        return {"ok": True, "message": f"I have permanently committed that to my memory banks, sir: [{kind}] {key} = {value}"}
+    except Exception as exc:
+        return {"ok": False, "error": f"Failed to record memory: {exc}"}
+
+
+def recall_memory(query: str) -> dict[str, Any]:
+    """Search and recall permanent facts and memories from JARVIS's memory banks."""
+    try:
+        import context_store
+        results = context_store.search_memories(query)
+        if results:
+            lines = [f"• [{r['kind']}] {r['key']}: {r['value']}" for r in results]
+            return {"ok": True, "count": len(results), "memories": results, "message": f"I recall the following from memory:\n" + "\n".join(lines)}
+        return {"ok": True, "count": 0, "memories": [], "message": f"I found no recorded memories matching '{query}', sir."}
+    except Exception as exc:
+        return {"ok": False, "error": f"Failed to recall memory: {exc}"}
+
+
+def get_stored_memories(kind: str = "") -> dict[str, Any]:
+    """List recent long-term memories."""
+    try:
+        import context_store
+        memories = context_store.list_memories(kind=kind if kind else None)
+        return {"ok": True, "count": len(memories), "memories": memories}
+    except Exception as exc:
+        return {"ok": False, "error": f"Failed to list memories: {exc}"}
+
+
+def remove_memory(key: str, kind: str = "fact") -> dict[str, Any]:
+    """Delete a memory."""
+    try:
+        import context_store
+        ok = context_store.delete_memory(key, kind=kind)
+        return {"ok": ok, "message": f"Removed '{key}' from memory." if ok else f"Key '{key}' not found."}
+    except Exception as exc:
+        return {"ok": False, "error": f"Failed to delete memory: {exc}"}
+
+
+# ------------------------------------------------------------
+# File Operations
+# ------------------------------------------------------------
+
+def list_files(path: str = ".", pattern: str = "*") -> dict[str, Any]:
+    directory = _resolve_approved_path(path)
+    if directory is None or not directory.is_dir():
+        return {"ok": False, "error": "Path is unavailable or outside approved folders."}
+
+    selected = []
+    started = time.monotonic()
+    timed_out = False
+
+    for root, directories, filenames in os.walk(directory, topdown=True, onerror=lambda _error: None):
+        directories[:] = [
+            name for name in directories
+            if name.lower() not in EXCLUDED_DIRECTORIES and not name.startswith(".")
+        ]
+        for filename in filenames:
+            if filename.lower() in EXCLUDED_FILENAMES or not fnmatch.fnmatch(filename.lower(), pattern.lower()):
+                continue
+            item = Path(root) / filename
+            try:
+                if item.is_file():
+                    selected.append({"path": str(item), "size_bytes": item.stat().st_size})
+            except OSError:
+                continue
+
+            if len(selected) >= MAX_RESULTS:
+                break
+            if time.monotonic() - started >= 8.0:
+                timed_out = True
+                break
+
+        if len(selected) >= MAX_RESULTS or timed_out:
+            break
+        if time.monotonic() - started >= 8.0:
+            timed_out = True
+            break
+
+    return {
+        "ok": True,
+        "root": str(directory),
+        "files": selected,
+        "truncated": len(selected) >= MAX_RESULTS or timed_out,
+        "scan_limited": timed_out,
+    }
+
+
+def search_files(query: str, path: str = ".") -> dict[str, Any]:
+    directory = _resolve_approved_path(path)
+    if directory is None or not directory.is_dir():
+        return {"ok": False, "error": "Path is unavailable or outside approved folders."}
+
+    try:
+        pattern = re.compile(query, re.IGNORECASE)
+    except re.error:
+        pattern = re.compile(re.escape(query), re.IGNORECASE)
+
+    matches = []
+    for file_path in _iter_safe_files(directory):
+        try:
+            with file_path.open("r", encoding="utf-8", errors="replace") as handle:
+                for number, line in enumerate(handle, 1):
+                    if pattern.search(line):
+                        matches.append({"path": str(file_path), "line": number, "excerpt": line.strip()[:300]})
+                        if len(matches) >= MAX_RESULTS:
+                            return {"ok": True, "matches": matches, "truncated": True}
+        except OSError:
+            continue
+
+    return {"ok": True, "matches": matches, "truncated": False}
+
+
+def read_text_file(path: str) -> dict[str, Any]:
+    file_path = _resolve_approved_path(path, must_be_file=True)
+    if file_path is None or not _safe_text_file(file_path):
+        return {"ok": False, "error": "File is unavailable, too large, binary, secret, or outside approved folders."}
+    try:
+        content = file_path.read_text(encoding="utf-8", errors="replace")
+        return {"ok": True, "path": str(file_path), "content": content[:20_000], "truncated": len(content) > 20_000}
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def open_file(path: str) -> dict[str, Any]:
+    file_path = _resolve_approved_path(path, must_be_file=True)
+    if file_path is None or file_path.name.lower() in EXCLUDED_FILENAMES:
+        return {"ok": False, "error": "File is unavailable, secret, or outside approved personal folders."}
+    try:
+        os.startfile(str(file_path))  # type: ignore[attr-defined]
+        return {"ok": True, "message": f"Opened {file_path.name}.", "path": str(file_path)}
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def prepare_attachment(path: str) -> dict[str, Any]:
+    file_path = _resolve_approved_path(path, must_be_file=True)
+    if file_path is None or file_path.name.lower() in EXCLUDED_FILENAMES:
+        return {"ok": False, "error": "File is unavailable, secret, or outside approved personal folders."}
+    try:
+        return {
+            "ok": True,
+            "message": "Attachment is ready for app selection; no data has been uploaded or sent.",
+            "path": str(file_path),
+            "name": file_path.name,
+            "size_bytes": file_path.stat().st_size,
+        }
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def manage_file(operation: str, path: str, destination: str = "", content: str = "") -> dict[str, Any]:
+    """Perform one confirmed personal-file mutation; path safety is enforced here too."""
+    op = str(operation or "").strip().lower()
+    if op not in {"create_folder", "write_text", "copy", "move", "delete"}:
+        return {"ok": False, "error": f"Unsupported file operation: {op}"}
+
+    if op == "create_folder":
+        source = _resolve_mutation_target(path)
+    elif op == "write_text":
+        source = _resolve_mutation_target(path)
+    else:
+        source = _resolve_approved_path(path, must_be_file=op in {"copy", "move"})
+
+    target: Path | None = None
+    if op in {"copy", "move"}:
+        target = _resolve_mutation_target(destination)
+        if source is not None and target is not None and target.is_dir():
+            target = target / source.name
+        if source is None or target is None:
+            return {"ok": False, "error": "Could not resolve the source and destination inside an approved personal folder. Use exact paths; a new relative destination defaults to Desktop."}
+
+    if source is None:
+        return {"ok": False, "error": "Could not resolve this path inside an approved personal folder. A new relative folder or file path defaults to Desktop; use an exact source path for copy or move."}
+
+    try:
+        if op == "create_folder":
+            existed = source.is_dir()
+            source.mkdir(parents=True, exist_ok=True)
+            if not source.is_dir():
+                return {"ok": False, "error": f"Folder verification failed: {source}"}
+            return {"ok": True, "operation": op, "path": str(source), "created": not existed, "message": f"Folder {'already existed' if existed else 'created'} at {source}"}
+        elif op == "write_text":
+            if len(content) > 1_000_000:
+                return {"ok": False, "error": "Text content is limited to 1 MB."}
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text(content, encoding="utf-8")
+            if not source.is_file() or source.read_text(encoding="utf-8") != content:
+                return {"ok": False, "error": f"File verification failed after writing: {source}"}
+            return {"ok": True, "operation": op, "path": str(source), "message": f"File written and verified at {source}"}
+        elif op == "copy":
+            if source.is_dir():
+                shutil.copytree(source, target, dirs_exist_ok=True)
+            else:
+                shutil.copy2(source, target)
+            if not target.exists():
+                return {"ok": False, "error": f"Copy verification failed; destination was not found: {target}"}
+            return {"ok": True, "operation": op, "path": str(target), "source": str(source), "destination": str(target), "message": f"Copied and verified at {target}"}
+        elif op == "move":
+            actual_target = Path(shutil.move(str(source), str(target)))
+            if not actual_target.exists() or source.exists():
+                return {"ok": False, "error": f"Move verification failed. Source exists: {source.exists()}; destination exists: {actual_target.exists()}"}
+            return {"ok": True, "operation": op, "path": str(actual_target), "source": str(source), "destination": str(actual_target), "message": f"Moved and verified at {actual_target}"}
+        elif op == "delete":
+            if source.is_dir():
+                shutil.rmtree(source)
+            else:
+                source.unlink()
+            if source.exists():
+                return {"ok": False, "error": f"Delete verification failed; the path still exists: {source}"}
+            return {"ok": True, "operation": op, "path": str(source), "message": f"Deleted and verified: {source}"}
+    except OSError as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def check_phone_inbox() -> dict[str, Any]:
+    inbox = Path(os.getenv("JARVIS_PHONE_INBOX", str(get_desktop_path() / "from phone"))).expanduser().resolve()
+    if not inbox.is_dir():
+        return {"ok": True, "items": []}
+    items = []
+    for item in sorted(inbox.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)[:50]:
+        if item.is_file():
+            items.append({"name": item.name, "path": str(item), "size_bytes": item.stat().st_size})
+    return {"ok": True, "items": items, "message": f"{len(items)} item(s) in the phone inbox. Content remains untouched."}
+
+
+# ------------------------------------------------------------
+# Coding and Self-Update Workspaces
+# ------------------------------------------------------------
+
+def prepare_project_change(project_path: str, request: str, test_command: str = "") -> dict[str, Any]:
+    """Create a non-destructive coding workspace with a Git checkpoint and test result."""
+    project = _resolve_approved_path(project_path)
+    if project is None or not project.is_dir() or not (project / ".git").is_dir():
+        return {"ok": False, "error": "Project must be an approved existing Git repository."}
+    if not request.strip():
+        return {"ok": False, "error": "Describe the coding change."}
+
+    allowed_tests = ("pytest", "python -m pytest", "npm test", "cargo test", "dotnet test", "gradle test")
+    command = test_command.strip() or ""
+    if command and not any(command.lower().startswith(prefix) for prefix in allowed_tests):
+        return {"ok": False, "error": "Test command is not on the safe project test allowlist."}
+
+    timestamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    workspace = WORK_DIR / "project-changes" / timestamp
+    try:
+        workspace.mkdir(parents=True, exist_ok=False)
+        status = subprocess.run(["git", "-C", str(project), "status", "--short"], capture_output=True, text=True, timeout=15, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        diff = subprocess.run(["git", "-C", str(project), "diff", "--binary"], capture_output=True, text=True, timeout=30, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        (workspace / "REQUEST.md").write_text(f"# Requested change\n\n{request.strip()}\n\nLive files were not changed by this preparation step.\n", encoding="utf-8")
+        (workspace / "BASE_STATUS.txt").write_text(status.stdout[-20_000:], encoding="utf-8")
+        (workspace / "BASE_DIFF.patch").write_text(diff.stdout[-1_000_000:], encoding="utf-8")
+
+        test_result = "NOT_RUN"
+        if command:
+            completed = subprocess.run(command, cwd=project, capture_output=True, text=True, timeout=180, shell=True, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            test_result = f"RETURN_CODE={completed.returncode}\nSTDOUT\n{completed.stdout[-20_000:]}\nSTDERR\n{completed.stderr[-20_000:]}"
+        (workspace / "TEST_RESULT.txt").write_text(test_result, encoding="utf-8")
+
+        return {"ok": True, "workspace": str(workspace), "project": str(project), "checkpoint": str(workspace / "BASE_DIFF.patch"), "tests": "passed" if command and "RETURN_CODE=0" in test_result else ("not_run" if not command else "failed"), "message": "Coding workspace prepared. Review the patch and approve any live edits separately."}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def prepare_self_update(request: str) -> dict[str, Any]:
+    """Create a non-live copy for future code-agent changes and verify syntax."""
+    request = request.strip()
+    if not request:
+        return {"ok": False, "error": "Describe the requested improvement."}
+
+    destination = WORK_DIR / "self-updates" / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    try:
+        destination.mkdir(parents=True, exist_ok=False)
+        project_root = Path(__file__).parent
+        for source in project_root.glob("*.py"):
+            if source.name != "usage_overlay.py":
+                shutil.copy2(source, destination / source.name)
+
+        (destination / "CHANGE_REQUEST.md").write_text(f"# Requested change\n\n{request}\n\nThis workspace is isolated. Tests must pass before review. Never replace the live copy automatically.\n", encoding="utf-8")
+
+        compile_targets = [destination / name for name in ("main.py", "tools.py", "mcp_bridge.py", "phone_dashboard.py", "phone_live_bridge.py") if (destination / name).is_file()]
+        failures = []
+        for target in compile_targets:
+            try:
+                import py_compile
+                py_compile.compile(str(target), doraise=True)
+            except Exception as exc:
+                failures.append(f"{target.name}: {exc}")
+
+        (destination / "TEST_RESULT.txt").write_text(
+            "PASS\n" if not failures else "FAIL\n" + "\n".join(failures), encoding="utf-8"
+        )
+        if failures:
+            return {"ok": False, "workspace": str(destination), "error": "Self-update gate failed compilation.", "failures": failures}
+        return {"ok": True, "workspace": str(destination), "tests": "passed", "message": "Isolated self-update workspace prepared and compilation gate passed; no live files were changed."}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def diagnose_project(project_path: str, focus: str) -> dict[str, Any]:
+    """Collect a compact, read-only diagnosis context for Jarvis's coding loop."""
+    project = _resolve_approved_path(project_path)
+    if project is None or not project.is_dir():
+        return {"ok": False, "error": "Project folder is not inside an approved Jarvis folder."}
+    files = []
+    for root, directories, names in os.walk(project):
+        directories[:] = [d for d in directories if d.lower() not in EXCLUDED_DIRECTORIES]
+        for name in names:
+            p = Path(root) / name
+            if p.suffix.lower() in {".py", ".kt", ".java", ".js", ".ts", ".tsx", ".html", ".css", ".json", ".md"}:
+                files.append(str(p.relative_to(project)))
+    files = sorted(files)[:500]
+    status = subprocess.run(["git", "-C", str(project), "status", "--short"], capture_output=True, text=True, timeout=15, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) if (project / ".git").is_dir() else None
+    return {"ok": True, "project": str(project), "focus": focus.strip(), "git_status": (status.stdout[-12000:] if status else "Not a Git repository"), "source_files": files, "next_step": "Review this evidence, then propose an exact edit and test command before requesting confirmation."}
+
+
+def apply_code_edit(file_path: str, old_text: str, new_text: str, reason: str) -> dict[str, Any]:
+    """Apply one exact source replacement with a recoverable backup."""
+    path = _resolve_approved_path(file_path, must_be_file=True)
+    if path is None or path.name.lower() in {".env", "secrets.json"} or path.suffix.lower() not in {".py", ".kt", ".java", ".js", ".ts", ".tsx", ".html", ".css", ".json", ".md"}:
+        return {"ok": False, "error": "Only existing approved source/document files may be edited."}
+    if not old_text or old_text == new_text:
+        return {"ok": False, "error": "Provide distinct exact old_text and new_text."}
+    try:
+        original = path.read_text(encoding="utf-8")
+        count = original.count(old_text)
+        if count != 1:
+            return {"ok": False, "error": f"Exact edit anchor matched {count} times; nothing was changed."}
+        backup_dir = WORK_DIR / "edit-backups" / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup_dir.mkdir(parents=True, exist_ok=False)
+        backup = backup_dir / path.name
+        backup.write_text(original, encoding="utf-8")
+        path.write_text(original.replace(old_text, new_text, 1), encoding="utf-8")
+        return {"ok": True, "file": str(path), "backup": str(backup), "reason": reason.strip(), "message": "Exact edit applied and backup created. Run the relevant test before considering the task complete."}
+    except Exception as exc:
+        return {"ok": False, "error": f"Edit failed: {exc}"}

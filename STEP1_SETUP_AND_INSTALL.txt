@@ -1,0 +1,58 @@
+===============================================================================
+                     STEP 1: INITIAL SETUP & INSTALLATION
+===============================================================================
+
+Welcome to J.A.R.V.I.S.! This guide will walk you through setting up JARVIS on 
+any Windows PC from scratch in less than 5 minutes.
+
+-------------------------------------------------------------------------------
+1. PREREQUISITES (WHAT YOU NEED ON YOUR PC)
+-------------------------------------------------------------------------------
+1. Python 3.10, 3.11, or 3.12 (Windows 64-bit)
+   - Download from: https://www.python.org/downloads/
+   - [IMPORTANT]: During installation, make sure you CHECK the box that says:
+     "Add Python to PATH"
+
+2. (Optional) Node.js (Only required if you want WhatsApp Web integration)
+   - Download the LTS version from: https://nodejs.org/
+
+3. (Optional) Brave Browser
+   - Jarvis defaults to Brave Browser for web search and browsing automation.
+   - If you use Chrome or Edge instead, you can simply change the browser path
+     in your .env file.
+
+-------------------------------------------------------------------------------
+2. ONE-CLICK INSTALLATION
+-------------------------------------------------------------------------------
+1. Unzip the JARVIS archive to any folder on your PC (e.g. C:\JARVIS).
+2. Double-click "install_setup.bat".
+3. The script will automatically:
+   - Verify Python and Node.js
+   - Create a clean Python Virtual Environment (.venv)
+   - Install all required Python AI, Audio, and Networking packages
+   - Install WhatsApp Web bridge dependencies (if Node.js is present)
+   - Generate your initial ".env" file from the template
+
+-------------------------------------------------------------------------------
+3. GETTING YOUR FREE GOOGLE GEMINI API KEY
+-------------------------------------------------------------------------------
+1. Go to Google AI Studio: https://aistudio.google.com/app/apikey
+2. Sign in with your Google account.
+3. Click "Create API Key" (it's 100% free and takes 5 seconds).
+4. Copy your key.
+5. In the JARVIS root folder, open the ".env" file using Notepad.
+6. Find the line:
+   GEMINI_API_KEY=your_gemini_api_key_here
+7. Paste your key there and save the file (Ctrl+S).
+
+-------------------------------------------------------------------------------
+4. LAUNCHING JARVIS
+-------------------------------------------------------------------------------
+1. Double-click "start_jarvis.bat".
+2. You will see:
+   - The animated cyber-robot companion appear on your desktop.
+   - The JARVIS Command Centre Web Dashboard open in your browser.
+   - Voice assistant listening to your microphone ready to talk!
+3. To stop all JARVIS services at any time, run:
+   "stop_jarvis.bat" or right-click the desktop robot pet.
+===============================================================================

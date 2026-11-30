@@ -1,0 +1,75 @@
+# Environments & Secrets
+.env
+.env*.local
+*.env
+secret_store.json
+pending_confirmations.json
+*.key
+*.pem
+*.token
+
+# Python & Virtual Environments
+.venv/
+venv/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+*.spec
+
+# Logs & Runtime Process State
+*.log
+*.err
+work/
+*.pid
+
+# Temporary Files, Outputs & Scratch
+scratch/
+outputs/
+dist/
+build/
+*.tmp
+*.temp
+tests/test_outside.xlsx
+
+# Node.js
+node_modules/
+
+# Draft skills (not promoted yet)
+skills/draft_*.py
+
+# WhatsApp Web Credentials (Baileys Session & Keys)
+whatsapp-bridge/auth_info/
+whatsapp-bridge/node_modules/
+
+# Discord and Session Data
+discord_inbox.json
+discord_voice_queue.json
+discord_status.json
+discord_channels.json
+discord_live_voice_queue.json
+
+# Android App Build & SDK Caches
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/local.properties
+android-app/.idea/
+android-app/*.iml
+android-app/app/*.iml
+android-app/hs_err_pid*.log
+android-app/replay_pid*.log
+
+# Operating System & IDE Artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Generated media and local preview assets
+video_engine/uploads/
+video_engine/engines/*/out/
+athar-silat-alarham-illustrated.mp4
+video_engine/test_narration.mp3
+phone_hub_qr.png

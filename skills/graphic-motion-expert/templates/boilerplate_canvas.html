@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Deterministic Motion Canvas Template</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #0D0F12;
+      color: #F7F8F8;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+    }
+    #viewport {
+      position: relative;
+      width: 1920px;
+      height: 1080px;
+      background: #111318;
+      box-shadow: 0 28px 90px rgba(0,0,0,0.4);
+      transform-origin: center center;
+    }
+    canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    /* Interactive Preview Controls */
+    #controls {
+      position: fixed;
+      bottom: 20px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      background: #14181E;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      padding: 10px 18px;
+      border-radius: 30px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.4);
+      z-index: 100;
+      font-size: 13px;
+      font-mono: monospace;
+    }
+    button {
+      background: #00E5FF;
+      color: #000;
+      border: none;
+      padding: 6px 14px;
+      border-radius: 16px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    input[type=range] {
+      width: 320px;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+
+  <div id="viewport">
+    <canvas id="canvas" width="1920" height="1080"></canvas>
+  </div>
+
+  <div id="controls">
+    <button id="playBtn">Play / Pause</button>
+    <input type="range" id="scrubber" min="0" max="600" value="0">
+    <span id="timeDisplay">0.00s (Frame 0)</span>
+  </div>
+
+  <script>
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const W = 1920, H = 1080;
+    const FPS = 60;
+    const DURATION_FRAMES = 360; // 6.0 seconds
+
+    // --- House Motion Tokens (Bespoke Easing & Springs) ---
+    const E = {
+      // E.out: (0.16, 1.0, 0.3, 1.0)
+      out: t => 1 - Math.pow(1 - t, 3.5),
+      // E.exit: (0.55, 0.055, 0.675, 0.19)
+      exit: t => Math.pow(t, 2.7),
+      // E.smooth: (0.65, 0.0, 0.35, 1.0)
+      smooth: t => t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2,
+      // Critically damped spring simulation (zeta = 1.01)
+      firmSpring: (t, decay = 8.0) => 1 - Math.exp(-decay * t) * (1 + decay * t)
+    };
+
+    const clamp = (val, min, max) => Math.max(min, Math.min(max, val));
+    const prog = (f, from, to, ease = t => t) => ease(clamp((f - from) / (to - from), 0, 1));
+    const mix = (a, b, p) => a + (b - a) * p;
+
+    // --- Deterministic Render Function seek(t) or seekFrame(f) ---
+    window.seek = function(tSeconds) {
+      const f = tSeconds * FPS;
+      window.seekFrame(f);
+    };
+
+    window.seekFrame = function(f) {
+      ctx.clearRect(0, 0, W, H);
+
+      // Deep Tinted Ink Stage
+      ctx.fillStyle = '#111318';
+      ctx.fillRect(0, 0, W, H);
+
+      // Grid Lines
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.04)';
+      ctx.lineWidth = 1;
+      const gridSize = 120;
+      for (let x = 0; x <= W; x += gridSize) {
+        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+      }
+      for (let y = 0; y <= H; y += gridSize) {
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+      }
+
+      // Story Device: A cyan token that undergoes a continuous metamorphosis
+      // Act 1: Enters fast, settles with critical damping
+      const enterP = prog(f, 0, 48, E.out);
+      const scaleP = prog(f, 0, 40, t => E.firmSpring(t, 6.0));
+      const heroX = mix(W / 2 - 300, W / 2, enterP);
+      const heroY = H / 2;
+      const heroRadius = mix(0, 24, scaleP);
+
+      // Act 2: Expands into an interface container on frame 90
+      const morphP = prog(f, 90, 140, E.out);
+      const cardW = mix(heroRadius * 2, 540, morphP);
+      const cardH = mix(heroRadius * 2, 320, morphP);
+      const cornerR = mix(heroRadius, 16, morphP);
+
+      // Draw Card/Device
+      ctx.save();
+      ctx.translate(heroX - cardW / 2, heroY - cardH / 2);
+      ctx.fillStyle = '#1A1E26';
+      ctx.strokeStyle = '#00E5FF';
+      ctx.lineWidth = 2;
+
+      // Rounded Rect
+      ctx.beginPath();
+      ctx.roundRect(0, 0, cardW, cardH, cornerR);
+      ctx.fill();
+      ctx.stroke();
+
+      // Card Content (Appears only after morph)
+      if (morphP > 0.6) {
+        const textFade = prog(f, 130, 160, E.smooth);
+        ctx.fillStyle = `rgba(247, 248, 248, ${textFade})`;
+        ctx.font = '600 28px -apple-system, sans-serif';
+        ctx.fillText('Autonomous Processing', 36, 70);
+
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
+        ctx.font = '16px monospace';
+        ctx.fillText(`FRAME: ${Math.round(f)} / ${DURATION_FRAMES}`, 36, 110);
+
+        // Progress Bar
+        const barP = prog(f, 160, 280, E.out);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+        ctx.fillRect(36, 140, cardW - 72, 8);
+        ctx.fillStyle = '#00E5FF';
+        ctx.fillRect(36, 140, (cardW - 72) * barP, 8);
+      }
+      ctx.restore();
+
+      // Act 3: Exit Ramp into Hard Cut (Accelerates over last 20 frames)
+      const exitP = prog(f, 340, 360, E.exit);
+      if (exitP > 0) {
+        ctx.fillStyle = `rgba(17, 19, 24, ${exitP})`;
+        ctx.fillRect(0, 0, W, H);
+      }
+    };
+
+    // --- Interactive Playback Engine ---
+    let currentF = 0;
+    let isPlaying = true;
+    const scrubber = document.getElementById('scrubber');
+    const timeDisplay = document.getElementById('timeDisplay');
+    const playBtn = document.getElementById('playBtn');
+
+    scrubber.max = DURATION_FRAMES;
+
+    function renderLoop() {
+      if (isPlaying) {
+        currentF = (currentF + 1) % DURATION_FRAMES;
+        scrubber.value = currentF;
+        updateUI();
+      }
+      requestAnimationFrame(renderLoop);
+    }
+
+    function updateUI() {
+      window.seekFrame(currentF);
+      timeDisplay.innerText = `${(currentF / FPS).toFixed(2)}s (Frame ${Math.round(currentF)})`;
+    }
+
+    scrubber.addEventListener('input', e => {
+      isPlaying = false;
+      currentF = parseFloat(e.target.value);
+      updateUI();
+    });
+
+    playBtn.addEventListener('click', () => {
+      isPlaying = !isPlaying;
+    });
+
+    // Auto-fit viewport to browser window
+    function resizeViewport() {
+      const scale = Math.min((window.innerWidth - 40) / W, (window.innerHeight - 100) / H);
+      document.getElementById('viewport').style.transform = `scale(${scale})`;
+    }
+    window.addEventListener('resize', resizeViewport);
+    resizeViewport();
+
+    // Start playback
+    requestAnimationFrame(renderLoop);
+  </script>
+</body>
+</html>

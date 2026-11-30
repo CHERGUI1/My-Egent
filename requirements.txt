@@ -1,0 +1,26 @@
+google-genai>=1.0.0
+sounddevice>=0.5.0
+numpy>=2.0.0
+psutil>=6.0.0
+python-dotenv>=1.0.0
+websockets>=13.0
+httpx>=0.28.0
+pillow>=10.0.0
+mss>=10.2.0
+edge-tts>=6.1.0
+pywebview>=6.2.1
+cryptography>=43.0.0
+pyautogui>=0.9.54
+pyperclip>=1.9.0
+playwright>=1.50.0
+pywinauto>=0.6.9; platform_system == "Windows"
+mcp>=2.3.0
+mcp-server-fetch>=2026.10.19
+discord.py[voice]==2.7.1
+PyNaCl>=1.5.0,<1.6
+davey>=0.1.7
+SpeechRecognition>=3.17.0
+discord-ext-voice-recv @ git+https://github.com/Georg-S/discord-ext-voice-recv.git@18fb4fb
+
+browser-use>=0.1.0
+langchain-google-genai>=0.0.12
