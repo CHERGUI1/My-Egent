@@ -160,7 +160,7 @@ PERMISSION_AUDIT_LOG = WORK_DIR / "jarvis-permissions.jsonl"
 PENDING_CONFIRMATIONS_FILE = WORK_DIR / "pending_confirmations.json"
 RESEARCH_REPORTS_DIR = DEFAULT_FILE_ROOT / "outputs"
 
-_AUDIT_OUTCOMES = {"ok", "not_found", "bad_args", "tool_error", "awaiting_approval", "denied", "expired"}
+_AUDIT_OUTCOMES = {"ok", "not_found", "bad_args", "tool_error", "awaiting_approval", "denied", "expired", "no_effect"}
 _AUDIT_REDACTIONS = (
     (re.compile(r"(?i)\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED_KEY]"),
     (re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED_KEY]"),
@@ -181,6 +181,8 @@ _AUDIT_REDACTIONS = (
 def _audit_outcome(result: dict[str, Any]) -> str:
     if result.get("confirmation_required"):
         return "awaiting_approval"
+    if result.get("outcome") == "no_effect":
+        return "no_effect"
     if result.get("permission_denied") or str(result.get("decision", "")).lower() in {"denied", "rejected"}:
         return "denied"
 
@@ -198,7 +200,7 @@ def _audit_outcome(result: dict[str, Any]) -> str:
 
 
 def _safe_audit_error(result: dict[str, Any], outcome: str) -> str:
-    if outcome in {"ok", "awaiting_approval"}:
+    if outcome in {"ok", "awaiting_approval", "no_effect"}:
         return ""
     error = str(result.get("error", "") or "").replace("\x00", "")
     for pattern, replacement in _AUDIT_REDACTIONS:

@@ -30,29 +30,68 @@ MAX_ROUTE_ATTEMPTS_PER_PROVIDER = 6
 DESKTOP_ACTION_TOOLS = {"universal_input", "activate_desktop_control", "activate_open_desktop_window"}
 DESKTOP_OBSERVATION_TOOLS = {"inspect_desktop_controls", "analyze_screen"}
 DESKTOP_LAUNCH_TOOLS = {"launch_application", "launch_discovered_app"}
+# Tools outside this read-only allowlist are classified as mutating by default.
 SAFE_READ_ONLY_TOOLS = {
+    "get_system_specs",
     "inspect_desktop_controls",
     "analyze_screen",
     "find_open_desktop_windows",
     "get_active_window",
-    "take_screenshot",
     "get_system_status",
+    "get_jarvis_diagnostics",
     "list_system_processes",
     "get_current_time",
     "get_weather",
     "search_web",
     "fetch_web_page",
+    "github_search",
+    "github_repo",
+    "check_product_price",
     "search_installed_apps",
     "list_available_apps",
     "read_file",
     "list_files",
     "search_files",
+    "read_text_file",
+    "diagnose_project",
+    "inspect_project_structure",
+    "read_project_file",
+    "search_project_code",
     "list_discord_voice_channels",
+    "list_discord_channels",
+    "get_discord_server_overview",
+    "search_discord_messages",
+    "check_discord_messages",
     "get_discord_status",
+    "search_riot_friends",
+    "get_clipboard_text",
+    "get_selected_text",
     "get_whatsapp_status",
+    "check_whatsapp_notifications",
+    "read_whatsapp_chat",
+    "transcribe_whatsapp_voice_note",
+    "phone_read_screen",
+    "translate_phone_screen",
+    "get_phone_status",
+    "scan_social_inboxes",
+    "get_background_command_status",
+    "deep_reasoning",
     "list_memories",
     "recall_memory",
+    "list_voice_reminders",
+    "list_saved_scripts",
+    "list_routines",
+    "list_interests",
+    "check_interest_radar",
 }
+OUTPUT_ONLY_PHRASES_RE = re.compile(
+    r"(?i)\b(?:write|send)\s+me\b[^.!?;]*|(?:اكتب|أرسل|ارسل)\s+لي\b[^؛.!؟]*"
+)
+# Approximate language classification (تصنيف لغوي تقريبي) based on the task wording.
+CHANGE_INTENT_RE = re.compile(
+    r"(?i)\b(?:write|append|create|edit|modify|change|delete|remove|move|copy|send|execute|run|type|install|save)\b"
+    r"|(?:اكتب|أضف|اضف|عدّل|عدل|غيّر|غير|احذف|أنشئ|انشئ|انقل|انسخ|أرسل|ارسل|نفذ|نفّذ|شغّل|شغل)"
+)
 _CALLBACK_LOCK = threading.Lock()
 _PROGRESS_CALLBACK: Callable[[str], None] | None = None
 
@@ -74,6 +113,58 @@ def set_progress_callback(callback: Callable[[str], None] | None) -> None:
     global _PROGRESS_CALLBACK
     with _CALLBACK_LOCK:
         _PROGRESS_CALLBACK = callback
+
+
+def _task_requests_change(task: str) -> bool:
+    intent_text = OUTPUT_ONLY_PHRASES_RE.sub(" ", str(task or ""))
+    return bool(CHANGE_INTENT_RE.search(intent_text))
+
+
+def _summarize_executed_steps(step_results: list[tuple[str, dict[str, Any]]]) -> str:
+    if not step_results:
+        return "No tools were executed."
+    summaries = []
+    for name, result in step_results:
+        if result.get("confirmation_required"):
+            status = "awaiting approval"
+        else:
+            status = "ok" if result.get("ok") else "failed"
+        detail = result.get("message") or result.get("error")
+        summary = f"{name}: {status}"
+        if detail:
+            summary += f" ({str(detail)[:220]})"
+        summaries.append(summary)
+    return "; ".join(summaries)
+
+
+def _completion_result(
+    task: str,
+    answer: str,
+    step_results: list[tuple[str, dict[str, Any]]],
+    executed: int,
+    successful_mutation: bool,
+) -> dict[str, Any]:
+    summary = _summarize_executed_steps(step_results)
+    if _task_requests_change(task) and not successful_mutation:
+        return {
+            "ok": False,
+            "outcome": "no_effect",
+            "message": f"No requested change was completed. Executed steps only: {summary}",
+            "steps": executed,
+        }
+    return {
+        "ok": True,
+        "message": answer or f"Executed tool results: {summary}",
+        "steps": executed,
+    }
+
+
+def _no_tool_result(task: str, answer: str) -> dict[str, Any]:
+    if _task_requests_change(task):
+        return _completion_result(task, answer, [], 0, False)
+    if answer:
+        return {"ok": True, "message": answer, "steps": 0}
+    return {"ok": False, "no_action": True, "error": "The planner returned no actionable tool call; no action was performed."}
 
 
 def _progress(message: str) -> None:
@@ -354,6 +445,8 @@ def _run_gemini(route: Route, task: str, context: str, declarations: list[dict[s
     completed_discord_batch = False
     last_result: dict[str, Any] | None = None
     tool_failures: list[str] = []
+    step_results: list[tuple[str, dict[str, Any]]] = []
+    successful_mutation = False
     pending_desktop_verification = ""
     pending_desktop_expected_text = ""
     desktop_window_inspected = False
@@ -385,19 +478,21 @@ def _run_gemini(route: Route, task: str, context: str, declarations: list[dict[s
         if not calls:
             answer = (response.text or "").strip()
             if executed == 0:
-                return {"ok": False, "no_action": True, "error": answer or "The planner returned no actionable tool call; no action was performed."}
+                return _no_tool_result(task, answer)
             if pending_desktop_verification:
                 if last_result and last_result.get("ok"):
                     pending_desktop_verification = ""
                 else:
                     return {"ok": False, "partial": True, "verification_required": True, "steps": executed, "error": f"The {pending_desktop_verification.replace('_', ' ')} input was sent, but no fresh desktop observation verified its effect."}
+            if _task_requests_change(task) and not successful_mutation:
+                return _completion_result(task, answer, step_results, executed, successful_mutation)
             if last_result and not last_result.get("ok"):
                 return {"ok": False, "error": last_result.get("error") or last_result.get("message") or answer or "The last task step failed."}
             if tool_failures:
                 return {"ok": False, "partial": True, "steps": executed, "error": "One or more requested steps failed verification: " + "; ".join(tool_failures[:4])}
             if _is_discord_batch_setup_request(task) and not completed_discord_batch:
                 return {"ok": False, "incomplete": True, "steps": executed, "error": "JARVIS inspected information but did not submit the complete multi-category Discord setup. No setup batch was applied."}
-            return {"ok": True, "message": answer or "The requested task completed; all executed steps were verified.", "steps": executed}
+            return _completion_result(task, answer, step_results, executed, successful_mutation)
         if step >= MAX_TOOL_STEPS:
             return {"ok": False, "error": f"The task reached its {MAX_TOOL_STEPS}-step safety limit.", "steps": executed}
         if response.candidates and response.candidates[0].content:
@@ -409,6 +504,7 @@ def _run_gemini(route: Route, task: str, context: str, declarations: list[dict[s
             if (name in DESKTOP_ACTION_TOOLS or name in DESKTOP_LAUNCH_TOOLS) and not desktop_window_inspected:
                 rejection = {"ok": False, "error": "Inspect the current foreground Windows app first. Reuse an existing app window; do not launch a second copy unless the user explicitly requests a new window."}
                 executed += 1
+                step_results.append((name, rejection))
                 function_responses.append(types.Part.from_function_response(name=name, response=rejection))
                 continue
             if pending_desktop_verification and name not in DESKTOP_OBSERVATION_TOOLS and name not in DESKTOP_ACTION_TOOLS:
@@ -418,6 +514,9 @@ def _run_gemini(route: Route, task: str, context: str, declarations: list[dict[s
             executed += 1
             if name not in SAFE_READ_ONLY_TOOLS:
                 has_mutated_state = True
+                if last_result.get("ok") and not last_result.get("confirmation_required"):
+                    successful_mutation = True
+            step_results.append((name, last_result))
             if name == "inspect_desktop_controls" and last_result.get("ok") and last_result.get("window"):
                 desktop_window_inspected = True
             elif name == "find_open_desktop_windows" and last_result.get("ok"):
@@ -433,7 +532,7 @@ def _run_gemini(route: Route, task: str, context: str, declarations: list[dict[s
             if name == "configure_discord_server" and last_result.get("ok") and not last_result.get("confirmation_required"):
                 completed_discord_batch = True
             if last_result.get("confirmation_required"):
-                return {**last_result, "provider": route.provider, "model": route.model, "steps": executed, "message": last_result.get("message") or "Waiting for your approval before continuing."}
+                return {**last_result, "provider": route.provider, "model": route.model, "steps": executed, "outcome": "awaiting_approval", "message": last_result.get("message") or "Waiting for your approval before continuing."}
             function_responses.append(types.Part.from_function_response(name=name, response=last_result))
             if len(calls) > 1 and last_result.get("confirmation_required"):
                 break
@@ -458,6 +557,8 @@ def _run_openrouter(route: Route, task: str, context: str, declarations: list[di
     completed_discord_batch = False
     last_result: dict[str, Any] | None = None
     tool_failures: list[str] = []
+    step_results: list[tuple[str, dict[str, Any]]] = []
+    successful_mutation = False
     pending_desktop_verification = ""
     pending_desktop_expected_text = ""
     desktop_window_inspected = False
@@ -521,19 +622,21 @@ def _run_openrouter(route: Route, task: str, context: str, declarations: list[di
                 answer = "".join(str(part.get("text", "")) for part in answer if isinstance(part, dict))
             answer = str(answer).strip()
             if executed == 0:
-                return {"ok": False, "no_action": True, "error": answer or "The planner returned no actionable tool call; no action was performed."}
+                return _no_tool_result(task, answer)
             if pending_desktop_verification:
                 if last_result and last_result.get("ok"):
                     pending_desktop_verification = ""
                 else:
                     return {"ok": False, "partial": True, "verification_required": True, "steps": executed, "error": f"The {pending_desktop_verification.replace('_', ' ')} input was sent, but no fresh desktop observation verified its effect."}
+            if _task_requests_change(task) and not successful_mutation:
+                return _completion_result(task, answer, step_results, executed, successful_mutation)
             if last_result and not last_result.get("ok"):
                 return {"ok": False, "error": last_result.get("error") or last_result.get("message") or answer or "The last task step failed."}
             if tool_failures:
                 return {"ok": False, "partial": True, "steps": executed, "error": "One or more requested steps failed verification: " + "; ".join(tool_failures[:4])}
             if _is_discord_batch_setup_request(task) and not completed_discord_batch:
                 return {"ok": False, "incomplete": True, "steps": executed, "error": "JARVIS inspected information but did not submit the complete multi-category Discord setup. No setup batch was applied."}
-            return {"ok": True, "message": answer or "The requested task completed; all executed steps were verified.", "steps": executed}
+            return _completion_result(task, answer, step_results, executed, successful_mutation)
         if step >= MAX_TOOL_STEPS:
             return {"ok": False, "error": f"The task reached its {MAX_TOOL_STEPS}-step safety limit.", "steps": executed}
 
@@ -551,6 +654,7 @@ def _run_openrouter(route: Route, task: str, context: str, declarations: list[di
             if (name in DESKTOP_ACTION_TOOLS or name in DESKTOP_LAUNCH_TOOLS) and not desktop_window_inspected:
                 rejection = {"ok": False, "error": "Inspect the current foreground Windows app first. Reuse an existing app window; do not launch a second copy unless the user explicitly requests a new window."}
                 executed += 1
+                step_results.append((name, rejection))
                 messages.append({"role": "tool", "tool_call_id": str(call.get("id") or ""), "content": json.dumps(rejection, ensure_ascii=False)})
                 continue
             if pending_desktop_verification and name not in DESKTOP_OBSERVATION_TOOLS and name not in DESKTOP_ACTION_TOOLS:
@@ -560,6 +664,9 @@ def _run_openrouter(route: Route, task: str, context: str, declarations: list[di
             executed += 1
             if name not in SAFE_READ_ONLY_TOOLS:
                 has_mutated_state = True
+                if last_result.get("ok") and not last_result.get("confirmation_required"):
+                    successful_mutation = True
+            step_results.append((name, last_result))
             if name == "inspect_desktop_controls" and last_result.get("ok") and last_result.get("window"):
                 desktop_window_inspected = True
             elif name == "find_open_desktop_windows" and last_result.get("ok"):
@@ -575,7 +682,7 @@ def _run_openrouter(route: Route, task: str, context: str, declarations: list[di
             if name == "configure_discord_server" and last_result.get("ok") and not last_result.get("confirmation_required"):
                 completed_discord_batch = True
             if last_result.get("confirmation_required"):
-                return {**last_result, "provider": route.provider, "model": route.model, "steps": executed, "message": last_result.get("message") or "Waiting for your approval before continuing."}
+                return {**last_result, "provider": route.provider, "model": route.model, "steps": executed, "outcome": "awaiting_approval", "message": last_result.get("message") or "Waiting for your approval before continuing."}
             messages.append({
                 "role": "tool",
                 "tool_call_id": str(call.get("id") or ""),

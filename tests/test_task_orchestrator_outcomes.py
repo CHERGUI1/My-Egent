@@ -1,0 +1,187 @@
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import tools
+from modules.core import task_orchestrator as orchestrator
+
+
+WRITE_REQUEST = "اقرأ الملف واكتب done في سطر جديد"
+
+
+class OpenRouterResponse:
+    status_code = 200
+    text = ""
+
+    def __init__(self, message):
+        self._message = message
+
+    def json(self):
+        return {"choices": [{"message": self._message}]}
+
+
+def _openrouter_call(name, arguments=None):
+    return {
+        "id": f"call-{name}",
+        "type": "function",
+        "function": {
+            "name": name,
+            "arguments": json.dumps(arguments or {}, ensure_ascii=False),
+        },
+    }
+
+
+def _gemini_call(name, arguments=None):
+    return SimpleNamespace(name=name, args=arguments or {}, id=f"call-{name}")
+
+
+def _run_task(monkeypatch, provider, task, turns, execute_tool):
+    monkeypatch.setattr(tools, "execute_tool", execute_tool)
+    route = orchestrator.Route(provider, "test-model", "test-key", 0)
+    if provider == "OpenRouter":
+        responses = iter(OpenRouterResponse(turn) for turn in turns)
+        monkeypatch.setattr(orchestrator.httpx, "post", lambda *args, **kwargs: next(responses))
+        return orchestrator._run_openrouter(route, task, "", [], {"list_files", "read_text_file", "manage_file"})
+
+    responses = iter(
+        SimpleNamespace(
+            function_calls=turn.get("function_calls", []),
+            text=turn.get("text", ""),
+            candidates=[],
+        )
+        for turn in turns
+    )
+
+    class FakeClient:
+        class models:
+            @staticmethod
+            def generate_content(**kwargs):
+                return next(responses)
+
+    monkeypatch.setattr(orchestrator.genai, "Client", lambda **kwargs: FakeClient())
+    return orchestrator._run_gemini(route, task, "", [], {"list_files", "read_text_file", "manage_file"})
+
+
+def _turn(provider, calls=(), text=""):
+    if provider == "OpenRouter":
+        message = {"content": text}
+        if calls:
+            message["tool_calls"] = [_openrouter_call(name, args) for name, args in calls]
+        return message
+    return {
+        "function_calls": [_gemini_call(name, args) for name, args in calls],
+        "text": text,
+    }
+
+
+@pytest.mark.parametrize("provider", ["Gemini", "OpenRouter"])
+def test_a_change_request_with_only_read_tools_is_no_effect(monkeypatch, provider):
+    turns = [
+        _turn(provider, [("list_files", {}), ("read_text_file", {"path": "notes.txt"})]),
+        _turn(provider, text="I completed the request."),
+    ]
+
+    def execute_tool(name, arguments):
+        if name == "list_files":
+            return {"ok": True, "files": ["notes.txt"]}
+        return {"ok": True, "content": "existing text"}
+
+    result = _run_task(monkeypatch, provider, WRITE_REQUEST, turns, execute_tool)
+
+    assert result["ok"] is False
+    assert result["outcome"] == "no_effect"
+    assert "list_files: ok" in result["message"]
+    assert "read_text_file: ok" in result["message"]
+    assert "done" not in result["message"]
+    assert tools._audit_outcome(result) == "no_effect"
+
+
+@pytest.mark.parametrize("provider", ["Gemini", "OpenRouter"])
+def test_b_successful_write_is_ok_and_done_is_in_the_file(monkeypatch, provider, tmp_path):
+    target = tmp_path / "notes.txt"
+    target.write_text("existing text\n", encoding="utf-8")
+    turns = [
+        _turn(provider, [("manage_file", {"path": str(target)})]),
+        _turn(provider, text="Wrote done in a new line."),
+    ]
+
+    def execute_tool(name, arguments):
+        path = Path(arguments["path"])
+        path.write_text(path.read_text(encoding="utf-8") + "done\n", encoding="utf-8")
+        return {"ok": True, "operation": "write_text", "path": str(path), "message": "Wrote done in a new line."}
+
+    result = _run_task(monkeypatch, provider, WRITE_REQUEST, turns, execute_tool)
+
+    assert result["ok"] is True
+    assert result.get("outcome") != "no_effect"
+    assert "done" in target.read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.parametrize("provider", ["Gemini", "OpenRouter"])
+def test_c_read_only_summary_stays_ok(monkeypatch, provider):
+    turns = [
+        _turn(provider, [("read_text_file", {"path": "notes.txt"})]),
+        _turn(provider, text="This is the summary."),
+    ]
+    result = _run_task(
+        monkeypatch,
+        provider,
+        "لخّص الملف",
+        turns,
+        lambda name, arguments: {"ok": True, "content": "source text"},
+    )
+
+    assert result["ok"] is True
+    assert result.get("outcome") != "no_effect"
+
+
+@pytest.mark.parametrize("provider", ["Gemini", "OpenRouter"])
+def test_success_fallback_lists_executed_tools_and_results(monkeypatch, provider):
+    turns = [
+        _turn(provider, [("read_text_file", {"path": "notes.txt"})]),
+        _turn(provider),
+    ]
+    result = _run_task(
+        monkeypatch,
+        provider,
+        "اقرأ الملف",
+        turns,
+        lambda name, arguments: {"ok": True, "message": "Read notes.txt."},
+    )
+
+    assert result["ok"] is True
+    assert "read_text_file: ok" in result["message"]
+    assert "Read notes.txt." in result["message"]
+
+
+@pytest.mark.parametrize("provider", ["Gemini", "OpenRouter"])
+def test_pending_mutation_keeps_awaiting_approval_outcome(monkeypatch, provider):
+    turns = [_turn(provider, [("manage_file", {"path": "notes.txt"})])]
+    pending_result = {
+        "ok": False,
+        "confirmation_required": True,
+        "confirmation_token": "test-token",
+        "message": "Review the requested file change.",
+    }
+    result = _run_task(monkeypatch, provider, WRITE_REQUEST, turns, lambda *_: pending_result)
+
+    assert result["outcome"] == "awaiting_approval"
+    assert tools._audit_outcome(result) == "awaiting_approval"
+
+
+@pytest.mark.parametrize("provider", ["Gemini", "OpenRouter"])
+@pytest.mark.parametrize(
+    "task,answer",
+    [
+        ("لخّص الملف وأرسل لي الملخص", "هذا ملخص الملف."),
+        ("اكتب لي ملخصاً قصيراً", "هذا ملخص قصير."),
+    ],
+)
+def test_d_e_text_only_replies_are_not_misclassified(monkeypatch, provider, task, answer):
+    result = _run_task(monkeypatch, provider, task, [_turn(provider, text=answer)], lambda *_: None)
+
+    assert result["ok"] is True
+    assert result.get("outcome") != "no_effect"
+    assert result["message"] == answer
