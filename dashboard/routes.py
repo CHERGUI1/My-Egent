@@ -305,31 +305,16 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                         self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Choose allow_once, add_folder, or reject."})
                         return
                     request_id = str(body.get("request_id", ""))
-                    request = folder_policy.peek_access_request(request_id)
+                    request = folder_policy.record_access_decision(request_id, decision)
                     if request is None:
-                        self._respond(HTTPStatus.CONFLICT, {"ok": False, "error": "This folder request is missing or expired."})
+                        self._respond(HTTPStatus.CONFLICT, {"ok": False, "error": "This folder request is missing, expired, or already decided."})
                         return
-                    if decision == "reject":
-                        folder_policy.take_access_request(request_id)
-                        status = "رُفض"
-                        result = {"ok": False, "error": "رُفض طلب الوصول."}
-                    elif decision in {"allow_once", "add_folder"}:
-                        if decision == "add_folder":
-                            grant = folder_policy.add_grant(request["grant_path"], request["level"])
-                        request = folder_policy.take_access_request(request_id)
-                        if request is None:
-                            self._respond(HTTPStatus.CONFLICT, {"ok": False, "error": "This folder request is missing or expired."})
-                            return
-                        from tools_files import execute_folder_access_request
-                        result = execute_folder_access_request(request)
-                        status = "تم المنح"
-                    folder_policy.queue_access_result(status, request, result)
-                    self._respond(HTTPStatus.OK, {
+                    self._respond(HTTPStatus.ACCEPTED, {
                         "ok": True,
-                        "status": status,
-                        "result_ok": bool(result.get("ok")),
-                        "result_message": str(result.get("error") or result.get("message") or "")[:300],
-                        "awaiting_approval": bool(result.get("awaiting_approval")),
+                        "status": "decision_saved",
+                        "decision": decision,
+                        "request_id": request_id,
+                        "message": "Decision saved. JARVIS will execute the prepared action and report its result.",
                     })
                 else:
                     removed = folder_policy.remove_grant(str(body.get("path", "")))
@@ -1007,6 +992,15 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 from tools import get_permission_history
                 events = list(get_permission_history())
                 import folder_policy
+                known_folder_events = {
+                    (str(event.get("token", "")), str(event.get("decision", "")))
+                    for event in events if event.get("source") == "folder_access"
+                }
+                events.extend(
+                    event for event in folder_policy.list_access_history()
+                    if (str(event.get("token", "")), str(event.get("decision", ""))) not in known_folder_events
+                )
+                history_tokens = {str(event.get("token", "")) for event in events}
                 events.extend({
                     "token": item["request_id"],
                     "tool": item.get("tool", "folder_access"),
@@ -1015,7 +1009,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     "decision": "requested",
                     "result": None,
                     "source": "folder_access",
-                } for item in folder_policy.list_access_requests())
+                } for item in folder_policy.list_access_requests() if item["request_id"] not in history_tokens)
                 self._respond(HTTPStatus.OK, {"ok": True, "events": events})
                 return
 

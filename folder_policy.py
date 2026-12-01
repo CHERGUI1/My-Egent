@@ -19,6 +19,7 @@ _PENDING_LOCK = threading.RLock()
 _PENDING_REQUESTS: dict[str, dict[str, Any]] = {}
 _TEMPORARY_ACCESS = threading.local()
 _ACTIVE_TASK_CONTEXT: ContextVar[str] = ContextVar("jarvis_folder_task_context", default="")
+_ACTIVE_TASK_ID: ContextVar[str] = ContextVar("jarvis_folder_task_id", default="")
 LEVELS = {"read": 1, "read_write": 2, "full": 3}
 KNOWN_FOLDER_IDS = {
     "desktop": "B4BFCC3A-DB2C-424C-B029-7FE99A87C641",
@@ -44,31 +45,45 @@ def _pending_path() -> Path:
     return policy_path().parent / "folder-access-requests.json"
 
 
+def _permission_history_path() -> Path:
+    configured = os.environ.get("JARVIS_PERMISSION_HISTORY_PATH")
+    return Path(configured).expanduser().resolve() if configured else Path(__file__).resolve().parent / "work" / "jarvis-permissions.jsonl"
+
+
 @contextmanager
 def _pending_store_lock():
     """Serialize pending decision updates across dashboard and JARVIS processes."""
     lock_path = _pending_path().with_suffix(".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with _PENDING_LOCK:
-        with lock_path.open("a+b") as lock_file:
-            if os.name == "nt":
+        if os.name == "nt":
+            try:
+                with lock_path.open("xb") as initial_lock:
+                    initial_lock.write(b"0")
+                    initial_lock.flush()
+            except FileExistsError:
+                pass
+            with lock_path.open("r+b") as lock_file:
                 import msvcrt
                 lock_file.seek(0)
-                if lock_file.read(1) == b"":
-                    lock_file.write(b"0")
-                    lock_file.flush()
-                lock_file.seek(0)
                 msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                if os.name == "nt":
+                try:
+                    lock_file.seek(0)
+                    if lock_file.read(1) == b"":
+                        lock_file.seek(0)
+                        lock_file.write(b"0")
+                        lock_file.flush()
+                    yield
+                finally:
                     lock_file.seek(0)
                     msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
+        else:
+            with lock_path.open("a+b") as lock_file:
+                import fcntl
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
@@ -90,12 +105,51 @@ def _write_pending(rows: dict[str, dict[str, Any]]) -> None:
 
 
 @contextmanager
-def pending_task_context(task: str):
+def pending_task_context(task: str, task_id: str = ""):
     token = _ACTIVE_TASK_CONTEXT.set(" ".join(str(task or "").split())[:2_000])
+    task_id_token = _ACTIVE_TASK_ID.set(str(task_id or "")[:128])
     try:
         yield
     finally:
+        _ACTIVE_TASK_ID.reset(task_id_token)
         _ACTIVE_TASK_CONTEXT.reset(token)
+
+
+def _record_access_event(request: dict[str, Any], decision: str, result: dict[str, Any] | None = None) -> None:
+    """Append content-free folder decision history while sharing the policy lock."""
+    arguments = {
+        "path": str(request.get("path", ""))[:1_000],
+        "operation": str(request.get("operation", ""))[:40],
+    }
+    row: dict[str, Any] = {
+        "timestamp": dt.datetime.now().astimezone().isoformat(),
+        "token": str(request.get("request_id", ""))[:64],
+        "tool": str(request.get("tool", "folder_access"))[:80],
+        "arguments": arguments,
+        "decision": decision,
+        "source": "folder_access",
+    }
+    if result is not None:
+        row["result"] = {
+            "ok": bool(result.get("ok")),
+            "summary": str(result.get("error") or result.get("message") or ("Operation completed." if result.get("ok") else "Operation failed."))[:300],
+        }
+    target = _permission_history_path()
+    try:
+        with _pending_store_lock():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        print(f"[folder-policy] Permission history could not be recorded: {exc}")
+
+
+def list_access_history(limit: int = 500) -> list[dict[str, Any]]:
+    try:
+        lines = _permission_history_path().read_text(encoding="utf-8", errors="replace").splitlines()[-max(1, min(int(limit), 1_000)):]
+        return [row for line in lines if isinstance((row := json.loads(line)), dict) and row.get("source") == "folder_access"]
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return []
 
 
 def record_rejection(path: str | Path, operation: str) -> dict[str, str]:
@@ -340,18 +394,21 @@ def create_access_request(path: str | Path, operation: str, tool: str, arguments
         "tool": tool,
         "arguments": dict(arguments),
         "original_task": _ACTIVE_TASK_CONTEXT.get(),
+        "original_task_id": _ACTIVE_TASK_ID.get(),
+        "state": "pending",
         "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "expires_at": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=5)).isoformat(),
     }
     with _pending_store_lock():
         requests = _read_pending()
         for existing in requests.values():
-            if existing.get("path") == record["path"] and existing.get("operation") == operation and existing.get("tool") == tool and existing.get("arguments") == record["arguments"]:
+            if existing.get("state", "pending") in {"pending", "decided", "processing"} and existing.get("path") == record["path"] and existing.get("operation") == operation and existing.get("tool") == tool and existing.get("arguments") == record["arguments"]:
                 return {key: existing[key] for key in ("request_id", "path", "operation", "level", "expires_at")}
         requests[request_id] = record
         _write_pending(requests)
         _PENDING_REQUESTS.clear()
         _PENDING_REQUESTS.update(requests)
+    _record_access_event(record, "requested")
     public = {key: record[key] for key in ("request_id", "path", "operation", "level", "expires_at")}
     try:
         from proactive_engine import enqueue_suggestion
@@ -372,7 +429,11 @@ def list_access_requests() -> list[dict[str, Any]]:
             _write_pending(requests)
         _PENDING_REQUESTS.clear()
         _PENDING_REQUESTS.update(requests)
-        return [{key: item[key] for key in ("request_id", "path", "grant_path", "operation", "level", "expires_at", "created_at", "tool")} for item in requests.values()]
+        return [
+            {key: item[key] for key in ("request_id", "path", "grant_path", "operation", "level", "expires_at", "created_at", "tool")}
+            for item in requests.values()
+            if item.get("state", "pending") == "pending"
+        ]
 
 
 def take_access_request(request_id: str) -> dict[str, Any] | None:
@@ -406,6 +467,142 @@ def peek_access_request(request_id: str) -> dict[str, Any] | None:
         return dict(record)
 
 
+def record_access_decision(request_id: str, decision: str) -> dict[str, Any] | None:
+    """Persist a panel decision for the JARVIS process to consume exactly once."""
+    if decision not in {"allow_once", "add_folder", "reject"}:
+        return None
+    clean_id = str(request_id or "")
+    now = dt.datetime.now(dt.timezone.utc)
+    decided: dict[str, Any] | None = None
+    with _pending_store_lock():
+        requests = _read_pending()
+        record = requests.get(clean_id)
+        if not record or record.get("state", "pending") != "pending":
+            return None
+        if dt.datetime.fromisoformat(record["expires_at"]) <= now:
+            requests.pop(clean_id, None)
+            _write_pending(requests)
+            _PENDING_REQUESTS.clear()
+            _PENDING_REQUESTS.update(requests)
+            return None
+        record["state"] = "decided"
+        record["decision"] = decision
+        record["decided_at"] = now.isoformat()
+        requests[clean_id] = record
+        _write_pending(requests)
+        _PENDING_REQUESTS.clear()
+        _PENDING_REQUESTS.update(requests)
+        decided = dict(record)
+    if decision in {"allow_once", "add_folder"}:
+        _record_access_event(decided, "approved")
+    return decided
+
+
+def claim_access_decision() -> dict[str, Any] | None:
+    """Atomically claim the oldest decision so only the JARVIS worker executes it."""
+    now = dt.datetime.now(dt.timezone.utc)
+    expired: dict[str, Any] | None = None
+    claimed: dict[str, Any] | None = None
+    changed = False
+    with _pending_store_lock():
+        requests = _read_pending()
+        for request_id, record in requests.items():
+            if record.get("state") != "decided":
+                continue
+            if dt.datetime.fromisoformat(record["expires_at"]) <= now:
+                record["state"] = "expired"
+                record["completed_at"] = now.isoformat()
+                expired = dict(record)
+                changed = True
+                continue
+            record["state"] = "processing"
+            record["claimed_at"] = now.isoformat()
+            record["claimed_by_pid"] = os.getpid()
+            requests[request_id] = record
+            claimed = dict(record)
+            changed = True
+            break
+        if changed:
+            _write_pending(requests)
+            _PENDING_REQUESTS.clear()
+            _PENDING_REQUESTS.update(requests)
+    if expired:
+        _record_access_event(expired, "expired", {"ok": False, "error": "Access decision expired before execution."})
+    return claimed
+
+
+def _bounded_access_result(result: dict[str, Any]) -> dict[str, Any]:
+    safe: dict[str, Any] = {}
+    for key in ("ok", "error", "message", "content", "path", "operation", "files", "matches", "characters", "truncated"):
+        if key not in result:
+            continue
+        value = result[key]
+        if isinstance(value, str):
+            safe[key] = value[:1_500]
+        elif isinstance(value, bool) or value is None or isinstance(value, (int, float)):
+            safe[key] = value
+        elif isinstance(value, list):
+            safe[key] = [str(item)[:300] for item in value[:12]]
+    return safe
+
+
+def complete_access_decision(request_id: str, terminal_state: str, result: dict[str, Any]) -> dict[str, Any] | None:
+    if terminal_state not in {"completed", "rejected", "failed"}:
+        raise ValueError("Invalid folder decision terminal state.")
+    safe_result = {
+        "ok": bool(result.get("ok")),
+        "error": str(result.get("error") or result.get("message") or ("Operation completed." if result.get("ok") else "Operation failed."))[:300],
+    }
+    finalized: dict[str, Any] | None = None
+    with _pending_store_lock():
+        requests = _read_pending()
+        record = requests.get(str(request_id or ""))
+        if not record or record.get("state") != "processing":
+            return None
+        record["state"] = terminal_state
+        record["completed_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        record["result"] = safe_result
+        requests[str(request_id)] = record
+        _write_pending(requests)
+        _PENDING_REQUESTS.clear()
+        _PENDING_REQUESTS.update(requests)
+        finalized = dict(record)
+    if terminal_state == "rejected":
+        decision_name = "rejected"
+    elif terminal_state == "completed":
+        decision_name = "executed"
+    else:
+        decision_name = "execution_failed"
+    _record_access_event(finalized, decision_name, safe_result)
+    return finalized
+
+
+def process_next_access_decision() -> dict[str, Any] | None:
+    """Claim, execute, record, and enqueue one decision in the JARVIS process."""
+    request = claim_access_decision()
+    if request is None:
+        return None
+    decision = request.get("decision")
+    if decision == "reject":
+        result: dict[str, Any] = {"ok": False, "error": "رُفض طلب الوصول؛ لم يُنفَّذ الإجراء."}
+        terminal = "rejected"
+    else:
+        try:
+            if decision == "add_folder":
+                add_grant(str(request["grant_path"]), str(request["level"]))
+            from tools_files import execute_folder_access_request
+            result = execute_folder_access_request(request)
+            terminal = "completed" if result.get("ok") else "failed"
+        except Exception as exc:
+            result = {"ok": False, "error": str(exc)[:300]}
+            terminal = "failed"
+    finalized = complete_access_decision(request["request_id"], terminal, result)
+    if finalized is None:
+        return None
+    queue_access_result("رُفض" if terminal == "rejected" else ("نُفِّذ" if terminal == "completed" else "فشل التنفيذ"), finalized, result)
+    return {"request": finalized, "decision": decision, "state": terminal, "result": _bounded_access_result(result)}
+
+
 @contextmanager
 def temporary_access(path: str | Path, level: str):
     """Temporarily authorize only this target/subtree and its ancestors in this thread."""
@@ -428,10 +625,12 @@ def queue_access_result(status: str, request: dict[str, Any], result: dict[str, 
             "request_id": request.get("request_id", ""),
             "path": request.get("path", ""),
             "tool": request.get("tool", ""),
+            "decision": request.get("decision", ""),
+            "status": status,
             "original_task": request.get("original_task", ""),
-            "result": result,
+            "result": _bounded_access_result(result or {}),
         }
-        enqueue_suggestion("[FOLDER_ACCESS_RESULT " + json_module.dumps(payload, ensure_ascii=False) + "]")
+        enqueue_suggestion("[PENDING_RESULT " + json_module.dumps(payload, ensure_ascii=False) + "]")
     except Exception:
         pass
 

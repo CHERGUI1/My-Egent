@@ -11,6 +11,29 @@ import tools_files
 from modules.core import local_reminder
 
 
+@pytest.fixture(autouse=True)
+def isolate_folder_permission_history(monkeypatch, tmp_path):
+    monkeypatch.setenv("JARVIS_PERMISSION_HISTORY_PATH", str(tmp_path / "jarvis-permissions.jsonl"))
+
+
+def _a6_post_decision(port, token, request_id, decision):
+    import http.client
+    import json
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+    payload = json.dumps({"request_id": request_id, "decision": decision})
+    headers = {
+        "Origin": f"http://127.0.0.1:{port}",
+        "Content-Type": "application/json",
+        "X-Jarvis-Session-Token": token,
+    }
+    connection.request("POST", "/api/folder-policy/requests/decision", payload, headers)
+    response = connection.getresponse()
+    body = json.loads(response.read())
+    status = response.status
+    connection.close()
+    return status, body
+
+
 def test_search_files_returns_a_real_match(monkeypatch):
     monkeypatch.setattr(tools_files.folder_policy, "list_grants", lambda: [{"path": str(Path(__file__).parent), "level": "read_write", "expires_at": None}])
     with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temporary:
@@ -478,9 +501,15 @@ def test_ungranted_read_creates_card_and_allow_once_executes_exactly_once(monkey
             response = connection.getresponse()
             body = json.loads(response.read())
             connection.close()
-            assert response.status == 200
-            assert body["status"] == "تم المنح"
-            assert body["result_ok"] is True
+            assert response.status == 202
+            assert body["status"] == "decision_saved"
+            assert not folder_policy.authorize(target, "read")
+            processed = folder_policy.process_next_access_decision()
+            assert processed["state"] == "completed"
+            assert processed["result"]["content"] == "exact file result"
+            repeated_status, repeated_body = _a6_post_decision(port, get_session_token(), first["request_id"], "allow_once")
+            assert repeated_status == 409
+            assert repeated_body["ok"] is False
 
             rejected_file = root / "rejected.txt"
             rejected_file.write_text("do not return", encoding="utf-8")
@@ -492,11 +521,13 @@ def test_ungranted_read_creates_card_and_allow_once_executes_exactly_once(monkey
             response = connection.getresponse()
             body = json.loads(response.read())
             connection.close()
-            assert response.status == 200
-            assert body["status"] == "رُفض"
+            assert response.status == 202
+            assert body["status"] == "decision_saved"
+            processed = folder_policy.process_next_access_decision()
+            assert processed["state"] == "rejected"
             assert folder_policy.authorize(rejected_file, "read") is None
             assert any('"status": "رُفض"' in event for event in events)
-            assert any("تم المنح" in event and "exact file result" in event for event in events)
+            assert any("نُفِّذ" in event and "exact file result" in event for event in events)
 
             assert folder_policy.authorize(target, "read") is None
             second = tools_files.read_text_file(str(target))
@@ -508,9 +539,11 @@ def test_ungranted_read_creates_card_and_allow_once_executes_exactly_once(monkey
             response = connection.getresponse()
             body = json.loads(response.read())
             connection.close()
-            assert response.status == 200
-            assert body["status"] == "تم المنح"
-            assert body["result_ok"] is True
+            assert response.status == 202
+            assert body["status"] == "decision_saved"
+            processed = folder_policy.process_next_access_decision()
+            assert processed["state"] == "completed"
+            assert processed["result"]["content"] == "exact file result"
         finally:
             server.shutdown()
             server.server_close()
@@ -747,5 +780,7 @@ def test_failed_live_steps_render_red_and_do_not_claim_voice_approval():
     assert "Voice approval was received, but the approved action failed" not in main_source
     assert "JARVIS could not complete this task. See the task details for the error." in main_source
     assert ".step.failed .step-dot" in dashboard
-    assert "(isLast&&task.state==='failed')||(metadata.ok==='False'&&!awaiting)" in dashboard
+    assert "task.state==='failed'" in dashboard
     assert "failed?'×'" in dashboard
+
+

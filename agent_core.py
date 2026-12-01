@@ -19,7 +19,7 @@ from typing import Any
 
 TASKS_FILE = Path(__file__).resolve().parent / "work" / "jarvis-tasks.json"
 MAX_TASKS = 200
-VALID_STATES = {"queued", "running", "awaiting_confirmation", "completed", "failed", "cancelled"}
+VALID_STATES = {"queued", "running", "awaiting_confirmation", "completed", "failed", "rejected", "cancelled"}
 
 
 def _now() -> str:
@@ -246,7 +246,7 @@ class TaskLedger:
 
     def active(self) -> list[dict[str, Any]]:
         """Return only currently live work, including its step-by-step events."""
-        terminal = {"completed", "failed", "cancelled"}
+        terminal = {"completed", "failed", "rejected", "cancelled"}
         with self.lock:
             tasks = [task for task in self._read() if task.state not in terminal]
         return [
