@@ -363,6 +363,22 @@ def test_folder_grant_endpoint_requires_session_token(monkeypatch):
             connection.close()
 
             headers["X-Jarvis-Session-Token"] = get_session_token()
+            headers["Host"] = "evil.example"
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            connection.request("POST", "/api/folder-policy/grants/add", payload, headers)
+            bad_host = connection.getresponse()
+            bad_host.read()
+            assert bad_host.status == 403
+            connection.close()
+            headers["Host"] = f"127.0.0.1:{port}"
+            headers["Origin"] = "https://evil.example"
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            connection.request("POST", "/api/folder-policy/grants/add", payload, headers)
+            bad_origin = connection.getresponse()
+            bad_origin.read()
+            assert bad_origin.status == 403
+            connection.close()
+            headers["Origin"] = f"http://127.0.0.1:{port}"
             connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             connection.request("POST", "/api/folder-policy/grants/add", payload, headers)
             accepted = connection.getresponse()
@@ -524,3 +540,12 @@ def test_ungranted_file_tools_return_actionable_path_denial(monkeypatch):
         ]
         assert all(result["error"] == folder_policy.denial_message(path) for result, path in cases)
         assert all(result.get("awaiting_approval") is True for result, _path in cases)
+
+
+def test_models_and_generated_code_cannot_edit_folder_policy():
+    import smart_runtime
+    names = {declaration["name"] for group in tools.TOOL_DECLARATIONS for declaration in group.get("function_declarations", [])}
+    assert not names.intersection({"add_folder_permission", "grant_folder_access", "set_folder_permissions"})
+    allowed, reason = smart_runtime.validate_code_ast("import folder_policy")
+    assert allowed is False
+    assert "not in approved whitelist" in reason
