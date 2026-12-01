@@ -2036,20 +2036,6 @@ TOOL_DECLARATIONS = [
                     "required": ["query"]
                 }
             },
-            {
-                "name": "confirm_action",
-
-                  "description": "Execute the one pending action only after Jarvis has shown its details and the user clearly approves. Recognize Arabic approvals such as نعم، أوافق، موافق، تمام and English yes, okay, confirm. The confirmation token is optional; use the latest pending action when omitted. Do not treat a clear approval as a new task.",
-
-                "parameters": {
-
-                    "type": "OBJECT",
-
-                    "properties": {"confirmation_token": {"type": "STRING", "description": "Optional exact token; if omitted, confirm the latest pending action."}},
-
-                },
-
-            },
 
         ]
 
@@ -2967,6 +2953,15 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
 
         return {"ok": False, "permission_denied": True, "error": f"Permission mode is read-only; {name} is disabled."}
 
+    if name in _TIER_3_TOOLS and not _confirmed and not (name == "execute_autonomous_task" and arguments.get("action") == "execute"):
+        try:
+            from dashboard.settings import _load_settings
+            permission_mode = _load_settings().get("permission_mode", "normal")
+        except Exception:
+            permission_mode = "read_only"
+        if permission_mode == "read_only":
+            return {"ok": False, "permission_denied": True, "error": f"Permission mode is read-only; {name} is disabled."}
+
     if name == "delete_discord_channel" and not _confirmed:
         from modules.discord.admin import resolve_discord_channel_delete_target
         requested_target = str(arguments.get("channel_name_or_id", "")).strip()
@@ -3025,7 +3020,7 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
                     "ok": False,
                     "confirmation_required": True,
                     "confirmation_token": existing_token,
-                    "message": f"{name} is already prepared. Reply once with yes, send, or confirm to execute it.",
+                    "message": f"{name} is already prepared. Approve it using the panel button to execute it.",
                 }
 
         token = secrets.token_urlsafe(9)
@@ -3043,7 +3038,7 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
 
             "confirmation_token": token,
 
-            "message": f"I have prepared {name} but have not executed it. Review the exact details {safe_args} and reply once with yes, send, or confirm. Nothing has been sent, typed, uploaded, changed, or deleted.",
+            "message": f"I have prepared {name} but have not executed it. Review the exact details {safe_args} and use the panel Approve button. Nothing has been sent, typed, uploaded, changed, or deleted.",
 
         }
 
