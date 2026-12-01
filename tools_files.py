@@ -58,7 +58,7 @@ def _ungranted_result(path: str | Path, operation: str, tool: str, arguments: di
     message = folder_policy.denial_message(target)
     if request is None:
         return {"ok": False, "error": message}
-    return {"ok": False, "awaiting_approval": True, "request_id": request["request_id"], "error": message}
+    return {"ok": False, "awaiting_approval": True, "request_id": request["request_id"], "error": "بانتظار قرار المستخدم."}
 
 
 def execute_folder_access_request(request: dict[str, Any]) -> dict[str, Any]:

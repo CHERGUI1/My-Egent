@@ -420,7 +420,7 @@ def test_ungranted_read_creates_card_and_allow_once_executes_exactly_once(monkey
 
         first = tools_files.read_text_file(str(target))
         assert first["awaiting_approval"] is True
-        assert first["error"] == f"المسار {target.resolve()} غير ممنوح. يمكن للمستخدم إضافته من لوحة الصلاحيات."
+        assert first["error"] == "بانتظار قرار المستخدم."
         requests = folder_policy.list_access_requests()
         assert len(requests) == 1
         assert requests[0]["path"] == str(target.resolve())
@@ -538,8 +538,9 @@ def test_ungranted_file_tools_return_actionable_path_denial(monkeypatch):
             (tools_files.search_files("sample", str(folder)), folder),
             (tools_files.manage_file("write_text", str(folder / "new.txt"), content="new"), folder / "new.txt"),
         ]
-        assert all(result["error"] == folder_policy.denial_message(path) for result, path in cases)
+        assert all(result["error"] == "بانتظار قرار المستخدم." for result, _path in cases)
         assert all(result.get("awaiting_approval") is True for result, _path in cases)
+        assert all(tools._audit_outcome(result) == "awaiting_approval" for result, _path in cases)
 
 
 def test_models_and_generated_code_cannot_edit_folder_policy():

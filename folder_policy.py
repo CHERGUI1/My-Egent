@@ -230,10 +230,16 @@ def create_access_request(path: str | Path, operation: str, tool: str, arguments
     if level is None or _protected(target):
         return None
     grant_root = target if target.is_dir() else target.parent
+    requested_grant_root = grant_root
     while not grant_root.exists() and grant_root != grant_root.parent:
         grant_root = grant_root.parent
-    if not grant_root.is_dir() or _protected(grant_root):
+    if _protected(grant_root):
         return None
+    # Preserve a pending decision for paths on unavailable drives or for
+    # not-yet-created locations. "Allow once" can still attempt the exact
+    # operation, while "Add folder" will validate the chosen root separately.
+    if not grant_root.is_dir():
+        grant_root = requested_grant_root
     request_id = uuid.uuid4().hex
     record = {
         "request_id": request_id,
@@ -271,6 +277,18 @@ def take_access_request(request_id: str) -> dict[str, Any] | None:
     if dt.datetime.fromisoformat(record["expires_at"]) <= dt.datetime.now(dt.timezone.utc):
         return None
     return record
+
+
+def peek_access_request(request_id: str) -> dict[str, Any] | None:
+    """Read a pending request without consuming its single-use decision."""
+    with _PENDING_LOCK:
+        record = _PENDING_REQUESTS.get(str(request_id or ""))
+        if not record:
+            return None
+        if dt.datetime.fromisoformat(record["expires_at"]) <= dt.datetime.now(dt.timezone.utc):
+            _PENDING_REQUESTS.pop(str(request_id), None)
+            return None
+        return dict(record)
 
 
 @contextmanager

@@ -253,16 +253,22 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     if decision not in {"allow_once", "add_folder", "reject"}:
                         self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Choose allow_once, add_folder, or reject."})
                         return
-                    request = folder_policy.take_access_request(str(body.get("request_id", "")))
+                    request_id = str(body.get("request_id", ""))
+                    request = folder_policy.peek_access_request(request_id)
                     if request is None:
                         self._respond(HTTPStatus.CONFLICT, {"ok": False, "error": "This folder request is missing or expired."})
                         return
                     if decision == "reject":
+                        folder_policy.take_access_request(request_id)
                         status = "رُفض"
                         result = {"ok": False, "error": "رُفض طلب الوصول."}
                     elif decision in {"allow_once", "add_folder"}:
                         if decision == "add_folder":
                             grant = folder_policy.add_grant(request["grant_path"], request["level"])
+                        request = folder_policy.take_access_request(request_id)
+                        if request is None:
+                            self._respond(HTTPStatus.CONFLICT, {"ok": False, "error": "This folder request is missing or expired."})
+                            return
                         from tools_files import execute_folder_access_request
                         result = execute_folder_access_request(request)
                         status = "تم المنح"

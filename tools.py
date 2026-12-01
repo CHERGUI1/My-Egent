@@ -180,7 +180,7 @@ _AUDIT_REDACTIONS = (
 
 
 def _audit_outcome(result: dict[str, Any]) -> str:
-    if result.get("confirmation_required"):
+    if result.get("confirmation_required") or result.get("awaiting_approval"):
         return "awaiting_approval"
     if result.get("outcome") == "no_effect":
         return "no_effect"
