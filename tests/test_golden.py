@@ -294,3 +294,30 @@ def test_folder_permission_changes_require_local_panel_session():
     handler.client_address = ("127.0.0.1", 12345)
     handler.headers.replace_header("Origin", "https://evil.example")
     assert handler._folder_policy_panel_authorized() is False
+
+
+def test_first_policy_load_seeds_known_folders_and_private_workspace(monkeypatch):
+    import folder_policy
+    with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+        root = Path(temp)
+        local = root / "local"
+        desktop = root / "onedrive" / "Desktop"
+        documents = root / "Documents"
+        downloads = root / "Downloads"
+        for folder in (desktop, documents, downloads):
+            folder.mkdir(parents=True)
+        monkeypatch.setenv("LOCALAPPDATA", str(local))
+        monkeypatch.setattr(folder_policy, "policy_path", lambda: local / "JARVIS" / "folder-permissions.json")
+        monkeypatch.setattr(folder_policy, "_known_folder_path", lambda name: {"desktop": desktop, "documents": documents, "downloads": downloads}.get(name))
+
+        grants = folder_policy.list_grants()
+
+        assert {Path(grant["path"]) for grant in grants} == {
+            desktop.resolve(), documents.resolve(), downloads.resolve(), (local / "JARVIS" / "workspace").resolve(),
+        }
+        levels = {Path(grant["path"]): grant["level"] for grant in grants}
+        assert levels[desktop.resolve()] == "read_write"
+        assert levels[documents.resolve()] == "read"
+        assert levels[downloads.resolve()] == "read"
+        assert levels[(local / "JARVIS" / "workspace").resolve()] == "full"
+        assert folder_policy.policy_path().is_file()

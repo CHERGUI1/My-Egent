@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import ctypes
+import ctypes.wintypes
 import json
 import os
 import shutil
@@ -12,6 +14,11 @@ from typing import Any
 
 _LOCK = threading.RLock()
 LEVELS = {"read": 1, "read_write": 2, "full": 3}
+KNOWN_FOLDER_IDS = {
+    "desktop": "B4BFCC3A-DB2C-424C-B029-7FE99A87C641",
+    "documents": "FDD39AD0-238F-46AF-ADB4-6C85480369C7",
+    "downloads": "374DE290-123F-4565-9164-39C4925E467B",
+}
 
 
 def _base() -> Path:
@@ -23,18 +30,73 @@ def policy_path() -> Path:
     return _base() / "folder-permissions.json"
 
 
+def _known_folder_path(name: str) -> Path | None:
+    """Resolve a Windows Known Folder (including OneDrive redirection)."""
+    folder_id = KNOWN_FOLDER_IDS.get(name)
+    if not folder_id or os.name != "nt":
+        return None
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.wintypes.DWORD),
+            ("Data2", ctypes.wintypes.WORD),
+            ("Data3", ctypes.wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    import uuid as uuid_module
+    parsed = uuid_module.UUID(folder_id)
+    data = parsed.bytes_le
+    guid = GUID.from_buffer_copy(data)
+    result = ctypes.wintypes.LPWSTR()
+    status = ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(result))
+    if status != 0 or not result.value:
+        return None
+    try:
+        return Path(result.value).resolve()
+    finally:
+        ctypes.windll.ole32.CoTaskMemFree(result)
+
+
+def _default_grants() -> list[dict[str, Any]]:
+    grants: list[dict[str, Any]] = []
+    for name, level in (("desktop", "read_write"), ("documents", "read"), ("downloads", "read")):
+        path = _known_folder_path(name)
+        if path is not None and not _protected(path):
+            normalized = str(path.resolve())
+            if not any(item["path"].casefold() == normalized.casefold() for item in grants):
+                grants.append({"path": normalized, "level": level, "expires_at": None})
+    workspace = _base() / "workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    grants.append({"path": str(workspace.resolve()), "level": "full", "expires_at": None})
+    return grants
+
+
 def _protected(path: Path) -> bool:
     parts = [part.casefold() for part in path.parts]
-    protected_parts = {"work", "appdata", ".ssh", ".gnupg", ".aws", "credentials", "credential store", "login data", "cookies", "keychains"}
+    protected_parts = {"work", ".ssh", ".gnupg", ".aws", "credentials", "credential store", "login data", "cookies", "keychains", "webcache"}
     if any(part in protected_parts for part in parts):
         return True
     if path.name.casefold() in {".env", ".env.example", "id_rsa", "id_ed25519", "folder-permissions.json"}:
         return True
+    browser_parts = {"google", "chrome", "chromium", "mozilla", "firefox", "edge", "brave-browser", "opera software", "vivaldi"}
+    appdata_indexes = [index for index, part in enumerate(parts) if part == "appdata"]
+    if any(any(part in browser_parts for part in parts[index + 1:]) for index in appdata_indexes):
+        return True
+    if any(
+        parts[index:index + 2] in (["microsoft", "protect"], ["microsoft", "credentials"])
+        for index in range(max(0, len(parts) - 1))
+    ):
+        return True
     try:
         path.relative_to(_base())
-        return True
     except ValueError:
         return False
+    try:
+        path.relative_to(_base() / "workspace")
+        return False
+    except ValueError:
+        return True
 
 
 def _load() -> dict[str, Any]:
@@ -44,8 +106,11 @@ def _load() -> dict[str, Any]:
         if isinstance(data, dict) and isinstance(data.get("grants"), list):
             return data
     except (OSError, ValueError):
-        pass
-    return {"version": 1, "grants": []}
+        if target.exists():
+            return {"version": 1, "grants": []}
+    data = {"version": 1, "grants": _default_grants()}
+    _save(data["grants"])
+    return data
 
 
 def list_grants() -> list[dict[str, Any]]:
