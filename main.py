@@ -636,6 +636,7 @@ async def handle_tool_call(session: object, tool_call: object, sound_fx: SoundFX
                 if isinstance(result, dict):
                     result = dict(result)
                     if result.get("confirmation_required") or result.get("awaiting_approval") or result.get("outcome") == "awaiting_approval":
+                        result.setdefault("message", "بانتظار قرار المستخدم. لا تجرّب طريقاً آخر ولا تولّد كوداً لنفس المهمة.")
                         result["_user_visible_outcome"] = "PENDING DECISION: the requested action has not run; wait for the user's decision and do not retry this task by another route."
                     elif result.get("ok", False):
                         result["_user_visible_outcome"] = "SUCCESS: the tool completed the requested action."
@@ -656,6 +657,8 @@ async def handle_tool_call(session: object, tool_call: object, sound_fx: SoundFX
                 if isinstance(result, dict) and not result.get("ok", True) and not (result.get("awaiting_approval") or result.get("outcome") == "awaiting_approval"):
                     all_ok = False
                 responses.append(types.FunctionResponse(name=call.name, response={"output": result}, id=call.id))
+                if isinstance(result, dict) and (result.get("awaiting_approval") or result.get("outcome") == "awaiting_approval"):
+                    break
             except Exception as tool_err:
                 all_ok = False
                 print(f"[tool error] {call.name}: {tool_err}")
