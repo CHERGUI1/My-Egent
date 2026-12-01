@@ -206,6 +206,22 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
             return False
 
+        def _folder_policy_panel_authorized(self) -> bool:
+            import ipaddress
+            host = self.headers.get("Host", "").split(":", 1)[0].strip().lower()
+            origin = urlparse(self.headers.get("Origin", ""))
+            try:
+                peer_local = ipaddress.ip_address(self.client_address[0]).is_loopback
+            except ValueError:
+                peer_local = False
+            if not peer_local or host not in {"127.0.0.1", "localhost", "::1"}:
+                return False
+            if origin.scheme != "http" or origin.hostname not in {"127.0.0.1", "localhost", "::1"}:
+                return False
+            from approval_endpoint import get_session_token
+            supplied = self.headers.get("X-Jarvis-Session-Token", "")
+            return bool(supplied) and secrets.compare_digest(supplied, get_session_token())
+
 
 
         def _body(self, max_size: int = 8_000) -> dict[str, Any] | None:
@@ -334,6 +350,13 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 except OSError:
                     self._respond(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "New desktop companion UI is unavailable."})
                     return
+                try:
+                    import ipaddress
+                    if ipaddress.ip_address(self.client_address[0]).is_loopback:
+                        from approval_endpoint import get_session_token
+                        page = page.replace(b"window.JARVIS_FOLDER_POLICY_SESSION_TOKEN=null;", ("window.JARVIS_FOLDER_POLICY_SESSION_TOKEN=" + json.dumps(get_session_token()) + ";").encode("utf-8"))
+                except ValueError:
+                    pass
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(page)))
@@ -868,6 +891,11 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
             if clean_path == "/api/permissions/history" and self._authorized():
                 from tools import get_permission_history
                 self._respond(HTTPStatus.OK, {"ok": True, "events": get_permission_history()})
+                return
+
+            if clean_path == "/api/folder-policy" and self._authorized():
+                import folder_policy
+                self._respond(HTTPStatus.OK, {"ok": True, "grants": folder_policy.list_grants()})
                 return
 
             if clean_path == "/api/mobile/research" and self._authorized():
@@ -2028,6 +2056,23 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
             if body is None:
 
+                return
+
+            if clean_path in {"/api/folder-policy/grants/add", "/api/folder-policy/grants/remove"}:
+                if not self._folder_policy_panel_authorized():
+                    self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Folder permissions can only be changed from the local panel session."})
+                    return
+                import folder_policy
+                try:
+                    if clean_path.endswith("/add"):
+                        duration = body.get("duration_minutes")
+                        grant = folder_policy.add_grant(str(body.get("path", "")), str(body.get("level", "")), int(duration) if duration not in {None, ""} else None)
+                        self._respond(HTTPStatus.OK, {"ok": True, "grant": grant, "grants": folder_policy.list_grants()})
+                    else:
+                        removed = folder_policy.remove_grant(str(body.get("path", "")))
+                        self._respond(HTTPStatus.OK, {"ok": True, "removed": removed, "grants": folder_policy.list_grants()})
+                except (OSError, ValueError) as exc:
+                    self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
 
             if clean_path in {"/api/permissions/approve", "/api/permissions/reject"}:

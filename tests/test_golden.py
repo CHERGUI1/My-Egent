@@ -12,6 +12,7 @@ from modules.core import local_reminder
 
 
 def test_search_files_returns_a_real_match(monkeypatch):
+    monkeypatch.setattr(tools_files.folder_policy, "list_grants", lambda: [{"path": str(Path(__file__).parent), "level": "read_write", "expires_at": None}])
     with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temporary:
         root = Path(temporary)
         sample = root / "golden.txt"
@@ -185,3 +186,75 @@ def test_confirm_action_is_not_exposed_to_voice_or_phone_model():
     assert "confirm_action" not in voice_names
     import phone_dashboard
     assert "confirm_action" not in phone_dashboard.PHONE_ALLOWED_TOOL_NAMES
+    all_names = {d["name"] for group in tools.TOOL_DECLARATIONS for d in group.get("function_declarations", [])}
+    assert "confirm_action" not in all_names
+
+
+def test_tier_three_stages_panel_card_instead_of_executing_or_voice_confirmation(monkeypatch):
+    monkeypatch.setenv("JARVIS_PERMISSION_PROFILE", "normal")
+    monkeypatch.setattr("dashboard.settings._load_settings", lambda: {"permission_mode": "normal"})
+    monkeypatch.setattr(tools, "_PENDING_CONFIRMATIONS", {})
+    monkeypatch.setattr(tools, "_load_pending_confirmations", lambda: None)
+    monkeypatch.setattr(tools, "_save_pending_confirmations", lambda: None)
+    monkeypatch.setattr(tools, "_record_permission_event", lambda *args, **kwargs: None)
+    result = tools.execute_tool("send_whatsapp_message", {"message": "hello"})
+    assert result["confirmation_required"] is True
+    assert "panel Approve button" in result["message"]
+
+
+def test_folder_grants_gate_reads_writes_and_protect_path_escapes(monkeypatch):
+    import folder_policy
+    with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+        root = Path(temp)
+        monkeypatch.setenv("LOCALAPPDATA", str(root / "local"))
+        monkeypatch.setattr(folder_policy, "policy_path", lambda: root / "local" / "JARVIS" / "folder-permissions.json")
+        allowed = root / "allowed"
+        allowed.mkdir()
+        outside = root / "outside.txt"
+        outside.write_text("private", encoding="utf-8")
+        source = allowed / "sample.txt"
+        source.write_text("before", encoding="utf-8")
+        folder_policy.add_grant(str(allowed), "read")
+        assert tools_files.read_text_file(str(source))["content"] == "before"
+        assert tools_files.manage_file("write_text", str(source), content="blocked")["ok"] is False
+        folder_policy.add_grant(str(allowed), "read_write")
+        policy_backups = list((root / "local" / "JARVIS" / "backups").glob("folder-permissions-*.json"))
+        assert policy_backups, "updating folder policy must preserve its prior copy"
+        result = tools_files.manage_file("write_text", str(source), content="after")
+        assert result["ok"] is True
+        assert Path(result["backup"]).read_text(encoding="utf-8") == "before"
+        assert tools_files.read_text_file(str(outside))["ok"] is False
+        assert folder_policy.authorize(allowed / ".." / "outside.txt", "read") is None
+        folder_policy.add_grant(str(allowed), "full")
+        deleted = tools_files.manage_file("delete", str(source))
+        assert deleted["ok"] is True
+        assert not source.exists()
+        assert Path(deleted["trash_path"]).is_file()
+        assert Path(deleted["backup"]).is_file()
+
+
+def test_folder_policy_permanent_exclusions_win_over_grants():
+    import folder_policy
+    assert folder_policy._protected(tools_files.WORK_DIR.resolve())
+    assert folder_policy._protected((tools_files.PROJECT_ROOT / ".env").resolve())
+    assert folder_policy._protected((Path.home() / "AppData" / "Local" / "Google" / "Chrome").resolve())
+
+
+def test_folder_grant_rejects_junction_escape(monkeypatch):
+    import folder_policy
+    with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+        root = Path(temp)
+        monkeypatch.setenv("LOCALAPPDATA", str(root / "local"))
+        monkeypatch.setattr(folder_policy, "policy_path", lambda: root / "local" / "JARVIS" / "folder-permissions.json")
+        allowed = root / "allowed"
+        external = root / "external"
+        allowed.mkdir()
+        external.mkdir()
+        (external / "secret.txt").write_text("secret", encoding="utf-8")
+        folder_policy.add_grant(str(allowed), "read")
+        junction = allowed / "jump"
+        import subprocess
+        completed = subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), str(external)], capture_output=True, text=True)
+        if completed.returncode != 0:
+            pytest.skip(f"Windows junction creation unavailable: {completed.stderr.strip()}")
+        assert tools_files.read_text_file(str(junction / "secret.txt"))["ok"] is False

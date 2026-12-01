@@ -10,10 +10,11 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
-from config import FILE_ROOTS
+import folder_policy
 from modules.desktop.paths import get_desktop_path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -30,63 +31,37 @@ MAX_RESULTS = 30
 
 
 def _approved_roots() -> list[Path]:
-    roots: list[Path] = [DEFAULT_FILE_ROOT, Path.home()]
-    desktop = get_desktop_path()
-    if desktop.is_dir():
-        roots.append(desktop.resolve())
-    for folder in ["Desktop", "Downloads", "Documents", "Pictures", "Videos", "Music"]:
-        p = Path.home() / folder
-        if p.is_dir():
-            roots.append(p)
-    for configured_path in FILE_ROOTS:
-        candidate = Path(os.path.expandvars(str(configured_path))).expanduser()
-        if candidate.is_dir():
-            roots.append(candidate.resolve())
-    return roots
+    return [Path(grant["path"]).resolve() for grant in folder_policy.list_grants()]
 
 
-def _resolve_approved_path(value: str | None, *, must_be_file: bool = False) -> Path | None:
+def _resolve_approved_path(value: str | None, *, must_be_file: bool = False, permission: str = "read") -> Path | None:
     requested = (value or ".").strip()
     candidate = Path(os.path.expandvars(requested)).expanduser()
     known = {"desktop", "downloads", "documents", "pictures", "videos", "music"}
     if not candidate.is_absolute() and candidate.parts and candidate.parts[0].casefold() in known:
         folder = get_desktop_path() if candidate.parts[0].casefold() == "desktop" else Path.home() / candidate.parts[0].title()
         candidate = folder / Path(*candidate.parts[1:])
-    if candidate.is_absolute() and candidate.exists():
-        resolved = candidate.resolve()
-        inside_roots = False
-        for root in _approved_roots():
-            try:
-                resolved.relative_to(root.resolve())
-                inside_roots = True
-                break
-            except ValueError:
-                continue
-        if inside_roots and not any(part.lower() in EXCLUDED_DIRECTORIES for part in resolved.parts) and resolved.name.lower() not in EXCLUDED_FILENAMES:
-            if not must_be_file or resolved.is_file():
-                return resolved
-
-    for root in _approved_roots():
-        resolved = (candidate if candidate.is_absolute() else (root / candidate if (root / candidate).exists() else DEFAULT_FILE_ROOT / candidate)).resolve()
-        try:
-            resolved.relative_to(root)
-        except ValueError:
-            continue
+    candidates = [candidate] if candidate.is_absolute() else [root / candidate for root in _approved_roots()]
+    if not candidate.is_absolute() and not candidates:
+        candidates = [DEFAULT_FILE_ROOT / candidate]
+    for item in candidates:
+        resolved = item.resolve()
         if any(part.lower() in EXCLUDED_DIRECTORIES for part in resolved.parts) or resolved.name.lower() in EXCLUDED_FILENAMES:
-            return None
-        if (must_be_file and resolved.is_file()) or (not must_be_file and resolved.exists()):
-            return resolved
+            continue
+        authorized = folder_policy.authorize(resolved, permission)
+        if authorized is not None and (not must_be_file or authorized.is_file()):
+            return authorized
     return None
 
 
-def _resolve_mutation_target(value: str, *, default_to_desktop: bool = True) -> Path | None:
+def _resolve_mutation_target(value: str, *, default_to_desktop: bool = True, permission: str = "write") -> Path | None:
     """Resolve an existing path or a safe not-yet-created target under user folders."""
     requested = str(value or "").strip().strip('"')
     if not requested:
         return None
     candidate = Path(os.path.expandvars(requested)).expanduser()
     if candidate.exists():
-        return _resolve_approved_path(str(candidate))
+        return _resolve_approved_path(str(candidate), permission=permission)
 
     if not candidate.is_absolute():
         parts = candidate.parts
@@ -105,7 +80,7 @@ def _resolve_mutation_target(value: str, *, default_to_desktop: bool = True) -> 
     ancestor = candidate.parent
     while not ancestor.exists() and ancestor != ancestor.parent:
         ancestor = ancestor.parent
-    approved_ancestor = _resolve_approved_path(str(ancestor))
+    approved_ancestor = _resolve_approved_path(str(ancestor), permission=permission)
     if approved_ancestor is None or not approved_ancestor.is_dir():
         return None
     try:
@@ -119,7 +94,7 @@ def _resolve_mutation_target(value: str, *, default_to_desktop: bool = True) -> 
         return None
     if resolved.name.lower() in EXCLUDED_FILENAMES or any(part.lower() in EXCLUDED_DIRECTORIES for part in resolved.parts):
         return None
-    return resolved
+    return folder_policy.authorize(resolved, permission)
 
 
 def _safe_text_file(path: Path) -> bool:
@@ -133,11 +108,41 @@ def _safe_text_file(path: Path) -> bool:
 
 def _iter_safe_files(directory: Path):
     for root, directories, files in os.walk(directory):
-        directories[:] = [item for item in directories if item.lower() not in EXCLUDED_DIRECTORIES]
+        directories[:] = [
+            item for item in directories
+            if item.lower() not in EXCLUDED_DIRECTORIES
+            and folder_policy.authorize(Path(root) / item, "read") is not None
+        ]
         for filename in files:
             path = Path(root) / filename
-            if _safe_text_file(path):
+            if _safe_text_file(path) and folder_policy.authorize(path, "read") is not None:
                 yield path
+
+
+def _backup_path(path: Path) -> Path | None:
+    if not path.exists():
+        return None
+    base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "JARVIS"
+    backup_dir = base / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    backup = backup_dir / f"{dt.datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-{uuid.uuid4().hex[:8]}-{path.name}"
+    if path.is_dir():
+        shutil.copytree(path, backup)
+    else:
+        shutil.copy2(path, backup)
+    if not backup.exists():
+        raise OSError("Backup verification failed.")
+    return backup
+
+
+def _move_to_jarvis_trash(path: Path) -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "JARVIS" / "trash"
+    base.mkdir(parents=True, exist_ok=True)
+    target = base / f"{dt.datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-{uuid.uuid4().hex[:8]}-{path.name}"
+    shutil.move(str(path), str(target))
+    if not target.exists() or path.exists():
+        raise OSError("Move to JARVIS trash could not be verified.")
+    return target
 
 
 # ------------------------------------------------------------
@@ -204,13 +209,14 @@ def list_files(path: str = ".", pattern: str = "*") -> dict[str, Any]:
         directories[:] = [
             name for name in directories
             if name.lower() not in EXCLUDED_DIRECTORIES and not name.startswith(".")
+            and folder_policy.authorize(Path(root) / name, "read") is not None
         ]
         for filename in filenames:
             if filename.lower() in EXCLUDED_FILENAMES or not fnmatch.fnmatch(filename.lower(), pattern.lower()):
                 continue
             item = Path(root) / filename
             try:
-                if item.is_file():
+                if item.is_file() and folder_policy.authorize(item, "read") is not None:
                     selected.append({"path": str(item), "size_bytes": item.stat().st_size})
             except OSError:
                 continue
@@ -306,22 +312,24 @@ def manage_file(operation: str, path: str, destination: str = "", content: str =
         return {"ok": False, "error": f"Unsupported file operation: {op}"}
 
     if op == "create_folder":
-        source = _resolve_mutation_target(path)
+        source = _resolve_mutation_target(path, permission="write")
     elif op == "write_text":
-        source = _resolve_mutation_target(path)
+        source = _resolve_mutation_target(path, permission="write")
     else:
-        source = _resolve_approved_path(path, must_be_file=op in {"copy", "move"})
+        source = _resolve_approved_path(path, must_be_file=op in {"copy", "move"}, permission="full" if op in {"move", "delete"} else "read")
 
     target: Path | None = None
     if op in {"copy", "move"}:
-        target = _resolve_mutation_target(destination)
+        target = _resolve_mutation_target(destination, permission="write")
         if source is not None and target is not None and target.is_dir():
             target = target / source.name
+        if target is not None:
+            target = folder_policy.authorize(target, "write")
         if source is None or target is None:
             return {"ok": False, "error": "Could not resolve the source and destination inside an approved personal folder. Use exact paths; a new relative destination defaults to Desktop."}
 
     if source is None:
-        return {"ok": False, "error": "Could not resolve this path inside an approved personal folder. A new relative folder or file path defaults to Desktop; use an exact source path for copy or move."}
+        return {"ok": False, "error": "This folder has no permission for the requested file operation. Add it in the local panel with the required access level, or use an already granted folder."}
 
     try:
         if op == "create_folder":
@@ -333,32 +341,34 @@ def manage_file(operation: str, path: str, destination: str = "", content: str =
         elif op == "write_text":
             if len(content) > 1_000_000:
                 return {"ok": False, "error": "Text content is limited to 1 MB."}
+            backup = _backup_path(source)
             source.parent.mkdir(parents=True, exist_ok=True)
             source.write_text(content, encoding="utf-8")
             if not source.is_file() or source.read_text(encoding="utf-8") != content:
                 return {"ok": False, "error": f"File verification failed after writing: {source}"}
-            return {"ok": True, "operation": op, "path": str(source), "message": f"File written and verified at {source}"}
+            return {"ok": True, "operation": op, "path": str(source), "backup": str(backup) if backup else None, "message": f"File written and verified at {source}"}
         elif op == "copy":
+            backup = _backup_path(target)
             if source.is_dir():
                 shutil.copytree(source, target, dirs_exist_ok=True)
             else:
                 shutil.copy2(source, target)
             if not target.exists():
                 return {"ok": False, "error": f"Copy verification failed; destination was not found: {target}"}
-            return {"ok": True, "operation": op, "path": str(target), "source": str(source), "destination": str(target), "message": f"Copied and verified at {target}"}
+            return {"ok": True, "operation": op, "path": str(target), "source": str(source), "destination": str(target), "backup": str(backup) if backup else None, "message": f"Copied and verified at {target}"}
         elif op == "move":
+            _backup_path(source)
+            _backup_path(target)
             actual_target = Path(shutil.move(str(source), str(target)))
             if not actual_target.exists() or source.exists():
                 return {"ok": False, "error": f"Move verification failed. Source exists: {source.exists()}; destination exists: {actual_target.exists()}"}
             return {"ok": True, "operation": op, "path": str(actual_target), "source": str(source), "destination": str(actual_target), "message": f"Moved and verified at {actual_target}"}
         elif op == "delete":
-            if source.is_dir():
-                shutil.rmtree(source)
-            else:
-                source.unlink()
+            backup = _backup_path(source)
+            trashed = _move_to_jarvis_trash(source)
             if source.exists():
                 return {"ok": False, "error": f"Delete verification failed; the path still exists: {source}"}
-            return {"ok": True, "operation": op, "path": str(source), "message": f"Deleted and verified: {source}"}
+            return {"ok": True, "operation": op, "path": str(source), "backup": str(backup) if backup else None, "trash_path": str(trashed), "message": f"Moved to JARVIS trash: {source}"}
     except OSError as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
