@@ -21,7 +21,7 @@ DEFAULT_FILE_ROOT = PROJECT_ROOT
 WORK_DIR = PROJECT_ROOT / "work"
 
 EXCLUDED_DIRECTORIES = {
-    ".git", ".venv", "__pycache__", "node_modules", "$recycle.bin",
+    ".git", ".venv", "__pycache__", "node_modules", "work", "$recycle.bin",
     "appdata", ".ssh", ".gnupg", ".aws",
 }
 EXCLUDED_FILENAMES = {".env", ".env.example", "id_rsa", "id_ed25519"}
