@@ -50,6 +50,35 @@ ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / "work"
 MIC_MUTE_FILE = WORK / "microphone-muted.flag"
 
+
+def _pick_windows_folder() -> str:
+    """Open the native Windows folder picker outside the web-server thread's Tk loop."""
+    if os.name != "nt":
+        raise RuntimeError("The Windows folder picker is only available on Windows.")
+    script = r'''
+Add-Type -AssemblyName System.Windows.Forms
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+$dialog.Description = 'Choose a folder to grant to JARVIS'
+$dialog.ShowNewFolderButton = $false
+if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+  [Console]::Write($dialog.SelectedPath)
+}
+'''
+    completed = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-STA", "-Command", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=180,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        check=False,
+    )
+    if completed.returncode:
+        raise RuntimeError((completed.stderr or "Windows folder picker failed.").strip()[:300])
+    return completed.stdout.strip()
+
 # ── Shared mutable stream state (referenced by make_handler closure) ─────────
 # These are intentionally module-level so the Handler closure can mutate them.
 import threading
@@ -234,15 +263,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
             import folder_policy
             try:
                 if clean_path == "/api/folder-policy/pick":
-                    import tkinter as tk
-                    from tkinter import filedialog
-                    root = tk.Tk()
-                    root.withdraw()
-                    root.attributes("-topmost", True)
-                    try:
-                        selected = filedialog.askdirectory(parent=root, title="Choose a folder to grant to JARVIS", mustexist=True)
-                    finally:
-                        root.destroy()
+                    selected = _pick_windows_folder()
                     self._respond(HTTPStatus.OK, {"ok": True, "path": str(Path(selected).resolve()) if selected else ""})
                 elif clean_path.endswith("/add"):
                     duration = body.get("duration_minutes")
@@ -277,7 +298,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 else:
                     removed = folder_policy.remove_grant(str(body.get("path", "")))
                     self._respond(HTTPStatus.OK, {"ok": True, "removed": removed, "grants": folder_policy.list_grants(include_expired=True)})
-            except (OSError, ValueError, ImportError, RuntimeError) as exc:
+            except (OSError, ValueError, ImportError, RuntimeError, subprocess.SubprocessError) as exc:
                 self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
 
 

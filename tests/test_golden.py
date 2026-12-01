@@ -336,6 +336,7 @@ def test_folder_grant_endpoint_requires_session_token(monkeypatch):
     from http.server import ThreadingHTTPServer
 
     import folder_policy
+    import dashboard.routes as dashboard_routes
     from approval_endpoint import get_session_token
     from dashboard.routes import make_handler
 
@@ -347,6 +348,7 @@ def test_folder_grant_endpoint_requires_session_token(monkeypatch):
         monkeypatch.setenv("LOCALAPPDATA", str(local))
         monkeypatch.setattr(folder_policy, "policy_path", lambda: local / "JARVIS" / "folder-permissions.json")
         monkeypatch.setattr(folder_policy, "_known_folder_path", lambda _name: None)
+        monkeypatch.setattr(dashboard_routes, "_pick_windows_folder", lambda: str(allowed))
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler("dashboard-token", None, "", None))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -386,6 +388,14 @@ def test_folder_grant_endpoint_requires_session_token(monkeypatch):
             assert accepted.status == 200
             assert body["ok"] is True
             assert any(Path(grant["path"]) == allowed.resolve() for grant in body["grants"])
+            connection.close()
+
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            connection.request("POST", "/api/folder-policy/pick", "{}", headers)
+            picked = connection.getresponse()
+            picked_body = json.loads(picked.read())
+            assert picked.status == 200
+            assert picked_body["path"] == str(allowed.resolve())
             connection.close()
         finally:
             server.shutdown()
