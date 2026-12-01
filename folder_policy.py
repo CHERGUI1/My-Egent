@@ -34,6 +34,10 @@ def policy_path() -> Path:
     return _base() / "folder-permissions.json"
 
 
+def denial_message(path: str | Path) -> str:
+    return f"المسار {Path(path).resolve()} غير ممنوح. يمكن للمستخدم إضافته من لوحة الصلاحيات."
+
+
 def _known_folder_path(name: str) -> Path | None:
     """Resolve a Windows Known Folder (including OneDrive redirection)."""
     folder_id = KNOWN_FOLDER_IDS.get(name)

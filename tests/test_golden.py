@@ -501,3 +501,26 @@ def test_permanent_folder_exceptions_cannot_be_granted(monkeypatch):
             path.mkdir(parents=True, exist_ok=True)
             with pytest.raises(ValueError, match="permanently protected|permanently"):
                 folder_policy.add_grant(str(path), "full")
+
+
+def test_ungranted_file_tools_return_actionable_path_denial(monkeypatch):
+    import folder_policy
+    with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+        root = Path(temp)
+        local = root / "local"
+        folder = root / "ungranted"
+        folder.mkdir()
+        (folder / "sample.txt").write_text("sample text", encoding="utf-8")
+        monkeypatch.setenv("LOCALAPPDATA", str(local))
+        monkeypatch.setattr(folder_policy, "policy_path", lambda: local / "JARVIS" / "folder-permissions.json")
+        monkeypatch.setattr(folder_policy, "_known_folder_path", lambda _name: None)
+        monkeypatch.setattr(folder_policy, "_PENDING_REQUESTS", {})
+
+        cases = [
+            (tools_files.read_text_file(str(folder / "sample.txt")), folder / "sample.txt"),
+            (tools_files.list_files(str(folder)), folder),
+            (tools_files.search_files("sample", str(folder)), folder),
+            (tools_files.manage_file("write_text", str(folder / "new.txt"), content="new"), folder / "new.txt"),
+        ]
+        assert all(result["error"] == folder_policy.denial_message(path) for result, path in cases)
+        assert all(result.get("awaiting_approval") is True for result, _path in cases)

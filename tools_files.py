@@ -55,7 +55,7 @@ def _ungranted_result(path: str | Path, operation: str, tool: str, arguments: di
     if folder_policy._protected(target):
         return {"ok": False, "error": f"المسار {target} محمي دائماً ولا يمكن منحه."}
     request = folder_policy.create_access_request(target, operation, tool, {**arguments, "_folder_requested_field": field})
-    message = f"المسار {target} غير ممنوح. يمكن للمستخدم إضافته من لوحة الصلاحيات."
+    message = folder_policy.denial_message(target)
     if request is None:
         return {"ok": False, "error": message}
     return {"ok": False, "awaiting_approval": True, "request_id": request["request_id"], "error": message}
