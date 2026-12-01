@@ -52,32 +52,62 @@ MIC_MUTE_FILE = WORK / "microphone-muted.flag"
 
 
 def _pick_windows_folder() -> str:
-    """Open the native Windows folder picker outside the web-server thread's Tk loop."""
+    """Open the shell's native folder picker without Tk's main-thread dependency."""
     if os.name != "nt":
         raise RuntimeError("The Windows folder picker is only available on Windows.")
-    script = r'''
-Add-Type -AssemblyName System.Windows.Forms
-[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-$dialog.Description = 'Choose a folder to grant to JARVIS'
-$dialog.ShowNewFolderButton = $false
-if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-  [Console]::Write($dialog.SelectedPath)
-}
-'''
-    completed = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-STA", "-Command", script],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        check=False,
+    import ctypes
+    import ctypes.wintypes
+
+    class BrowseInfo(ctypes.Structure):
+        _fields_ = [
+            ("hwndOwner", ctypes.wintypes.HWND),
+            ("pidlRoot", ctypes.c_void_p),
+            ("pszDisplayName", ctypes.wintypes.LPWSTR),
+            ("lpszTitle", ctypes.wintypes.LPCWSTR),
+            ("ulFlags", ctypes.wintypes.UINT),
+            ("lpfn", ctypes.c_void_p),
+            ("lParam", ctypes.wintypes.LPARAM),
+            ("iImage", ctypes.c_int),
+        ]
+
+    display_name = ctypes.create_unicode_buffer(32768)
+    info = BrowseInfo(
+        None,
+        None,
+        ctypes.cast(display_name, ctypes.wintypes.LPWSTR),
+        "Choose a folder to grant to JARVIS",
+        0x0001 | 0x0010 | 0x0040,  # RETURNONLYFSDIRS | EDITBOX | NEWDIALOGSTYLE
+        None,
+        0,
+        0,
     )
-    if completed.returncode:
-        raise RuntimeError((completed.stderr or "Windows folder picker failed.").strip()[:300])
-    return completed.stdout.strip()
+    ole = ctypes.windll.ole32
+    com_status = ole.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+    if com_status < 0 and com_status != -2147417850:  # RPC_E_CHANGED_MODE
+        raise OSError(f"Could not initialize Windows dialog services (0x{com_status & 0xFFFFFFFF:08X}).")
+    shell = ctypes.windll.shell32
+    try:
+        user32 = ctypes.windll.user32
+        user32.GetForegroundWindow.restype = ctypes.wintypes.HWND
+        info.hwndOwner = user32.GetForegroundWindow()
+        shell.SHBrowseForFolderW.argtypes = [ctypes.POINTER(BrowseInfo)]
+        shell.SHBrowseForFolderW.restype = ctypes.c_void_p
+        shell.SHGetPathFromIDListW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        shell.SHGetPathFromIDListW.restype = ctypes.wintypes.BOOL
+        ole.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        pidl = shell.SHBrowseForFolderW(ctypes.byref(info))
+        if not pidl:
+            return ""
+        try:
+            selected = ctypes.create_unicode_buffer(32768)
+            if not shell.SHGetPathFromIDListW(pidl, selected):
+                raise RuntimeError("Windows could not resolve the selected folder.")
+            return selected.value
+        finally:
+            ole.CoTaskMemFree(pidl)
+    finally:
+        if com_status >= 0:
+            ole.CoUninitialize()
 
 # ── Shared mutable stream state (referenced by make_handler closure) ─────────
 # These are intentionally module-level so the Handler closure can mutate them.
