@@ -453,6 +453,13 @@ def test_ungranted_read_creates_card_and_allow_once_executes_exactly_once(monkey
         try:
             port = server.server_address[1]
             connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            connection.request("GET", "/api/permissions/history", headers={"X-Jarvis-Token": "dashboard-token"})
+            response = connection.getresponse()
+            history = json.loads(response.read())
+            connection.close()
+            assert any(event.get("token") == first["request_id"] and event.get("decision") == "requested" for event in history["events"])
+
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             headers = {
                 "Origin": f"http://127.0.0.1:{port}",
                 "Content-Type": "application/json",
@@ -481,7 +488,7 @@ def test_ungranted_read_creates_card_and_allow_once_executes_exactly_once(monkey
             assert body["status"] == "رُفض"
             assert folder_policy.authorize(rejected_file, "read") is None
             assert any('"status": "رُفض"' in event for event in events)
-            assert events and "تم المنح" in events[0] and "exact file result" in events[0]
+            assert any("تم المنح" in event and "exact file result" in event for event in events)
 
             assert folder_policy.authorize(target, "read") is None
             second = tools_files.read_text_file(str(target))
@@ -524,7 +531,7 @@ def test_ungranted_read_reject_notifies_model_without_reading(monkeypatch):
         request = folder_policy.take_access_request(result["request_id"])
         assert request is not None
         folder_policy.queue_access_result("رُفض", request, {"ok": False, "error": "رُفض طلب الوصول."})
-        assert "رُفض" in events[0]
+        assert any("رُفض" in event for event in events)
         assert folder_policy.authorize(target, "read") is None
 
 
@@ -563,6 +570,31 @@ def test_ungranted_file_tools_return_actionable_path_denial(monkeypatch):
         assert all(result["error"] == "بانتظار قرار المستخدم." for result, _path in cases)
         assert all(result.get("awaiting_approval") is True for result, _path in cases)
         assert all(tools._audit_outcome(result) == "awaiting_approval" for result, _path in cases)
+
+
+def test_folder_access_request_survives_module_restart_and_is_announced(monkeypatch):
+    import importlib
+    import folder_policy
+    import proactive_engine
+
+    with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+        root = Path(temp)
+        monkeypatch.setenv("LOCALAPPDATA", str(root / "local"))
+        monkeypatch.setattr(folder_policy, "_known_folder_path", lambda _name: None)
+        events = []
+        monkeypatch.setattr(proactive_engine, "enqueue_suggestion", events.append)
+        target = root / "not-granted" / "new.txt"
+        request = folder_policy.create_access_request(target, "write", "manage_file", {"operation": "write_text"})
+        assert request is not None
+        assert events and events[0].startswith("[PENDING_DECISION ")
+        assert (root / "local" / "JARVIS" / "folder-access-requests.json").exists()
+
+        importlib.reload(folder_policy)
+        pending = folder_policy.list_access_requests()
+        assert [item["request_id"] for item in pending] == [request["request_id"]]
+        claimed = folder_policy.take_access_request(request["request_id"])
+        assert claimed and claimed["original_task"] == ""
+        assert folder_policy.list_access_requests() == []
 
 
 def test_models_and_generated_code_cannot_edit_folder_policy():

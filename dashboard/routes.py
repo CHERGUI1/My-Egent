@@ -999,7 +999,18 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
             if clean_path == "/api/permissions/history" and self._authorized():
                 from tools import get_permission_history
-                self._respond(HTTPStatus.OK, {"ok": True, "events": get_permission_history()})
+                events = list(get_permission_history())
+                import folder_policy
+                events.extend({
+                    "token": item["request_id"],
+                    "tool": item.get("tool", "folder_access"),
+                    "arguments": {"path": item["path"], "operation": item["operation"]},
+                    "timestamp": item.get("created_at", item.get("expires_at", "")),
+                    "decision": "requested",
+                    "result": None,
+                    "source": "folder_access",
+                } for item in folder_policy.list_access_requests())
+                self._respond(HTTPStatus.OK, {"ok": True, "events": events})
                 return
 
             if clean_path == "/api/folder-policy" and self._authorized():

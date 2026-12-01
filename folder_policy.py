@@ -9,6 +9,7 @@ import os
 import shutil
 import threading
 import uuid
+from contextvars import ContextVar
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ _LOCK = threading.RLock()
 _PENDING_LOCK = threading.RLock()
 _PENDING_REQUESTS: dict[str, dict[str, Any]] = {}
 _TEMPORARY_ACCESS = threading.local()
+_ACTIVE_TASK_CONTEXT: ContextVar[str] = ContextVar("jarvis_folder_task_context", default="")
 LEVELS = {"read": 1, "read_write": 2, "full": 3}
 KNOWN_FOLDER_IDS = {
     "desktop": "B4BFCC3A-DB2C-424C-B029-7FE99A87C641",
@@ -36,6 +38,64 @@ def policy_path() -> Path:
 
 def _status_path() -> Path:
     return _base() / "folder-access-status.json"
+
+
+def _pending_path() -> Path:
+    return policy_path().parent / "folder-access-requests.json"
+
+
+@contextmanager
+def _pending_store_lock():
+    """Serialize pending decision updates across dashboard and JARVIS processes."""
+    lock_path = _pending_path().with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _PENDING_LOCK:
+        with lock_path.open("a+b") as lock_file:
+            if os.name == "nt":
+                import msvcrt
+                lock_file.seek(0)
+                if lock_file.read(1) == b"":
+                    lock_file.write(b"0")
+                    lock_file.flush()
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if os.name == "nt":
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _read_pending() -> dict[str, dict[str, Any]]:
+    try:
+        payload = json.loads(_pending_path().read_text(encoding="utf-8"))
+        rows = payload.get("requests", {}) if isinstance(payload, dict) else {}
+        return {str(key): value for key, value in rows.items() if isinstance(value, dict)}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _write_pending(rows: dict[str, dict[str, Any]]) -> None:
+    target = _pending_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"version": 1, "requests": rows}, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, target)
+
+
+@contextmanager
+def pending_task_context(task: str):
+    token = _ACTIVE_TASK_CONTEXT.set(" ".join(str(task or "").split())[:2_000])
+    try:
+        yield
+    finally:
+        _ACTIVE_TASK_CONTEXT.reset(token)
 
 
 def record_rejection(path: str | Path, operation: str) -> dict[str, str]:
@@ -279,29 +339,50 @@ def create_access_request(path: str | Path, operation: str, tool: str, arguments
         "level": level,
         "tool": tool,
         "arguments": dict(arguments),
+        "original_task": _ACTIVE_TASK_CONTEXT.get(),
         "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "expires_at": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=5)).isoformat(),
     }
-    with _PENDING_LOCK:
-        for existing in _PENDING_REQUESTS.values():
+    with _pending_store_lock():
+        requests = _read_pending()
+        for existing in requests.values():
             if existing.get("path") == record["path"] and existing.get("operation") == operation and existing.get("tool") == tool and existing.get("arguments") == record["arguments"]:
                 return {key: existing[key] for key in ("request_id", "path", "operation", "level", "expires_at")}
-        _PENDING_REQUESTS[request_id] = record
-    return {key: record[key] for key in ("request_id", "path", "operation", "level", "expires_at")}
+        requests[request_id] = record
+        _write_pending(requests)
+        _PENDING_REQUESTS.clear()
+        _PENDING_REQUESTS.update(requests)
+    public = {key: record[key] for key in ("request_id", "path", "operation", "level", "expires_at")}
+    try:
+        from proactive_engine import enqueue_suggestion
+        enqueue_suggestion("[PENDING_DECISION " + json.dumps({**public, "original_task": record["original_task"]}, ensure_ascii=False) + "]")
+    except Exception:
+        pass
+    return public
 
 
 def list_access_requests() -> list[dict[str, Any]]:
     now = dt.datetime.now(dt.timezone.utc)
-    with _PENDING_LOCK:
-        expired = [key for key, value in _PENDING_REQUESTS.items() if dt.datetime.fromisoformat(value["expires_at"]) <= now]
+    with _pending_store_lock():
+        requests = _read_pending()
+        expired = [key for key, value in requests.items() if dt.datetime.fromisoformat(value["expires_at"]) <= now]
         for key in expired:
-            _PENDING_REQUESTS.pop(key, None)
-        return [{key: item[key] for key in ("request_id", "path", "grant_path", "operation", "level", "expires_at")} for item in _PENDING_REQUESTS.values()]
+            requests.pop(key, None)
+        if expired:
+            _write_pending(requests)
+        _PENDING_REQUESTS.clear()
+        _PENDING_REQUESTS.update(requests)
+        return [{key: item[key] for key in ("request_id", "path", "grant_path", "operation", "level", "expires_at", "created_at", "tool")} for item in requests.values()]
 
 
 def take_access_request(request_id: str) -> dict[str, Any] | None:
-    with _PENDING_LOCK:
-        record = _PENDING_REQUESTS.pop(str(request_id or ""), None)
+    with _pending_store_lock():
+        requests = _read_pending()
+        record = requests.pop(str(request_id or ""), None)
+        if record:
+            _write_pending(requests)
+        _PENDING_REQUESTS.clear()
+        _PENDING_REQUESTS.update(requests)
     if not record:
         return None
     if dt.datetime.fromisoformat(record["expires_at"]) <= dt.datetime.now(dt.timezone.utc):
@@ -311,13 +392,17 @@ def take_access_request(request_id: str) -> dict[str, Any] | None:
 
 def peek_access_request(request_id: str) -> dict[str, Any] | None:
     """Read a pending request without consuming its single-use decision."""
-    with _PENDING_LOCK:
-        record = _PENDING_REQUESTS.get(str(request_id or ""))
+    with _pending_store_lock():
+        requests = _read_pending()
+        record = requests.get(str(request_id or ""))
         if not record:
             return None
         if dt.datetime.fromisoformat(record["expires_at"]) <= dt.datetime.now(dt.timezone.utc):
-            _PENDING_REQUESTS.pop(str(request_id), None)
+            requests.pop(str(request_id), None)
+            _write_pending(requests)
             return None
+        _PENDING_REQUESTS.clear()
+        _PENDING_REQUESTS.update(requests)
         return dict(record)
 
 
