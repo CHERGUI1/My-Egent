@@ -229,7 +229,7 @@ def _protected(path: Path) -> bool:
     protected_parts = {"work", ".ssh", ".gnupg", ".aws", "credentials", "credential store", "login data", "cookies", "keychains", "webcache"}
     if any(part in protected_parts for part in parts):
         return True
-    if path.name.casefold() in {".env", ".env.example", "id_rsa", "id_ed25519", "folder-permissions.json"}:
+    if path.name.casefold() in {".env", ".env.example", "id_rsa", "id_ed25519", "extra_keys.json", "folder-permissions.json"}:
         return True
     browser_parts = {"google", "chrome", "chromium", "mozilla", "firefox", "edge", "brave-browser", "opera software", "vivaldi"}
     appdata_indexes = [index for index, part in enumerate(parts) if part == "appdata"]

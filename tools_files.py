@@ -25,7 +25,7 @@ EXCLUDED_DIRECTORIES = {
     ".git", ".venv", "__pycache__", "node_modules", "work", "$recycle.bin",
     "appdata", ".ssh", ".gnupg", ".aws",
 }
-EXCLUDED_FILENAMES = {".env", ".env.example", "id_rsa", "id_ed25519"}
+EXCLUDED_FILENAMES = {".env", ".env.example", "id_rsa", "id_ed25519", "extra_keys.json"}
 MAX_FILE_BYTES = 2_000_000
 MAX_RESULTS = 30
 

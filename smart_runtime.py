@@ -132,7 +132,7 @@ import stat
 _SANDBOX_DIR = pathlib.Path(__file__).resolve().parent
 _FOLDER_GRANTS = json.loads(__JARVIS_FOLDER_GRANTS_JSON__)
 _GRANTS = tuple((pathlib.Path(item["path"]).resolve(), item["level"]) for item in _FOLDER_GRANTS)
-_PROTECTED_COMPONENTS = {"work", ".ssh", ".gnupg", ".aws", "credentials", "credential store", "login data", "cookies", "keychains", "webcache", ".env", ".env.example", "id_rsa", "id_ed25519", "folder-permissions.json"}
+_PROTECTED_COMPONENTS = {"work", ".ssh", ".gnupg", ".aws", "credentials", "credential store", "login data", "cookies", "keychains", "webcache", ".env", ".env.example", "id_rsa", "id_ed25519", "extra_keys.json", "folder-permissions.json"}
 _BROWSER_COMPONENTS = {"google", "chrome", "chromium", "mozilla", "firefox", "edge", "brave-browser", "opera software", "vivaldi"}
 _APPDATA = pathlib.Path(os.environ.get("LOCALAPPDATA", str(pathlib.Path.home() / "AppData" / "Local"))).resolve()
 _JARVIS_ROOT = (_APPDATA / "JARVIS").resolve()

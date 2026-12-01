@@ -62,6 +62,42 @@ def test_work_env_and_browser_data_are_excluded(monkeypatch):
         assert tools_files._resolve_approved_path(str(tools_files.PROJECT_ROOT / ".env")) is None
         browser_data = tools_files.Path.home() / "AppData" / "Local" / "Google" / "Chrome" / "User Data"
         assert tools_files._resolve_approved_path(str(browser_data)) is None
+        assert folder_policy._protected(tools_files.WORK_DIR / "extra_keys.json")
+        assert folder_policy._protected(tools_files.PROJECT_ROOT / "keys" / "extra_keys.json")
+
+
+def test_protected_paths_are_rejected_without_folder_approval_card(monkeypatch, tmp_path):
+    import folder_policy
+    import smart_runtime
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setenv("JARVIS_PERMISSION_HISTORY_PATH", str(tmp_path / "history.jsonl"))
+    monkeypatch.setattr(folder_policy, "policy_path", lambda: tmp_path / "local" / "JARVIS" / "folder-permissions.json")
+    monkeypatch.setattr(folder_policy, "_known_folder_path", lambda _name: None)
+    arbitrary_key_path = tmp_path / "granted-root" / "extra_keys.json"
+    arbitrary_key_path.parent.mkdir()
+    browser_path = Path.home() / "AppData" / "Local" / "Google" / "Chrome" / "User Data" / "Local State"
+    protected_paths = [
+        tools_files.PROJECT_ROOT / "work" / "extra_keys.json",
+        tools_files.PROJECT_ROOT / ".env",
+        arbitrary_key_path,
+        browser_path,
+    ]
+    for protected_path in protected_paths:
+        result = tools_files.read_text_file(str(protected_path))
+        assert result["ok"] is False
+        assert "محمي دائماً" in result["error"]
+        assert not result.get("awaiting_approval")
+        assert folder_policy.list_access_requests() == []
+
+    grants = [{"path": str(tmp_path / "granted-root"), "level": "full"}, {"path": str(tools_files.PROJECT_ROOT), "level": "full"}, {"path": str(Path.home()), "level": "full"}]
+    monkeypatch.setattr(smart_runtime, "_folder_permission_snapshot", lambda: grants)
+    monkeypatch.setattr(smart_runtime, "_log_audit_parent", lambda _entry: None)
+    for protected_path in protected_paths:
+        code_result = smart_runtime.run_task("read protected path", f"open({str(protected_path)!r}, 'r').read()")
+        assert code_result["ok"] is False
+        assert "غير ممنوح للقراءة" in str(code_result.get("error"))
+        assert folder_policy.list_access_requests() == []
 
 
 def test_proactive_queue_accepts_events_from_other_threads(monkeypatch):
