@@ -116,6 +116,7 @@ from tools_files import (
     recall_memory,
     remember_fact,
     remove_memory,
+    search_files,
 )
 
 from tools_social import (
