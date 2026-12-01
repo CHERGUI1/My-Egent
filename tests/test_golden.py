@@ -321,3 +321,51 @@ def test_first_policy_load_seeds_known_folders_and_private_workspace(monkeypatch
         assert levels[downloads.resolve()] == "read"
         assert levels[(local / "JARVIS" / "workspace").resolve()] == "full"
         assert folder_policy.policy_path().is_file()
+
+
+def test_folder_grant_endpoint_requires_session_token(monkeypatch):
+    import http.client
+    import json
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    import folder_policy
+    from approval_endpoint import get_session_token
+    from dashboard.routes import make_handler
+
+    with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+        root = Path(temp)
+        local = root / "local"
+        allowed = root / "allowed"
+        allowed.mkdir()
+        monkeypatch.setenv("LOCALAPPDATA", str(local))
+        monkeypatch.setattr(folder_policy, "policy_path", lambda: local / "JARVIS" / "folder-permissions.json")
+        monkeypatch.setattr(folder_policy, "_known_folder_path", lambda _name: None)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler("dashboard-token", None, "", None))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_address[1]
+            payload = json.dumps({"path": str(allowed), "level": "read"})
+            headers = {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"}
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            connection.request("POST", "/api/folder-policy/grants/add", payload, headers)
+            denied = connection.getresponse()
+            denied.read()
+            assert denied.status == 403
+            connection.close()
+
+            headers["X-Jarvis-Session-Token"] = get_session_token()
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            connection.request("POST", "/api/folder-policy/grants/add", payload, headers)
+            accepted = connection.getresponse()
+            body = json.loads(accepted.read())
+            assert accepted.status == 200
+            assert body["ok"] is True
+            assert any(Path(grant["path"]) == allowed.resolve() for grant in body["grants"])
+            connection.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)

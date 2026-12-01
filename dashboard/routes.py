@@ -222,6 +222,36 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
             supplied = self.headers.get("X-Jarvis-Session-Token", "")
             return bool(supplied) and secrets.compare_digest(supplied, get_session_token())
 
+        def _handle_folder_policy_post(self, clean_path: str) -> None:
+            if not self._folder_policy_panel_authorized():
+                self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Folder permissions can only be changed from the local panel session."})
+                return
+            body = self._body()
+            if body is None:
+                return
+            import folder_policy
+            try:
+                if clean_path == "/api/folder-policy/pick":
+                    import tkinter as tk
+                    from tkinter import filedialog
+                    root = tk.Tk()
+                    root.withdraw()
+                    root.attributes("-topmost", True)
+                    try:
+                        selected = filedialog.askdirectory(parent=root, title="Choose a folder to grant to JARVIS", mustexist=True)
+                    finally:
+                        root.destroy()
+                    self._respond(HTTPStatus.OK, {"ok": True, "path": str(Path(selected).resolve()) if selected else ""})
+                elif clean_path.endswith("/add"):
+                    duration = body.get("duration_minutes")
+                    grant = folder_policy.add_grant(str(body.get("path", "")), str(body.get("level", "")), int(duration) if duration not in {None, ""} else None)
+                    self._respond(HTTPStatus.OK, {"ok": True, "grant": grant, "grants": folder_policy.list_grants(include_expired=True)})
+                else:
+                    removed = folder_policy.remove_grant(str(body.get("path", "")))
+                    self._respond(HTTPStatus.OK, {"ok": True, "removed": removed, "grants": folder_policy.list_grants(include_expired=True)})
+            except (OSError, ValueError, ImportError, RuntimeError) as exc:
+                self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+
 
 
         def _body(self, max_size: int = 8_000) -> dict[str, Any] | None:
@@ -895,7 +925,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
             if clean_path == "/api/folder-policy" and self._authorized():
                 import folder_policy
-                self._respond(HTTPStatus.OK, {"ok": True, "grants": folder_policy.list_grants()})
+                self._respond(HTTPStatus.OK, {"ok": True, "grants": folder_policy.list_grants(include_expired=True)})
                 return
 
             if clean_path == "/api/mobile/research" and self._authorized():
@@ -1479,6 +1509,10 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
             clean_path = self.path.partition("?")[0]
 
+            if clean_path in {"/api/folder-policy/pick", "/api/folder-policy/grants/add", "/api/folder-policy/grants/remove"}:
+                self._handle_folder_policy_post(clean_path)
+                return
+
             if clean_path == "/api/api-usage/reset":
                 if not self._authorized():
                     self._respond(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized."})
@@ -2056,23 +2090,6 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
             if body is None:
 
-                return
-
-            if clean_path in {"/api/folder-policy/grants/add", "/api/folder-policy/grants/remove"}:
-                if not self._folder_policy_panel_authorized():
-                    self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Folder permissions can only be changed from the local panel session."})
-                    return
-                import folder_policy
-                try:
-                    if clean_path.endswith("/add"):
-                        duration = body.get("duration_minutes")
-                        grant = folder_policy.add_grant(str(body.get("path", "")), str(body.get("level", "")), int(duration) if duration not in {None, ""} else None)
-                        self._respond(HTTPStatus.OK, {"ok": True, "grant": grant, "grants": folder_policy.list_grants()})
-                    else:
-                        removed = folder_policy.remove_grant(str(body.get("path", "")))
-                        self._respond(HTTPStatus.OK, {"ok": True, "removed": removed, "grants": folder_policy.list_grants()})
-                except (OSError, ValueError) as exc:
-                    self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
 
             if clean_path in {"/api/permissions/approve", "/api/permissions/reject"}:

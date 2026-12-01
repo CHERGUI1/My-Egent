@@ -113,7 +113,7 @@ def _load() -> dict[str, Any]:
     return data
 
 
-def list_grants() -> list[dict[str, Any]]:
+def list_grants(*, include_expired: bool = False) -> list[dict[str, Any]]:
     now = dt.datetime.now(dt.timezone.utc)
     grants = []
     with _LOCK:
@@ -121,13 +121,18 @@ def list_grants() -> list[dict[str, Any]]:
             if not isinstance(grant, dict) or grant.get("level") not in LEVELS:
                 continue
             expires = grant.get("expires_at")
+            expired = False
             if expires:
                 try:
                     if dt.datetime.fromisoformat(expires) <= now:
-                        continue
+                        expired = True
                 except (TypeError, ValueError):
-                    continue
-            grants.append(dict(grant))
+                    expired = True
+            if expired and not include_expired:
+                continue
+            item = dict(grant)
+            item["status"] = "expired" if expired else "active"
+            grants.append(item)
     return grants
 
 
