@@ -159,3 +159,29 @@ def test_code_card_expiry_queues_expired_event(monkeypatch):
     tools._expire_autonomous_task(token, code_hash)
 
     assert events == ["[CODE_EXPIRED]"]
+
+
+def test_confirm_action_cannot_approve_tier_three_without_panel_button(monkeypatch):
+    token = "golden-tier-three"
+    with tools._PENDING_CONFIRMATIONS_LOCK:
+        tools._PENDING_CONFIRMATIONS[token] = ("send_whatsapp_message", {"message": "hello"})
+    monkeypatch.setattr(tools, "_load_pending_confirmations", lambda: None)
+    monkeypatch.setattr(tools, "_save_pending_confirmations", lambda: None)
+    monkeypatch.setattr(tools, "execute_tool", lambda *args, **kwargs: pytest.fail("tier 3 tool executed"))
+
+    result = tools._confirm_pending_action(token)
+
+    assert result["ok"] is False
+    assert result["permission_denied"] is True
+    assert token in tools._PENDING_CONFIRMATIONS
+
+
+def test_confirm_action_is_not_exposed_to_voice_or_phone_model():
+    voice_names = {
+        declaration["name"]
+        for group in tools.VOICE_TOOL_DECLARATIONS
+        for declaration in group.get("function_declarations", [])
+    }
+    assert "confirm_action" not in voice_names
+    import phone_dashboard
+    assert "confirm_action" not in phone_dashboard.PHONE_ALLOWED_TOOL_NAMES

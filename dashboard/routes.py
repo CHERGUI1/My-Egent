@@ -2040,7 +2040,8 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 from tools import list_pending_confirmations
                 pending_item = next((item for item in list_pending_confirmations() if item.get("token") == permission_token), None)
                 if clean_path == "/api/permissions/approve":
-                    result = execute_tool("confirm_action", {"confirmation_token": permission_token})
+                    from tools import approve_pending_confirmation
+                    result = approve_pending_confirmation(permission_token)
                 else:
                     from tools import reject_pending_confirmation
                     result = reject_pending_confirmation(permission_token)

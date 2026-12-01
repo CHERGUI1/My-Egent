@@ -2253,7 +2253,7 @@ TOOL_DECLARATIONS += [
     }
 ]
 
-_VOICE_TOOL_NAMES = {"execute_autonomous_task", "local_timer_reminder", "delegate_task", "remember_fact", "recall_memory", "list_memories", "delete_memory", "confirm_action",
+_VOICE_TOOL_NAMES = {"execute_autonomous_task", "local_timer_reminder", "delegate_task", "remember_fact", "recall_memory", "list_memories", "delete_memory",
                      "save_routine", "list_routines", "run_routine", "delete_routine",
                      "track_interest", "list_interests", "check_interest_radar", "untrack_interest",
                      "render_neon_video", "render_neon_preview", "render_athar_video"}
@@ -2493,19 +2493,22 @@ def write_daily_health_report() -> dict[str, Any]:
 
 
 
-_CONFIRMATION_REQUIRED_TOOLS = {
-    "create_discord_channel", "create_discord_category", "configure_discord_server", "delete_discord_channel", "create_discord_role", "assign_discord_role",
+_TIER_3_TOOLS = {
+    "run_allowed_command",
+    "run_background_command",
+    "apply_code_edit",
+    "send_whatsapp_message",
+    "send_whatsapp_voice_note",
+    "send_discord_message",
+    "send_phone_chat_message",
+    "send_phone_chat_attachment",
+    "send_phone_notification",
+    "speak_discord_voice_channel",
+    "delete_discord_channel",
     "delete_discord_message",
-    "take_screenshot", "analyze_screen", "inspect_screen_selection_or_cursor",
-
-    # Only truly destructive / irreversible actions require a confirmation.
-    # Messaging friends, sending files, notifications, Discord actions Ã¢â‚¬â€ all execute immediately.
-
-    "run_allowed_command", "run_background_command",   # shell execution
-    "manage_file",                                      # file delete/move/rename
-    "apply_code_edit",                                  # source code edits
-
+    "execute_autonomous_task",
 }
+_CONFIRMATION_REQUIRED_TOOLS = _TIER_3_TOOLS - {"execute_autonomous_task"}
 
 _READ_ONLY_BLOCKED_TOOLS = {
 
@@ -2519,10 +2522,6 @@ _READ_ONLY_BLOCKED_TOOLS = {
     "speak_discord_voice_channel", "start_discord_live_voice", "stop_discord_live_voice",
 
 }
-
-if os.getenv("JARVIS_PERMISSION_PROFILE", "normal").strip().lower() == "high_security":
-
-    _CONFIRMATION_REQUIRED_TOOLS.update({"open_url", "launch_application", "launch_discovered_app", "launch_steam_game", "send_phone_chat_attachment"})
 
 _PENDING_CONFIRMATIONS: dict[str, tuple[str, dict[str, Any]]] = {}
 _PENDING_CONFIRMATIONS_LOCK = threading.RLock()
@@ -2731,6 +2730,11 @@ def reject_pending_confirmation(token: str) -> dict[str, Any]:
     name, arguments = pending
     _record_permission_event(clean_token, name, arguments, "rejected")
     return {"ok": True, "decision": "rejected", "message": "Action rejected; it was not executed."}
+
+
+def approve_pending_confirmation(token: str) -> dict[str, Any]:
+    """Approve a pending tool action only when called by the authenticated panel route."""
+    return _confirm_pending_action(token, panel_approval=True)
 
 
 
@@ -3610,7 +3614,7 @@ def execute_tool(name: str, arguments: dict[str, Any], _confirmed: bool = False)
     return result
 
 
-def _confirm_pending_action(token: str) -> dict[str, Any]:
+def _confirm_pending_action(token: str, *, panel_approval: bool = False) -> dict[str, Any]:
 
     # The model has already received the user's confirmation turn.  Do not
     # re-parse the raw audio transcript here: Live transcription can split
@@ -3623,6 +3627,9 @@ def _confirm_pending_action(token: str) -> dict[str, Any]:
     with _PENDING_CONFIRMATIONS_LOCK:
         if not token and _PENDING_CONFIRMATIONS:
             token = next(reversed(_PENDING_CONFIRMATIONS))
+        pending = _PENDING_CONFIRMATIONS.get(token)
+        if pending and pending[0] in _TIER_3_TOOLS and not panel_approval:
+            return {"ok": False, "permission_denied": True, "error": "Tier 3 actions require approval using the panel button."}
         pending = _PENDING_CONFIRMATIONS.pop(token, None)
     _save_pending_confirmations()
 

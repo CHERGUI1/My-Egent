@@ -415,8 +415,6 @@ PHONE_ALLOWED_TOOL_NAMES = {
 
     "discord_control", "steam_control", "browser_control", "universal_input",
 
-    "confirm_action",
-
     "media_control", "mute_system_volume", "adjust_system_volume",
 
     "get_active_window", "take_screenshot", "analyze_screen", "inspect_screen_selection_or_cursor", "find_open_desktop_windows", "activate_open_desktop_window", "inspect_desktop_controls", "activate_desktop_control", "list_available_apps",
