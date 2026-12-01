@@ -9,10 +9,14 @@ import os
 import shutil
 import threading
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 _LOCK = threading.RLock()
+_PENDING_LOCK = threading.RLock()
+_PENDING_REQUESTS: dict[str, dict[str, Any]] = {}
+_TEMPORARY_ACCESS = threading.local()
 LEVELS = {"read": 1, "read_write": 2, "full": 3}
 KNOWN_FOLDER_IDS = {
     "desktop": "B4BFCC3A-DB2C-424C-B029-7FE99A87C641",
@@ -189,6 +193,21 @@ def authorize(path: str | Path, operation: str = "read") -> Path | None:
     candidate = Path(path).expanduser().resolve()
     if _protected(candidate):
         return None
+    temporary = getattr(_TEMPORARY_ACCESS, "entries", ())
+    for root_text, level in temporary:
+        if LEVELS.get(level, 0) < required:
+            continue
+        root = Path(root_text).resolve()
+        try:
+            candidate.relative_to(root)
+            return candidate
+        except ValueError:
+            pass
+        try:
+            root.relative_to(candidate)
+            return candidate
+        except ValueError:
+            continue
     for grant in list_grants():
         if LEVELS[grant["level"]] < required:
             continue
@@ -199,4 +218,81 @@ def authorize(path: str | Path, operation: str = "read") -> Path | None:
         except ValueError:
             continue
     return None
+
+
+def create_access_request(path: str | Path, operation: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+    target = Path(path).expanduser().resolve()
+    level = {"read": "read", "write": "read_write", "full": "full"}.get(operation)
+    if level is None or _protected(target):
+        return None
+    grant_root = target if target.is_dir() else target.parent
+    while not grant_root.exists() and grant_root != grant_root.parent:
+        grant_root = grant_root.parent
+    if not grant_root.is_dir() or _protected(grant_root):
+        return None
+    request_id = uuid.uuid4().hex
+    record = {
+        "request_id": request_id,
+        "path": str(target),
+        "grant_path": str(grant_root.resolve()),
+        "operation": operation,
+        "level": level,
+        "tool": tool,
+        "arguments": dict(arguments),
+        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "expires_at": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=5)).isoformat(),
+    }
+    with _PENDING_LOCK:
+        for existing in _PENDING_REQUESTS.values():
+            if existing.get("path") == record["path"] and existing.get("operation") == operation and existing.get("tool") == tool and existing.get("arguments") == record["arguments"]:
+                return {key: existing[key] for key in ("request_id", "path", "operation", "level", "expires_at")}
+        _PENDING_REQUESTS[request_id] = record
+    return {key: record[key] for key in ("request_id", "path", "operation", "level", "expires_at")}
+
+
+def list_access_requests() -> list[dict[str, Any]]:
+    now = dt.datetime.now(dt.timezone.utc)
+    with _PENDING_LOCK:
+        expired = [key for key, value in _PENDING_REQUESTS.items() if dt.datetime.fromisoformat(value["expires_at"]) <= now]
+        for key in expired:
+            _PENDING_REQUESTS.pop(key, None)
+        return [{key: item[key] for key in ("request_id", "path", "grant_path", "operation", "level", "expires_at")} for item in _PENDING_REQUESTS.values()]
+
+
+def take_access_request(request_id: str) -> dict[str, Any] | None:
+    with _PENDING_LOCK:
+        record = _PENDING_REQUESTS.pop(str(request_id or ""), None)
+    if not record:
+        return None
+    if dt.datetime.fromisoformat(record["expires_at"]) <= dt.datetime.now(dt.timezone.utc):
+        return None
+    return record
+
+
+@contextmanager
+def temporary_access(path: str | Path, level: str):
+    """Temporarily authorize only this target/subtree and its ancestors in this thread."""
+    entries = list(getattr(_TEMPORARY_ACCESS, "entries", ()))
+    entries.append((str(Path(path).resolve()), level))
+    _TEMPORARY_ACCESS.entries = entries
+    try:
+        yield
+    finally:
+        entries.pop()
+        _TEMPORARY_ACCESS.entries = entries
+
+
+def queue_access_result(status: str, request: dict[str, Any], result: dict[str, Any] | None = None) -> None:
+    import json as json_module
+    try:
+        from proactive_engine import enqueue_suggestion
+        payload = {
+            "status": status,
+            "path": request.get("path", ""),
+            "tool": request.get("tool", ""),
+            "result": result,
+        }
+        enqueue_suggestion("[FOLDER_ACCESS_RESULT " + json_module.dumps(payload, ensure_ascii=False) + "]")
+    except Exception:
+        pass
 

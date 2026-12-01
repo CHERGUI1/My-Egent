@@ -206,7 +206,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
             return False
 
-        def _folder_policy_panel_authorized(self) -> bool:
+        def _folder_policy_panel_authorized(self, *, require_origin: bool = True) -> bool:
             import ipaddress
             host = self.headers.get("Host", "").split(":", 1)[0].strip().lower()
             origin = urlparse(self.headers.get("Origin", ""))
@@ -216,7 +216,9 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 peer_local = False
             if not peer_local or host not in {"127.0.0.1", "localhost", "::1"}:
                 return False
-            if origin.scheme != "http" or origin.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            if origin.geturl() and (origin.scheme != "http" or origin.hostname not in {"127.0.0.1", "localhost", "::1"}):
+                return False
+            if require_origin and not origin.geturl():
                 return False
             from approval_endpoint import get_session_token
             supplied = self.headers.get("X-Jarvis-Session-Token", "")
@@ -246,6 +248,26 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     duration = body.get("duration_minutes")
                     grant = folder_policy.add_grant(str(body.get("path", "")), str(body.get("level", "")), int(duration) if duration not in {None, ""} else None)
                     self._respond(HTTPStatus.OK, {"ok": True, "grant": grant, "grants": folder_policy.list_grants(include_expired=True)})
+                elif clean_path == "/api/folder-policy/requests/decision":
+                    decision = str(body.get("decision", ""))
+                    if decision not in {"allow_once", "add_folder", "reject"}:
+                        self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Choose allow_once, add_folder, or reject."})
+                        return
+                    request = folder_policy.take_access_request(str(body.get("request_id", "")))
+                    if request is None:
+                        self._respond(HTTPStatus.CONFLICT, {"ok": False, "error": "This folder request is missing or expired."})
+                        return
+                    if decision == "reject":
+                        status = "رُفض"
+                        result = {"ok": False, "error": "رُفض طلب الوصول."}
+                    elif decision in {"allow_once", "add_folder"}:
+                        if decision == "add_folder":
+                            grant = folder_policy.add_grant(request["grant_path"], request["level"])
+                        from tools_files import execute_folder_access_request
+                        result = execute_folder_access_request(request)
+                        status = "تم المنح"
+                    folder_policy.queue_access_result(status, request, result)
+                    self._respond(HTTPStatus.OK, {"ok": True, "status": status, "result_ok": bool(result.get("ok"))})
                 else:
                     removed = folder_policy.remove_grant(str(body.get("path", "")))
                     self._respond(HTTPStatus.OK, {"ok": True, "removed": removed, "grants": folder_policy.list_grants(include_expired=True)})
@@ -928,6 +950,14 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 self._respond(HTTPStatus.OK, {"ok": True, "grants": folder_policy.list_grants(include_expired=True)})
                 return
 
+            if clean_path == "/api/folder-policy/requests":
+                if not self._folder_policy_panel_authorized(require_origin=False):
+                    self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Folder requests are available only in the local panel session."})
+                    return
+                import folder_policy
+                self._respond(HTTPStatus.OK, {"ok": True, "requests": folder_policy.list_access_requests()})
+                return
+
             if clean_path == "/api/mobile/research" and self._authorized():
 
                 reports = []
@@ -1509,7 +1539,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
             clean_path = self.path.partition("?")[0]
 
-            if clean_path in {"/api/folder-policy/pick", "/api/folder-policy/grants/add", "/api/folder-policy/grants/remove"}:
+            if clean_path in {"/api/folder-policy/pick", "/api/folder-policy/grants/add", "/api/folder-policy/grants/remove", "/api/folder-policy/requests/decision"}:
                 self._handle_folder_policy_post(clean_path)
                 return
 

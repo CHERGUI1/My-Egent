@@ -28,11 +28,17 @@ def test_search_files_returns_a_real_match(monkeypatch):
         assert any(match["path"] == str(sample) for match in result["matches"])
 
 
-def test_work_env_and_browser_data_are_excluded():
-    assert tools_files._resolve_approved_path(str(tools_files.WORK_DIR)) is None
-    assert tools_files._resolve_approved_path(str(tools_files.PROJECT_ROOT / ".env")) is None
-    browser_data = tools_files.Path.home() / "AppData" / "Local" / "Google" / "Chrome" / "User Data"
-    assert tools_files._resolve_approved_path(str(browser_data)) is None
+def test_work_env_and_browser_data_are_excluded(monkeypatch):
+    import folder_policy
+    with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+        local = Path(temp) / "local"
+        monkeypatch.setenv("LOCALAPPDATA", str(local))
+        monkeypatch.setattr(folder_policy, "policy_path", lambda: local / "JARVIS" / "folder-permissions.json")
+        monkeypatch.setattr(folder_policy, "_known_folder_path", lambda _name: None)
+        assert tools_files._resolve_approved_path(str(tools_files.WORK_DIR)) is None
+        assert tools_files._resolve_approved_path(str(tools_files.PROJECT_ROOT / ".env")) is None
+        browser_data = tools_files.Path.home() / "AppData" / "Local" / "Google" / "Chrome" / "User Data"
+        assert tools_files._resolve_approved_path(str(browser_data)) is None
 
 
 def test_proactive_queue_accepts_events_from_other_threads(monkeypatch):
@@ -369,3 +375,129 @@ def test_folder_grant_endpoint_requires_session_token(monkeypatch):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+
+def test_ungranted_read_creates_card_and_allow_once_executes_exactly_once(monkeypatch):
+    import http.client
+    import json
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    import folder_policy
+    import proactive_engine
+    from approval_endpoint import get_session_token
+    from dashboard.routes import make_handler
+
+    with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+        root = Path(temp)
+        local = root / "local"
+        allowed_later = root / "not-yet-granted"
+        allowed_later.mkdir()
+        target = allowed_later / "notes.txt"
+        target.write_text("exact file result", encoding="utf-8")
+        monkeypatch.setenv("LOCALAPPDATA", str(local))
+        monkeypatch.setattr(folder_policy, "policy_path", lambda: local / "JARVIS" / "folder-permissions.json")
+        monkeypatch.setattr(folder_policy, "_known_folder_path", lambda _name: None)
+        monkeypatch.setattr(folder_policy, "_PENDING_REQUESTS", {})
+        events = []
+        monkeypatch.setattr(proactive_engine, "enqueue_suggestion", events.append)
+
+        first = tools_files.read_text_file(str(target))
+        assert first["awaiting_approval"] is True
+        assert first["error"] == f"المسار {target.resolve()} غير ممنوح. يمكن للمستخدم إضافته من لوحة الصلاحيات."
+        requests = folder_policy.list_access_requests()
+        assert len(requests) == 1
+        assert requests[0]["path"] == str(target.resolve())
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler("dashboard-token", None, "", None))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_address[1]
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            headers = {
+                "Origin": f"http://127.0.0.1:{port}",
+                "Content-Type": "application/json",
+                "X-Jarvis-Session-Token": get_session_token(),
+            }
+            payload = json.dumps({"request_id": first["request_id"], "decision": "allow_once"})
+            connection.request("POST", "/api/folder-policy/requests/decision", payload, headers)
+            response = connection.getresponse()
+            body = json.loads(response.read())
+            connection.close()
+            assert response.status == 200
+            assert body["status"] == "تم المنح"
+            assert body["result_ok"] is True
+
+            rejected_file = root / "rejected.txt"
+            rejected_file.write_text("do not return", encoding="utf-8")
+            denied = tools_files.read_text_file(str(rejected_file))
+            assert denied["awaiting_approval"] is True
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            payload = json.dumps({"request_id": denied["request_id"], "decision": "reject"})
+            connection.request("POST", "/api/folder-policy/requests/decision", payload, headers)
+            response = connection.getresponse()
+            body = json.loads(response.read())
+            connection.close()
+            assert response.status == 200
+            assert body["status"] == "رُفض"
+            assert folder_policy.authorize(rejected_file, "read") is None
+            assert any('"status": "رُفض"' in event for event in events)
+            assert events and "تم المنح" in events[0] and "exact file result" in events[0]
+
+            assert folder_policy.authorize(target, "read") is None
+            second = tools_files.read_text_file(str(target))
+            assert second["awaiting_approval"] is True
+            assert second["request_id"] != first["request_id"]
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            payload = json.dumps({"request_id": second["request_id"], "decision": "add_folder"})
+            connection.request("POST", "/api/folder-policy/requests/decision", payload, headers)
+            response = connection.getresponse()
+            body = json.loads(response.read())
+            connection.close()
+            assert response.status == 200
+            assert body["status"] == "تم المنح"
+            assert body["result_ok"] is True
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        assert folder_policy.authorize(target, "read") is not None
+        assert tools_files.read_text_file(str(target))["content"] == "exact file result"
+
+
+def test_ungranted_read_reject_notifies_model_without_reading(monkeypatch):
+    import folder_policy
+    import proactive_engine
+
+    with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+        root = Path(temp)
+        local = root / "local"
+        target = root / "private.txt"
+        target.write_text("must stay unread", encoding="utf-8")
+        monkeypatch.setenv("LOCALAPPDATA", str(local))
+        monkeypatch.setattr(folder_policy, "policy_path", lambda: local / "JARVIS" / "folder-permissions.json")
+        monkeypatch.setattr(folder_policy, "_known_folder_path", lambda _name: None)
+        monkeypatch.setattr(folder_policy, "_PENDING_REQUESTS", {})
+        events = []
+        monkeypatch.setattr(proactive_engine, "enqueue_suggestion", events.append)
+        result = tools_files.read_text_file(str(target))
+        request = folder_policy.take_access_request(result["request_id"])
+        assert request is not None
+        folder_policy.queue_access_result("رُفض", request, {"ok": False, "error": "رُفض طلب الوصول."})
+        assert "رُفض" in events[0]
+        assert folder_policy.authorize(target, "read") is None
+
+
+def test_permanent_folder_exceptions_cannot_be_granted(monkeypatch):
+    import folder_policy
+    with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+        root = Path(temp)
+        monkeypatch.setenv("LOCALAPPDATA", str(root / "local"))
+        monkeypatch.setattr(folder_policy, "policy_path", lambda: root / "local" / "JARVIS" / "folder-permissions.json")
+        protected = [root / ".env", root / "work", root / "AppData" / "Local" / "Google" / "Chrome" / "User Data"]
+        for path in protected:
+            path.mkdir(parents=True, exist_ok=True)
+            with pytest.raises(ValueError, match="permanently protected|permanently"):
+                folder_policy.add_grant(str(path), "full")

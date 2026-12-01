@@ -34,12 +34,61 @@ def _approved_roots() -> list[Path]:
     return [Path(grant["path"]).resolve() for grant in folder_policy.list_grants()]
 
 
+def _ungranted_target(value: str | None) -> Path:
+    candidate = Path(os.path.expandvars(str(value or ".").strip())).expanduser()
+    aliases = {"desktop": "desktop", "documents": "documents", "downloads": "downloads"}
+    if not candidate.is_absolute():
+        parts = candidate.parts
+        if parts and parts[0].casefold() in aliases:
+            known = folder_policy._known_folder_path(aliases[parts[0].casefold()])
+            base = known or (get_desktop_path() if parts[0].casefold() == "desktop" else Path.home() / parts[0].title())
+            candidate = base / Path(*parts[1:])
+        elif parts and parts[0].casefold() == "workspace":
+            candidate = folder_policy._base() / "workspace" / Path(*parts[1:])
+        else:
+            candidate = get_desktop_path() / candidate
+    return candidate.resolve()
+
+
+def _ungranted_result(path: str | Path, operation: str, tool: str, arguments: dict[str, Any], *, field: str = "path") -> dict[str, Any]:
+    target = Path(path).resolve()
+    if folder_policy._protected(target):
+        return {"ok": False, "error": f"المسار {target} محمي دائماً ولا يمكن منحه."}
+    request = folder_policy.create_access_request(target, operation, tool, {**arguments, "_folder_requested_field": field})
+    message = f"المسار {target} غير ممنوح. يمكن للمستخدم إضافته من لوحة الصلاحيات."
+    if request is None:
+        return {"ok": False, "error": message}
+    return {"ok": False, "awaiting_approval": True, "request_id": request["request_id"], "error": message}
+
+
+def execute_folder_access_request(request: dict[str, Any]) -> dict[str, Any]:
+    """Execute one stored file operation inside a thread-local one-time grant."""
+    tool = request.get("tool")
+    arguments = dict(request.get("arguments") or {})
+    field = arguments.pop("_folder_requested_field", "path")
+    arguments[field] = str(request["path"])
+    with folder_policy.temporary_access(request["path"], str(request["level"])):
+        if tool == "read_text_file":
+            return read_text_file(str(arguments.get("path", request["path"])))
+        if tool == "list_files":
+            return list_files(str(arguments.get("path", request["path"])), str(arguments.get("pattern", "*")))
+        if tool == "search_files":
+            return search_files(str(arguments.get("query", "")), str(arguments.get("path", request["path"])))
+        if tool == "manage_file":
+            return manage_file(str(arguments.get("operation", "")), str(arguments.get("path", request["path"])), str(arguments.get("destination", "")), str(arguments.get("content", "")))
+        if tool == "open_file":
+            return open_file(str(arguments.get("path", request["path"])))
+        if tool == "prepare_attachment":
+            return prepare_attachment(str(arguments.get("path", request["path"])))
+    return {"ok": False, "error": "Unsupported pending file access operation."}
+
+
 def _resolve_approved_path(value: str | None, *, must_be_file: bool = False, permission: str = "read") -> Path | None:
     requested = (value or ".").strip()
     candidate = Path(os.path.expandvars(requested)).expanduser()
     known = {"desktop", "downloads", "documents", "pictures", "videos", "music"}
     if not candidate.is_absolute() and candidate.parts and candidate.parts[0].casefold() in known:
-        folder = get_desktop_path() if candidate.parts[0].casefold() == "desktop" else Path.home() / candidate.parts[0].title()
+        folder = folder_policy._known_folder_path(candidate.parts[0].casefold()) or (get_desktop_path() if candidate.parts[0].casefold() == "desktop" else Path.home() / candidate.parts[0].title())
         candidate = folder / Path(*candidate.parts[1:])
     candidates = [candidate] if candidate.is_absolute() else [root / candidate for root in _approved_roots()]
     if not candidate.is_absolute() and not candidates:
@@ -67,7 +116,7 @@ def _resolve_mutation_target(value: str, *, default_to_desktop: bool = True, per
         parts = candidate.parts
         known = {"desktop", "downloads", "documents", "pictures", "videos", "music"}
         if parts and parts[0].casefold() in known:
-            folder = get_desktop_path() if parts[0].casefold() == "desktop" else Path.home() / parts[0].title()
+            folder = folder_policy._known_folder_path(parts[0].casefold()) or (get_desktop_path() if parts[0].casefold() == "desktop" else Path.home() / parts[0].title())
             candidate = folder / Path(*parts[1:])
         elif default_to_desktop:
             candidate = get_desktop_path() / candidate
@@ -199,7 +248,7 @@ def remove_memory(key: str, kind: str = "fact") -> dict[str, Any]:
 def list_files(path: str = ".", pattern: str = "*") -> dict[str, Any]:
     directory = _resolve_approved_path(path)
     if directory is None or not directory.is_dir():
-        return {"ok": False, "error": "Path is unavailable or outside approved folders."}
+        return _ungranted_result(_ungranted_target(path), "read", "list_files", {"path": path, "pattern": pattern})
 
     selected = []
     started = time.monotonic()
@@ -245,7 +294,7 @@ def list_files(path: str = ".", pattern: str = "*") -> dict[str, Any]:
 def search_files(query: str, path: str = ".") -> dict[str, Any]:
     directory = _resolve_approved_path(path)
     if directory is None or not directory.is_dir():
-        return {"ok": False, "error": "Path is unavailable or outside approved folders."}
+        return _ungranted_result(_ungranted_target(path), "read", "search_files", {"query": query, "path": path})
 
     try:
         pattern = re.compile(query, re.IGNORECASE)
@@ -269,8 +318,10 @@ def search_files(query: str, path: str = ".") -> dict[str, Any]:
 
 def read_text_file(path: str) -> dict[str, Any]:
     file_path = _resolve_approved_path(path, must_be_file=True)
-    if file_path is None or not _safe_text_file(file_path):
-        return {"ok": False, "error": "File is unavailable, too large, binary, secret, or outside approved folders."}
+    if file_path is None:
+        return _ungranted_result(_ungranted_target(path), "read", "read_text_file", {"path": path})
+    if not _safe_text_file(file_path):
+        return {"ok": False, "error": "File is unavailable, too large, binary, secret, or permanently protected."}
     try:
         content = file_path.read_text(encoding="utf-8", errors="replace")
         return {"ok": True, "path": str(file_path), "content": content[:20_000], "truncated": len(content) > 20_000}
@@ -280,8 +331,10 @@ def read_text_file(path: str) -> dict[str, Any]:
 
 def open_file(path: str) -> dict[str, Any]:
     file_path = _resolve_approved_path(path, must_be_file=True)
-    if file_path is None or file_path.name.lower() in EXCLUDED_FILENAMES:
-        return {"ok": False, "error": "File is unavailable, secret, or outside approved personal folders."}
+    if file_path is None:
+        return _ungranted_result(_ungranted_target(path), "read", "open_file", {"path": path})
+    if file_path.name.lower() in EXCLUDED_FILENAMES:
+        return {"ok": False, "error": "File is permanently protected."}
     try:
         os.startfile(str(file_path))  # type: ignore[attr-defined]
         return {"ok": True, "message": f"Opened {file_path.name}.", "path": str(file_path)}
@@ -291,8 +344,10 @@ def open_file(path: str) -> dict[str, Any]:
 
 def prepare_attachment(path: str) -> dict[str, Any]:
     file_path = _resolve_approved_path(path, must_be_file=True)
-    if file_path is None or file_path.name.lower() in EXCLUDED_FILENAMES:
-        return {"ok": False, "error": "File is unavailable, secret, or outside approved personal folders."}
+    if file_path is None:
+        return _ungranted_result(_ungranted_target(path), "read", "prepare_attachment", {"path": path})
+    if file_path.name.lower() in EXCLUDED_FILENAMES:
+        return {"ok": False, "error": "File is permanently protected."}
     try:
         return {
             "ok": True,
@@ -326,10 +381,19 @@ def manage_file(operation: str, path: str, destination: str = "", content: str =
         if target is not None:
             target = folder_policy.authorize(target, "write")
         if source is None or target is None:
-            return {"ok": False, "error": "Could not resolve the source and destination inside an approved personal folder. Use exact paths; a new relative destination defaults to Desktop."}
+            if source is None:
+                denied_path = _ungranted_target(path)
+                requested_field = "path"
+                requested_level = "full" if op == "move" else "read"
+            else:
+                denied_path = _ungranted_target(destination)
+                requested_field = "destination"
+                requested_level = "write"
+            return _ungranted_result(denied_path, requested_level, "manage_file", {"operation": op, "path": path, "destination": destination, "content": content}, field=requested_field)
 
     if source is None:
-        return {"ok": False, "error": "This folder has no permission for the requested file operation. Add it in the local panel with the required access level, or use an already granted folder."}
+        operation_level = "full" if op == "delete" else "write"
+        return _ungranted_result(_ungranted_target(path), operation_level, "manage_file", {"operation": op, "path": path, "destination": destination, "content": content})
 
     try:
         if op == "create_folder":
