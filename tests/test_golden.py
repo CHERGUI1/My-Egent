@@ -597,6 +597,33 @@ def test_folder_access_request_survives_module_restart_and_is_announced(monkeypa
         assert folder_policy.list_access_requests() == []
 
 
+def test_ungranted_write_allow_once_creates_file_once(monkeypatch):
+    import folder_policy
+    import tools_files
+
+    with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+        root = Path(temp)
+        local = root / "local-policy"
+        folder = root / "Desktop"
+        folder.mkdir()
+        target = folder / "created-once.txt"
+        monkeypatch.setenv("LOCALAPPDATA", str(local))
+        monkeypatch.setattr(folder_policy, "policy_path", lambda: local / "JARVIS" / "folder-permissions.json")
+        monkeypatch.setattr(folder_policy, "_known_folder_path", lambda _name: None)
+        monkeypatch.setattr(folder_policy, "_PENDING_REQUESTS", {})
+
+        pending = tools_files.manage_file("write_text", str(target), content="done\n")
+        assert pending["awaiting_approval"] is True
+        request = folder_policy.take_access_request(pending["request_id"])
+        assert request is not None
+        result = tools_files.execute_folder_access_request(request)
+
+        assert result["ok"] is True
+        assert target.read_text(encoding="utf-8") == "done\n"
+        assert folder_policy.authorize(target, "write") is None
+        assert folder_policy.list_access_requests() == []
+
+
 def test_models_and_generated_code_cannot_edit_folder_policy():
     import smart_runtime
     names = {declaration["name"] for group in tools.TOOL_DECLARATIONS for declaration in group.get("function_declarations", [])}

@@ -324,7 +324,13 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                         result = execute_folder_access_request(request)
                         status = "تم المنح"
                     folder_policy.queue_access_result(status, request, result)
-                    self._respond(HTTPStatus.OK, {"ok": True, "status": status, "result_ok": bool(result.get("ok"))})
+                    self._respond(HTTPStatus.OK, {
+                        "ok": True,
+                        "status": status,
+                        "result_ok": bool(result.get("ok")),
+                        "result_message": str(result.get("error") or result.get("message") or "")[:300],
+                        "awaiting_approval": bool(result.get("awaiting_approval")),
+                    })
                 else:
                     removed = folder_policy.remove_grant(str(body.get("path", "")))
                     self._respond(HTTPStatus.OK, {"ok": True, "removed": removed, "grants": folder_policy.list_grants(include_expired=True)})
