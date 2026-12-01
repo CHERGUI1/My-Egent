@@ -639,3 +639,84 @@ def test_models_and_generated_code_cannot_edit_folder_policy():
     allowed, reason = smart_runtime.validate_code_ast("import folder_policy")
     assert allowed is False
     assert "not in approved whitelist" in reason
+
+
+def test_sandbox_reads_file_under_read_grant(monkeypatch, tmp_path):
+    import smart_runtime
+    allowed = tmp_path / "read-only"
+    allowed.mkdir()
+    sample = allowed / "sample.txt"
+    sample.write_text("readable", encoding="utf-8")
+    monkeypatch.setattr(smart_runtime, "_folder_permission_snapshot", lambda: [{"path": str(allowed), "level": "read"}])
+    result = smart_runtime.run_task(
+        "read granted file",
+        f"from pathlib import Path\nprint(Path({str(sample)!r}).read_text(encoding='utf-8'))",
+    )
+    assert result["ok"] is True
+    assert result["stdout"] == "readable"
+
+
+def test_sandbox_rejects_write_under_read_grant_with_clear_guidance(monkeypatch, tmp_path):
+    import smart_runtime
+    allowed = tmp_path / "read-only"
+    allowed.mkdir()
+    sample = allowed / "new.txt"
+    monkeypatch.setattr(smart_runtime, "_folder_permission_snapshot", lambda: [{"path": str(allowed), "level": "read"}])
+    result = smart_runtime.run_task(
+        "write denied file",
+        f"from pathlib import Path\nPath({str(sample)!r}).write_text('no', encoding='utf-8')",
+    )
+    assert result["ok"] is False
+    assert "غير ممنوح للكتابة" in result["error"]
+    assert "عمليات ملفات المستخدم تتم بـ manage_file وread_text_file وlist_files" in result["error"]
+    assert sample.exists() is False
+
+
+def test_sandbox_write_grant_creates_backup(monkeypatch, tmp_path):
+    import smart_runtime
+    allowed = tmp_path / "read-write"
+    allowed.mkdir()
+    sample = allowed / "existing.txt"
+    sample.write_text("before", encoding="utf-8")
+    monkeypatch.setattr(smart_runtime, "_folder_permission_snapshot", lambda: [{"path": str(allowed), "level": "read_write"}])
+    result = smart_runtime.run_task(
+        "write granted file",
+        f"from pathlib import Path\nPath({str(sample)!r}).write_text('after', encoding='utf-8')",
+    )
+    assert result["ok"] is True
+    assert sample.read_text(encoding="utf-8") == "after"
+    backup_dir = Path(result["output_files"][0]).parent
+    backups = list(backup_dir.glob("*-existing.txt"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == "before"
+
+
+def test_sandbox_denies_parent_escape_and_protected_work(monkeypatch, tmp_path):
+    import smart_runtime
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    work_target = Path(__file__).resolve().parents[1] / "work" / "do-not-read.txt"
+    monkeypatch.setattr(smart_runtime, "_folder_permission_snapshot", lambda: [{"path": str(allowed), "level": "full"}, {"path": str(Path(__file__).resolve().parents[1]), "level": "full"}])
+    escape = smart_runtime.run_task(
+        "read traversal",
+        f"from pathlib import Path\nprint(Path({str(allowed / '..' / 'outside.txt')!r}).read_text())",
+    )
+    protected = smart_runtime.run_task(
+        "read protected work",
+        f"from pathlib import Path\nprint(Path({str(work_target)!r}).read_text())",
+    )
+    assert escape["ok"] is False
+    assert "غير ممنوح للقراءة" in escape["error"]
+    assert protected["ok"] is False
+    assert "غير ممنوح للقراءة" in protected["error"]
+
+
+def test_sandbox_allows_os_path_and_converts_path_enumeration_to_file_tool_guidance():
+    import smart_runtime
+    allowed, _ = smart_runtime.validate_code_ast("import os\nimport pathlib\nprint(os.path.basename('a/b'))")
+    assert allowed is True
+    allowed, reason = smart_runtime.validate_code_ast("import os\nos.listdir('C:/')")
+    assert allowed is False
+    assert "عمليات ملفات المستخدم تتم بـ manage_file وread_text_file وlist_files" in reason
