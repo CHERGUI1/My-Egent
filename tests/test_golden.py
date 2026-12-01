@@ -729,6 +729,145 @@ def test_folder_access_request_survives_module_restart_and_is_announced(monkeypa
         assert folder_policy.list_access_requests() == []
 
 
+def _make_pending_folder_read(monkeypatch, request_fixture, *, target_name="race.txt"):
+    import folder_policy
+
+    temporary = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
+    request_fixture.addfinalizer(temporary.cleanup)
+    root = Path(temporary.name)
+    local = root / "local-policy"
+    target = root / target_name
+    target.write_text("ready result", encoding="utf-8")
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setattr(folder_policy, "policy_path", lambda: local / "JARVIS" / "folder-permissions.json")
+    monkeypatch.setattr(folder_policy, "_known_folder_path", lambda _name: None)
+    monkeypatch.setattr(folder_policy, "_PENDING_REQUESTS", {})
+    request = folder_policy.create_access_request(
+        target,
+        "read",
+        "read_text_file",
+        {"path": str(target), "_folder_requested_field": "path"},
+    )
+    assert request is not None
+    return folder_policy, target, request
+
+
+def _poll_folder_decision_until_processed(folder_policy, request_id, output, started=None):
+    if started is not None:
+        started.set()
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        ready = dict(folder_policy.list_decided_access_request_ids())
+        if request_id in ready:
+            output.append(tools.resolve_decision(request_id, ready[request_id], execute=True))
+            return
+        time.sleep(0.02)
+    output.append(None)
+
+
+def test_folder_decision_saved_before_worker_starts_is_processed(monkeypatch, request):
+    import folder_policy
+    import proactive_engine
+
+    folder_policy, target, pending = _make_pending_folder_read(monkeypatch, request)
+    events = []
+    monkeypatch.setattr(proactive_engine, "enqueue_suggestion", lambda message: events.append(message) or True)
+    assert folder_policy.record_access_decision(pending["request_id"], "allow_once")
+    stored = folder_policy._read_pending()[pending["request_id"]]
+    assert stored["state"] == "approved"
+
+    processed = []
+    worker = threading.Thread(target=_poll_folder_decision_until_processed, args=(folder_policy, pending["request_id"], processed))
+    worker.start()
+    worker.join(timeout=4)
+
+    assert processed and processed[0]["result"]["content"] == "ready result"
+    assert folder_policy._read_pending()[pending["request_id"]]["state"] == "executed"
+    assert sum(message.startswith("[PENDING_RESULT ") for message in events) == 1
+    assert target.read_text(encoding="utf-8") == "ready result"
+
+
+def test_folder_decision_after_worker_starts_is_processed(monkeypatch, request):
+    import folder_policy
+    import proactive_engine
+
+    folder_policy, _target, pending = _make_pending_folder_read(monkeypatch, request)
+    events = []
+    monkeypatch.setattr(proactive_engine, "enqueue_suggestion", lambda message: events.append(message) or True)
+    processed = []
+    started = threading.Event()
+    worker = threading.Thread(target=_poll_folder_decision_until_processed, args=(folder_policy, pending["request_id"], processed, started))
+    worker.start()
+    assert started.wait(timeout=1)
+    assert folder_policy.record_access_decision(pending["request_id"], "allow_once")
+    worker.join(timeout=4)
+
+    assert processed and processed[0]["result"]["content"] == "ready result"
+    assert folder_policy._read_pending()[pending["request_id"]]["state"] == "executed"
+    assert sum(message.startswith("[PENDING_RESULT ") for message in events) == 1
+
+
+def test_folder_rejection_is_persisted_and_result_is_queued(monkeypatch, request):
+    import folder_policy
+    import proactive_engine
+
+    folder_policy, _target, pending = _make_pending_folder_read(monkeypatch, request)
+    events = []
+    monkeypatch.setattr(proactive_engine, "enqueue_suggestion", lambda message: events.append(message) or True)
+    assert folder_policy.record_access_decision(pending["request_id"], "reject")
+    assert folder_policy._read_pending()[pending["request_id"]]["state"] == "rejected"
+
+    processed = folder_policy.process_access_decision(pending["request_id"])
+    assert processed["state"] == "rejected"
+    assert any(message.startswith("[PENDING_RESULT ") and '"status": "رُفض"' in message for message in events)
+    assert folder_policy._read_pending()[pending["request_id"]]["state"] == "rejected"
+
+
+def test_duplicate_folder_request_reuses_active_card_and_emits_one_notice(monkeypatch, request):
+    import folder_policy
+    import proactive_engine
+
+    events = []
+    persisted_before_notice = []
+
+    def capture_notice(message):
+        import json
+        request_id = json.loads(message[len("[PENDING_DECISION "):-1])["request_id"]
+        persisted_before_notice.append(request_id in folder_policy._read_pending())
+        events.append(message)
+        return True
+
+    monkeypatch.setattr(proactive_engine, "enqueue_suggestion", capture_notice)
+    folder_policy, target, first = _make_pending_folder_read(monkeypatch, request)
+    repeated = folder_policy.create_access_request(
+        target,
+        "read",
+        "search_files",
+        {"path": str(target), "query": "same file", "_folder_requested_field": "path"},
+    )
+
+    assert repeated["request_id"] == first["request_id"]
+    assert len(folder_policy.list_access_requests()) == 1
+    assert sum(message.startswith("[PENDING_DECISION ") for message in events) == 1
+    assert persisted_before_notice == [True]
+
+
+def test_folder_decision_is_consumed_once(monkeypatch, request):
+    import folder_policy
+    import proactive_engine
+
+    folder_policy, _target, pending = _make_pending_folder_read(monkeypatch, request)
+    events = []
+    monkeypatch.setattr(proactive_engine, "enqueue_suggestion", lambda message: events.append(message) or True)
+    assert folder_policy.record_access_decision(pending["request_id"], "allow_once")
+    first = folder_policy.process_access_decision(pending["request_id"])
+    second = folder_policy.process_access_decision(pending["request_id"])
+
+    assert first and first["result"]["content"] == "ready result"
+    assert second is None
+    assert sum(message.startswith("[PENDING_RESULT ") for message in events) == 1
+
+
 def test_ungranted_write_allow_once_creates_file_once(monkeypatch):
     import folder_policy
     import tools_files

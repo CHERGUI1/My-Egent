@@ -971,7 +971,7 @@ async def watch_pending_decisions() -> None:
             ready = tools.list_resolved_decision_ids()
             ready.extend((request_id, decision != "reject") for request_id, decision in folder_policy.list_decided_access_request_ids())
             if not ready:
-                await asyncio.sleep(0.4)
+                await asyncio.sleep(1.0)
                 continue
             for request_id, approve in ready:
                 processed = await asyncio.to_thread(tools.resolve_decision, request_id, approve, execute=True)

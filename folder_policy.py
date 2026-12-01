@@ -399,20 +399,27 @@ def create_access_request(path: str | Path, operation: str, tool: str, arguments
         "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "expires_at": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=5)).isoformat(),
     }
+    saved_record: dict[str, Any] | None = None
     with _pending_store_lock():
         requests = _read_pending()
         for existing in requests.values():
-            if existing.get("state", "pending") in {"pending", "decided", "processing"} and existing.get("path") == record["path"] and existing.get("operation") == operation and existing.get("tool") == tool and existing.get("arguments") == record["arguments"]:
+            active_state = existing.get("state", "pending") in {"pending", "approved", "decided", "processing"}
+            not_expired = dt.datetime.fromisoformat(existing.get("expires_at", "1970-01-01T00:00:00+00:00")) > dt.datetime.now(dt.timezone.utc)
+            if active_state and not_expired and existing.get("path") == record["path"] and existing.get("operation") == operation:
                 return {key: existing[key] for key in ("request_id", "path", "operation", "level", "expires_at")}
         requests[request_id] = record
         _write_pending(requests)
+        # Read the atomically replaced file back before publishing an event.
+        saved_record = _read_pending().get(request_id)
         _PENDING_REQUESTS.clear()
         _PENDING_REQUESTS.update(requests)
-    _record_access_event(record, "requested")
-    public = {key: record[key] for key in ("request_id", "path", "operation", "level", "expires_at")}
+    if saved_record is None:
+        return None
+    _record_access_event(saved_record, "requested")
+    public = {key: saved_record[key] for key in ("request_id", "path", "operation", "level", "expires_at")}
     try:
         from proactive_engine import enqueue_suggestion
-        enqueue_suggestion("[PENDING_DECISION " + json.dumps({**public, "original_task": record["original_task"]}, ensure_ascii=False) + "]")
+        enqueue_suggestion("[PENDING_DECISION " + json.dumps({**public, "original_task": saved_record["original_task"]}, ensure_ascii=False) + "]")
     except Exception:
         pass
     return public
@@ -445,8 +452,42 @@ def list_decided_access_request_ids() -> list[tuple[str, str]]:
     return [
         (request_id, str(item.get("decision", "")))
         for request_id, item in requests.items()
-        if item.get("state") == "decided" and item.get("decision") in {"allow_once", "add_folder", "reject"}
+        if item.get("state") in {"approved", "rejected", "executed", "decided", "processing"}
+        and item.get("decision") in {"allow_once", "add_folder", "reject"}
+        and not item.get("result_queued", False)
+        and not _worker_claim_is_live(item)
     ]
+
+
+def _worker_claim_is_live(item: dict[str, Any]) -> bool:
+    """Keep a live worker's claim exclusive, but allow another process to recover it."""
+    try:
+        pid = int(item.get("claimed_by_pid", 0))
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            kernel32 = ctypes.windll.kernel32
+            kernel32.OpenProcess.argtypes = (ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.DWORD)
+            kernel32.OpenProcess.restype = ctypes.wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = (ctypes.wintypes.HANDLE,)
+            kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return False
+            kernel32.CloseHandle(handle)
+            return True
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
 
 
 def take_access_request(request_id: str) -> dict[str, Any] | None:
@@ -498,16 +539,16 @@ def record_access_decision(request_id: str, decision: str) -> dict[str, Any] | N
             _PENDING_REQUESTS.clear()
             _PENDING_REQUESTS.update(requests)
             return None
-        record["state"] = "decided"
+        record["state"] = "rejected" if decision == "reject" else "approved"
         record["decision"] = decision
         record["decided_at"] = now.isoformat()
+        record["claimed_by_pid"] = None
         requests[clean_id] = record
         _write_pending(requests)
         _PENDING_REQUESTS.clear()
         _PENDING_REQUESTS.update(requests)
         decided = dict(record)
-    if decision in {"allow_once", "add_folder"}:
-        _record_access_event(decided, "approved")
+    _record_access_event(decided, "rejected" if decision == "reject" else "approved")
     return decided
 
 
@@ -522,7 +563,9 @@ def claim_access_decision(request_id: str | None = None) -> dict[str, Any] | Non
         for candidate_id, record in requests.items():
             if request_id is not None and candidate_id != str(request_id):
                 continue
-            if record.get("state") != "decided":
+            if record.get("state") not in {"approved", "rejected", "executed", "decided", "processing"}:
+                continue
+            if record.get("result_queued", False) or _worker_claim_is_live(record):
                 continue
             if dt.datetime.fromisoformat(record["expires_at"]) <= now:
                 record["state"] = "expired"
@@ -530,7 +573,6 @@ def claim_access_decision(request_id: str | None = None) -> dict[str, Any] | Non
                 expired = dict(record)
                 changed = True
                 continue
-            record["state"] = "processing"
             record["claimed_at"] = now.isoformat()
             record["claimed_by_pid"] = os.getpid()
             requests[candidate_id] = record
@@ -562,7 +604,7 @@ def _bounded_access_result(result: dict[str, Any]) -> dict[str, Any]:
 
 
 def complete_access_decision(request_id: str, terminal_state: str, result: dict[str, Any]) -> dict[str, Any] | None:
-    if terminal_state not in {"completed", "rejected", "failed"}:
+    if terminal_state not in {"executed", "completed", "rejected", "failed"}:
         raise ValueError("Invalid folder decision terminal state.")
     safe_result = {
         "ok": bool(result.get("ok")),
@@ -572,11 +614,13 @@ def complete_access_decision(request_id: str, terminal_state: str, result: dict[
     with _pending_store_lock():
         requests = _read_pending()
         record = requests.get(str(request_id or ""))
-        if not record or record.get("state") != "processing":
+        if not record or record.get("state") not in {"approved", "rejected", "executed", "decided", "processing"}:
             return None
-        record["state"] = terminal_state
+        if terminal_state != "rejected":
+            record["state"] = "executed"
         record["completed_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
         record["result"] = safe_result
+        record["claimed_by_pid"] = os.getpid()
         requests[str(request_id)] = record
         _write_pending(requests)
         _PENDING_REQUESTS.clear()
@@ -584,7 +628,7 @@ def complete_access_decision(request_id: str, terminal_state: str, result: dict[
         finalized = dict(record)
     if terminal_state == "rejected":
         decision_name = "rejected"
-    elif terminal_state == "completed":
+    elif terminal_state == "completed" or result.get("ok"):
         decision_name = "executed"
     else:
         decision_name = "execution_failed"
@@ -608,7 +652,11 @@ def process_claimed_access_decision(request: dict[str, Any] | None) -> dict[str,
     if request is None:
         return None
     decision = request.get("decision")
-    if decision == "reject":
+    if request.get("state") == "executed":
+        result = dict(request.get("result") or {"ok": False, "error": "Operation result is unavailable."})
+        terminal = "executed"
+        finalized = request
+    elif decision == "reject":
         result: dict[str, Any] = {"ok": False, "error": "رُفض طلب الوصول؛ لم يُنفَّذ الإجراء."}
         terminal = "rejected"
     else:
@@ -617,15 +665,38 @@ def process_claimed_access_decision(request: dict[str, Any] | None) -> dict[str,
                 add_grant(str(request["grant_path"]), str(request["level"]))
             from tools_files import execute_folder_access_request
             result = execute_folder_access_request(request)
-            terminal = "completed" if result.get("ok") else "failed"
+            terminal = "executed"
         except Exception as exc:
             result = {"ok": False, "error": str(exc)[:300]}
             terminal = "failed"
-    finalized = complete_access_decision(request["request_id"], terminal, result)
-    if finalized is None:
-        return None
-    queue_access_result("رُفض" if terminal == "rejected" else ("نُفِّذ" if terminal == "completed" else "فشل التنفيذ"), finalized, result)
-    return {"request": finalized, "decision": decision, "state": terminal, "result": _bounded_access_result(result)}
+    if request.get("state") != "executed":
+        finalized = complete_access_decision(request["request_id"], terminal, result)
+        if finalized is None:
+            return None
+    queue_status = "رُفض" if terminal == "rejected" else ("نُفِّذ" if result.get("ok") else "فشل التنفيذ")
+    queued = queue_access_result(queue_status, finalized, result)
+    if queued:
+        with _pending_store_lock():
+            requests = _read_pending()
+            current = requests.get(request["request_id"])
+            if current:
+                current["result_queued"] = True
+                requests[request["request_id"]] = current
+                _write_pending(requests)
+                finalized = dict(current)
+    else:
+        # A later poll may retry notification without repeating the operation.
+        with _pending_store_lock():
+            requests = _read_pending()
+            current = requests.get(request["request_id"])
+            if current:
+                current["result_queued"] = False
+                current["claimed_by_pid"] = None
+                requests[request["request_id"]] = current
+                _write_pending(requests)
+                finalized = dict(current)
+    response_state = "rejected" if terminal == "rejected" else ("completed" if result.get("ok") else "failed")
+    return {"request": finalized, "decision": decision, "state": response_state, "result": _bounded_access_result(result)}
 
 
 @contextmanager
@@ -641,7 +712,7 @@ def temporary_access(path: str | Path, level: str):
         _TEMPORARY_ACCESS.entries = entries
 
 
-def queue_access_result(status: str, request: dict[str, Any], result: dict[str, Any] | None = None) -> None:
+def queue_access_result(status: str, request: dict[str, Any], result: dict[str, Any] | None = None) -> bool:
     import json as json_module
     try:
         from proactive_engine import enqueue_suggestion
@@ -655,7 +726,8 @@ def queue_access_result(status: str, request: dict[str, Any], result: dict[str, 
             "original_task": request.get("original_task", ""),
             "result": _bounded_access_result(result or {}),
         }
-        enqueue_suggestion("[PENDING_RESULT " + json_module.dumps(payload, ensure_ascii=False) + "]")
+        queued = enqueue_suggestion("[PENDING_RESULT " + json_module.dumps(payload, ensure_ascii=False) + "]")
+        return queued is not False
     except Exception:
-        pass
+        return False
 
