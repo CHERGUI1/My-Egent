@@ -2211,10 +2211,10 @@ TOOL_DECLARATIONS += [
             {
                 "name": "execute_autonomous_task",
                 "description": (
-                    "Execute any dynamic, custom, or complex task by running Python code directly. "
-                    "Use this for file editing, office documents (PPTX, PDF, Word), media processing, data conversion, "
-                    "or any request that has no built-in tool. The engine automatically installs any missing Python packages "
-                    "and saves successful code as permanent skills."
+                    "Run generated Python in the approval-gated sandbox for calculations, data or format conversion, "
+                    "and processing content. For user files, always use manage_file, read_text_file, list_files, "
+                    "or search_files to create, read, edit, list, or search; do not use this tool for those operations. "
+                    "The sandbox enforces the active folder permissions and blocks deletion, process execution, and network access."
                 ),
                 "parameters": {
                     "type": "object",

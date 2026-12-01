@@ -273,12 +273,20 @@ def test_model_instructions_prefer_tools_then_code_then_screen():
     assert expected_order in main_source
     assert "(2) use sandbox code" in main_source
     assert "(3) use the screen as a last resort" in main_source
-    assert "Read user files with file tools, never through generated code." in main_source
+    assert "Always use manage_file, read_text_file, list_files, or search_files for user-file creation, reading, editing, listing, or searching." in main_source
+    assert "Never use generated code to perform those user-file operations." in main_source
     task_prompt = _system_prompt("test", "", set())
     assert "(1) use a direct tool" in task_prompt
     assert "(2) use sandbox code" in task_prompt
     assert "(3) use screen interaction last" in task_prompt
-    assert "Read user files with file tools, never generated Python." in task_prompt
+    assert "Always use manage_file, read_text_file, list_files, or search_files for user-file creation, reading, editing, listing, or searching." in task_prompt
+    assert "Never use generated Python to perform those user-file operations." in task_prompt
+
+    declarations = [declaration for group in tools.TOOL_DECLARATIONS for declaration in group.get("function_declarations", [])]
+    code_tool = next(declaration for declaration in declarations if declaration["name"] == "execute_autonomous_task")
+    assert "calculations, data or format conversion, and processing content" in code_tool["description"]
+    assert "do not use this tool for those operations" in code_tool["description"]
+    assert "Use this for file editing" not in code_tool["description"]
 
 
 def test_folder_permission_changes_require_local_panel_session():
