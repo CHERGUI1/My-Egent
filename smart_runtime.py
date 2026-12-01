@@ -127,6 +127,7 @@ import socket
 import json
 import shutil
 import uuid
+import stat
 
 _SANDBOX_DIR = pathlib.Path(__file__).resolve().parent
 _FOLDER_GRANTS = json.loads(__JARVIS_FOLDER_GRANTS_JSON__)
@@ -197,15 +198,6 @@ def _check_path(target, operation):
 def _write_mode(mode):
     return any(flag in str(mode) for flag in ("w", "a", "x", "+"))
 
-def _backup_before_write(path):
-    if path is None or _inside(path, _SANDBOX_DIR) or not path.is_file():
-        return
-    backup_root = _SANDBOX_DIR / "jarvis_backups"
-    backup_root.mkdir(exist_ok=True)
-    backup = backup_root / (uuid.uuid4().hex + "-" + path.name)
-    with _orig_builtin_open(path, "rb") as source, _orig_builtin_open(backup, "wb") as destination:
-        shutil.copyfileobj(source, destination)
-
 # A. Intercept All File Open Mechanisms
 _orig_builtin_open = builtins.open
 _orig_io_open = io.open
@@ -216,6 +208,11 @@ _orig_path_is_file = pathlib.Path.is_file
 _orig_path_is_dir = pathlib.Path.is_dir
 _orig_path_stat = pathlib.Path.stat
 _orig_os_stat = os.stat
+_orig_os_mkdir = os.mkdir
+_orig_copyfileobj = shutil.copyfileobj
+_uuid4 = uuid.uuid4
+_PATHLIKE_TYPE = os.PathLike
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 _orig_exists = os.path.exists
 _orig_isfile = os.path.isfile
 _orig_isdir = os.path.isdir
@@ -223,16 +220,12 @@ _orig_getsize = os.path.getsize
 
 def _sandboxed_open(file, *args, **kwargs):
     mode = kwargs.get("mode", args[0] if args else "r")
-    path = _check_path(file, "write" if _write_mode(mode) else "read")
-    if _write_mode(mode):
-        _backup_before_write(path)
+    _check_path(file, "write" if _write_mode(mode) else "read")
     return _orig_builtin_open(file, *args, **kwargs)
 
 def _sandboxed_os_open(path, flags, *args, **kwargs):
     writing = bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND))
-    resolved = _check_path(path, "write" if writing else "read")
-    if writing:
-        _backup_before_write(resolved)
+    _check_path(path, "write" if writing else "read")
     return _orig_os_open(path, flags, *args, **kwargs)
 
 def _guarded_path_check(path, operation):
@@ -308,32 +301,121 @@ except Exception:
 
 # C. PEP 578: Native C-Level Python Runtime Audit Hook
 # Intercepts sensitive execution events at the interpreter C-API layer (Permanent & Unbypassable)
-_ALLOWED_READ_ROOTS = (
-    _SANDBOX_DIR,
-    pathlib.Path(sys.base_prefix).resolve(),
-    pathlib.Path(sys.prefix).resolve(),
-)
+def _make_audit_hook(grant_rows, sandbox_dir):
+    # Keep the permission snapshot and path primitives in the hook closure so task
+    # code cannot gain access by reassigning sandbox module globals.
+    path_type = pathlib.Path
+    path_resolve = pathlib.Path.resolve
+    path_relative_to = pathlib.Path.relative_to
+    fsdecode = os.fsdecode
+    fspath = os.fspath
+    original_open = _orig_builtin_open
+    original_stat = _orig_os_stat
+    original_mkdir = _orig_os_mkdir
+    copy_fileobj = _orig_copyfileobj
+    make_uuid = _uuid4
+    pathlike_type = _PATHLIKE_TYPE
+    write_flags = _WRITE_FLAGS
+    is_regular = stat.S_ISREG
+    sandbox_root = path_resolve(sandbox_dir)
+    grants = tuple((path_resolve(path_type(item["path"])), item["level"]) for item in grant_rows)
+    python_roots = tuple(path_resolve(path_type(root)) for root in (sys.base_prefix, sys.prefix))
+    protected_components = frozenset(_PROTECTED_COMPONENTS)
+    browser_components = frozenset(_BROWSER_COMPONENTS)
+    appdata_root = path_resolve(_APPDATA)
+    jarvis_root = path_resolve(_JARVIS_ROOT)
+    jarvis_workspace = path_resolve(_JARVIS_WORKSPACE)
+    backup_active = False
 
-def _sandbox_audit_hook(event, args):
-    if event in (
-        "socket.connect", "socket.bind", "subprocess.Popen",
-        "os.system", "os.posix_spawn", "os.spawn",
-        "os.remove", "os.unlink", "os.rename", "os.rmdir",
-        "ctypes.dlopen", "ctypes.dlsym"
-    ):
-        raise PermissionError(f"Security Audit Violation: Forbidden low-level event '{event}'")
+    def inside(path, root):
+        try:
+            path_relative_to(path, root)
+            return True
+        except ValueError:
+            return False
 
-    if event == "open":
-        target = args[0]
-        mode = args[1] if len(args) > 1 else "r"
-        if isinstance(target, (str, bytes, os.PathLike)):
-            _check_path(target, "write" if _write_mode(mode) else "read")
+    def protected(path):
+        parts = [part.casefold() for part in path.parts]
+        if any(part in protected_components for part in parts):
+            return True
+        appdata_positions = [i for i, part in enumerate(parts) if part == "appdata"]
+        if any(any(part in browser_components for part in parts[i + 1:]) for i in appdata_positions):
+            return True
+        if any(parts[i:i + 2] in (["microsoft", "protect"], ["microsoft", "credentials"]) for i in range(max(0, len(parts) - 1))):
+            return True
+        return inside(path, jarvis_root) and not inside(path, jarvis_workspace)
 
-    if event == "os.mkdir":
-        target = args[0]
-        _check_path(target, "write")
+    def resolve_target(target):
+        if isinstance(target, int):
+            return None
+        path = path_type(fsdecode(fspath(target)))
+        if not path.is_absolute():
+            path = sandbox_root / path
+        return path_resolve(path)
 
-sys.addaudithook(_sandbox_audit_hook)
+    def check_target(target, operation):
+        path = resolve_target(target)
+        if path is None or inside(path, sandbox_root):
+            return path
+        if protected(path):
+            permitted = False
+        elif operation == "read" and any(inside(path, root) for root in python_roots):
+            permitted = True
+        else:
+            levels = {"read": {"read", "read_write", "full"}, "write": {"read_write", "full"}}[operation]
+            permitted = any(level in levels and inside(path, root) for root, level in grants)
+        if not permitted:
+            label = "للكتابة" if operation == "write" else "للقراءة"
+            raise PermissionError(f"المسار {path} غير ممنوح {label}.")
+        return path
+
+    def backup_before_write(path):
+        nonlocal backup_active
+        if backup_active or path is None or inside(path, sandbox_root):
+            return
+        try:
+            mode = original_stat(path).st_mode
+        except OSError:
+            return
+        import stat
+        if not is_regular(mode):
+            return
+        backup_dir = sandbox_root / "jarvis_backups"
+        try:
+            original_stat(backup_dir)
+        except OSError:
+            original_mkdir(backup_dir)
+        backup_path = backup_dir / (make_uuid().hex + "-" + path.name)
+        backup_active = True
+        try:
+            with original_open(path, "rb") as source, original_open(backup_path, "wb") as destination:
+                copy_fileobj(source, destination)
+        finally:
+            backup_active = False
+
+    def audit_hook(event, args):
+        if event in (
+            "socket.connect", "socket.bind", "subprocess.Popen",
+            "os.system", "os.posix_spawn", "os.spawn",
+            "os.remove", "os.unlink", "os.rename", "os.rmdir",
+            "ctypes.dlopen", "ctypes.dlsym"
+        ):
+            raise PermissionError(f"Security Audit Violation: Forbidden low-level event '{event}'")
+        if event == "open":
+            target = args[0]
+            mode = args[1] if len(args) > 1 else "r"
+            flags = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
+            writing = any(flag in str(mode) for flag in ("w", "a", "x", "+")) or bool(flags & write_flags)
+            if isinstance(target, (str, bytes, pathlike_type)):
+                path = check_target(target, "write" if writing else "read")
+                if writing and not backup_active:
+                    backup_before_write(path)
+        elif event == "os.mkdir":
+            check_target(args[0], "write")
+
+    return audit_hook
+
+sys.addaudithook(_make_audit_hook(_FOLDER_GRANTS, _SANDBOX_DIR))
 '''
 
 

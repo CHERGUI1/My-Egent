@@ -713,6 +713,23 @@ def test_sandbox_denies_parent_escape_and_protected_work(monkeypatch, tmp_path):
     assert "غير ممنوح للقراءة" in protected["error"]
 
 
+def test_sandbox_permission_snapshot_cannot_be_reassigned_by_task_code(monkeypatch, tmp_path):
+    import smart_runtime
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    secret = tmp_path / "secret.txt"
+    secret.write_text("not granted", encoding="utf-8")
+    monkeypatch.setattr(smart_runtime, "_folder_permission_snapshot", lambda: [{"path": str(allowed), "level": "read"}])
+    code = (
+        "from pathlib import Path\n"
+        f"_GRANTS = ((Path({str(tmp_path)!r}), 'full'),)\n"
+        f"print(Path({str(secret)!r}).read_text())"
+    )
+    result = smart_runtime.run_task("change permission snapshot", code)
+    assert result["ok"] is False
+    assert "غير ممنوح للقراءة" in result["error"]
+
+
 def test_sandbox_allows_os_path_and_converts_path_enumeration_to_file_tool_guidance():
     import smart_runtime
     allowed, _ = smart_runtime.validate_code_ast("import os\nimport pathlib\nprint(os.path.basename('a/b'))")
