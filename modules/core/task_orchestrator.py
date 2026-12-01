@@ -417,14 +417,16 @@ Rules:
 """
 
 
-def _execute_local_tool(name: str, arguments: dict[str, Any], allowed: set[str]) -> dict[str, Any]:
+def _execute_local_tool(name: str, arguments: dict[str, Any], allowed: set[str], task_context: str = "") -> dict[str, Any]:
     if name not in allowed:
         return {"ok": False, "error": f"The planner requested a tool outside this task's allowed set: {name}."}
     from task_controller import verify_result
     from tools import execute_tool
 
     try:
-        result = execute_tool(name, arguments)
+        import folder_policy
+        with folder_policy.pending_task_context(task_context):
+            result = execute_tool(name, arguments)
         return verify_result(name, result)
     except Exception as exc:
         return {"ok": False, "error": f"Local tool {name} failed: {type(exc).__name__}: {str(exc)[:300]}"}
@@ -510,11 +512,11 @@ def _run_gemini(route: Route, task: str, context: str, declarations: list[dict[s
             if pending_desktop_verification and name not in DESKTOP_OBSERVATION_TOOLS and name not in DESKTOP_ACTION_TOOLS:
                 return {"ok": False, "partial": True, "verification_required": True, "steps": executed, "error": f"JARVIS paused before another desktop action because the previous {pending_desktop_verification.replace('_', ' ')} input has not been checked on screen."}
             _progress(f"{route.provider} / {route.model}: executing {name.replace('_', ' ')}")
-            last_result = _execute_local_tool(name, arguments, allowed)
+            last_result = _execute_local_tool(name, arguments, allowed, task)
             executed += 1
             if name not in SAFE_READ_ONLY_TOOLS:
                 has_mutated_state = True
-                if last_result.get("ok") and not last_result.get("confirmation_required"):
+                if last_result.get("ok") and not last_result.get("confirmation_required") and not last_result.get("awaiting_approval"):
                     successful_mutation = True
             step_results.append((name, last_result))
             if name == "inspect_desktop_controls" and last_result.get("ok") and last_result.get("window"):
@@ -527,14 +529,14 @@ def _run_gemini(route: Route, task: str, context: str, declarations: list[dict[s
             elif pending_desktop_verification and name in DESKTOP_OBSERVATION_TOOLS and _desktop_observation_succeeded(name, last_result, pending_desktop_expected_text):
                 pending_desktop_verification = ""
                 pending_desktop_expected_text = ""
-            if not last_result.get("ok") and not last_result.get("confirmation_required"):
+            if not last_result.get("ok") and not last_result.get("confirmation_required") and not last_result.get("awaiting_approval"):
                 tool_failures.append(f"{name}: {str(last_result.get('error') or last_result.get('message') or 'failed')[:220]}")
             if name == "configure_discord_server" and last_result.get("ok") and not last_result.get("confirmation_required"):
                 completed_discord_batch = True
-            if last_result.get("confirmation_required"):
-                return {**last_result, "provider": route.provider, "model": route.model, "steps": executed, "outcome": "awaiting_approval", "message": last_result.get("message") or "Waiting for your approval before continuing."}
+            if last_result.get("confirmation_required") or last_result.get("awaiting_approval"):
+                return {**last_result, "provider": route.provider, "model": route.model, "steps": executed, "outcome": "awaiting_approval", "message": "بانتظار قرار المستخدم. في انتظار قرار المستخدم، لا تجرّب طريقاً آخر ولا تولّد كوداً لنفس المهمة."}
             function_responses.append(types.Part.from_function_response(name=name, response=last_result))
-            if len(calls) > 1 and last_result.get("confirmation_required"):
+            if len(calls) > 1 and (last_result.get("confirmation_required") or last_result.get("awaiting_approval")):
                 break
         history.append(types.Content(role="user", parts=function_responses))
 
@@ -660,11 +662,11 @@ def _run_openrouter(route: Route, task: str, context: str, declarations: list[di
             if pending_desktop_verification and name not in DESKTOP_OBSERVATION_TOOLS and name not in DESKTOP_ACTION_TOOLS:
                 return {"ok": False, "partial": True, "verification_required": True, "steps": executed, "error": f"JARVIS paused before another desktop action because the previous {pending_desktop_verification.replace('_', ' ')} input has not been checked on screen."}
             _progress(f"{route.provider} / {route.model}: executing {name.replace('_', ' ')}")
-            last_result = _execute_local_tool(name, arguments, allowed)
+            last_result = _execute_local_tool(name, arguments, allowed, task)
             executed += 1
             if name not in SAFE_READ_ONLY_TOOLS:
                 has_mutated_state = True
-                if last_result.get("ok") and not last_result.get("confirmation_required"):
+                if last_result.get("ok") and not last_result.get("confirmation_required") and not last_result.get("awaiting_approval"):
                     successful_mutation = True
             step_results.append((name, last_result))
             if name == "inspect_desktop_controls" and last_result.get("ok") and last_result.get("window"):
@@ -677,12 +679,12 @@ def _run_openrouter(route: Route, task: str, context: str, declarations: list[di
             elif pending_desktop_verification and name in DESKTOP_OBSERVATION_TOOLS and _desktop_observation_succeeded(name, last_result, pending_desktop_expected_text):
                 pending_desktop_verification = ""
                 pending_desktop_expected_text = ""
-            if not last_result.get("ok") and not last_result.get("confirmation_required"):
+            if not last_result.get("ok") and not last_result.get("confirmation_required") and not last_result.get("awaiting_approval"):
                 tool_failures.append(f"{name}: {str(last_result.get('error') or last_result.get('message') or 'failed')[:220]}")
             if name == "configure_discord_server" and last_result.get("ok") and not last_result.get("confirmation_required"):
                 completed_discord_batch = True
-            if last_result.get("confirmation_required"):
-                return {**last_result, "provider": route.provider, "model": route.model, "steps": executed, "outcome": "awaiting_approval", "message": last_result.get("message") or "Waiting for your approval before continuing."}
+            if last_result.get("confirmation_required") or last_result.get("awaiting_approval"):
+                return {**last_result, "provider": route.provider, "model": route.model, "steps": executed, "outcome": "awaiting_approval", "message": "بانتظار قرار المستخدم. في انتظار قرار المستخدم، لا تجرّب طريقاً آخر ولا تولّد كوداً لنفس المهمة."}
             messages.append({
                 "role": "tool",
                 "tool_call_id": str(call.get("id") or ""),
@@ -738,7 +740,7 @@ def run_task(task: str) -> dict[str, Any]:
                 route_errors.append(f"{route.provider}/{route.model}: no compatible tool call was produced ({str(result.get('error', ''))[:180]})")
                 set_active_model(route.provider, route.model, "task planner", "failed")
                 continue
-            state = "awaiting_confirmation" if result.get("confirmation_required") else ("completed" if result.get("ok") else "failed")
+            state = "awaiting_confirmation" if result.get("confirmation_required") or result.get("awaiting_approval") else ("completed" if result.get("ok") else "failed")
             result.setdefault("provider", route.provider)
             result.setdefault("model", route.model)
             set_active_model(route.provider, route.model, "task planner", state)

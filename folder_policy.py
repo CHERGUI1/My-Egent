@@ -425,8 +425,10 @@ def queue_access_result(status: str, request: dict[str, Any], result: dict[str, 
         from proactive_engine import enqueue_suggestion
         payload = {
             "status": status,
+            "request_id": request.get("request_id", ""),
             "path": request.get("path", ""),
             "tool": request.get("tool", ""),
+            "original_task": request.get("original_task", ""),
             "result": result,
         }
         enqueue_suggestion("[FOLDER_ACCESS_RESULT " + json_module.dumps(payload, ensure_ascii=False) + "]")

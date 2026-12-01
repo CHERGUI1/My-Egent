@@ -172,6 +172,25 @@ def test_pending_mutation_keeps_awaiting_approval_outcome(monkeypatch, provider)
 
 
 @pytest.mark.parametrize("provider", ["Gemini", "OpenRouter"])
+def test_folder_decision_wait_stops_planner_and_is_not_no_effect(monkeypatch, provider):
+    turns = [_turn(provider, [("manage_file", {"path": "D:/ungranted/new.txt"})])]
+    pending_result = {
+        "ok": False,
+        "awaiting_approval": True,
+        "request_id": "folder-request-1",
+        "error": "بانتظار قرار المستخدم.",
+    }
+    result = _run_task(monkeypatch, provider, WRITE_REQUEST, turns, lambda *_: pending_result)
+
+    assert result["ok"] is False
+    assert result["outcome"] == "awaiting_approval"
+    assert result["request_id"] == "folder-request-1"
+    assert "لا تجرّب طريقاً آخر" in result["message"]
+    assert "لا تولّد كوداً" in result["message"]
+    assert tools._audit_outcome(result) == "awaiting_approval"
+
+
+@pytest.mark.parametrize("provider", ["Gemini", "OpenRouter"])
 @pytest.mark.parametrize(
     "task,answer",
     [
