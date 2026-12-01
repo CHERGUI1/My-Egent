@@ -135,6 +135,75 @@ def test_local_reminder_dispatches_through_thread_safe_queue(monkeypatch):
     assert delivered == ["[TIMER_DUE] golden reminder"]
 
 
+def test_panel_decision_is_persisted_then_executed_and_queued_in_worker(monkeypatch, tmp_path):
+    import json
+
+    token = "panel-action-test"
+    pending_file = tmp_path / "pending_confirmations.json"
+    monkeypatch.setattr(tools, "PENDING_CONFIRMATIONS_FILE", pending_file)
+    monkeypatch.setattr(tools, "PERMISSION_AUDIT_LOG", tmp_path / "permissions.jsonl")
+    pending_file.write_text(json.dumps({token: {"name": "run_allowed_command", "arguments": {"command": "echo ok"}, "created_at": time.time()}}), encoding="utf-8")
+    tool_calls = []
+    queued = []
+    monkeypatch.setattr(tools, "execute_tool", lambda name, args, _confirmed=False: tool_calls.append((name, args, _confirmed)) or {"ok": True, "stdout": "ok"})
+    monkeypatch.setattr(proactive_engine, "enqueue_suggestion", lambda message: queued.append(message) or True)
+
+    saved = tools.resolve_decision(token, True)
+    assert saved["status"] == "decision_saved"
+    assert json.loads(pending_file.read_text(encoding="utf-8"))[token]["decision"] == "approve"
+    assert tool_calls == []
+
+    result = tools.resolve_decision(token, True, execute=True)
+    assert result["ok"] is True
+    assert tool_calls == [("run_allowed_command", {"command": "echo ok"}, True)]
+    assert any(message.startswith("[PENDING_RESULT ") for message in queued)
+
+
+def test_panel_code_decision_executes_only_in_worker_and_queues_result(monkeypatch, tmp_path):
+    import json
+
+    token = "task-web-code"
+    code = "print('approved')"
+    pending_file = tmp_path / "pending_confirmations.json"
+    monkeypatch.setattr(tools, "PENDING_CONFIRMATIONS_FILE", pending_file)
+    monkeypatch.setattr(tools, "PERMISSION_AUDIT_LOG", tmp_path / "permissions.jsonl")
+    queued = []
+    monkeypatch.setattr(tools, "_enqueue_code_event", queued.append)
+    monkeypatch.setattr("smart_runtime.run_task", lambda **_kwargs: {"ok": True, "stdout": "approved"})
+    pending_file.write_text(json.dumps({token: {
+        "name": "execute_autonomous_task",
+        "arguments": {"instruction": "print a marker", "code": code, "code_hash": hashlib.sha256(code.encode()).hexdigest(), "tag": "test", "expires_at": time.time() + 300},
+        "created_at": time.time(),
+    }}), encoding="utf-8")
+
+    assert tools.resolve_decision(token, True)["status"] == "decision_saved"
+    result = tools.resolve_decision(token, True, execute=True)
+    assert result["ok"] is True
+    assert queued == ["[CODE_RESULT ok=true stdout=approved]"]
+
+
+def test_panel_code_rejection_queues_rejected_event(monkeypatch, tmp_path):
+    import json
+
+    token = "task-web-reject"
+    code = "print('must not run')"
+    pending_file = tmp_path / "pending_confirmations.json"
+    monkeypatch.setattr(tools, "PENDING_CONFIRMATIONS_FILE", pending_file)
+    monkeypatch.setattr(tools, "PERMISSION_AUDIT_LOG", tmp_path / "permissions.jsonl")
+    queued = []
+    monkeypatch.setattr(tools, "_enqueue_code_event", queued.append)
+    pending_file.write_text(json.dumps({token: {
+        "name": "execute_autonomous_task",
+        "arguments": {"instruction": "test", "code": code, "code_hash": hashlib.sha256(code.encode()).hexdigest(), "expires_at": time.time() + 300},
+        "created_at": time.time(),
+    }}), encoding="utf-8")
+
+    assert tools.resolve_decision(token, False)["status"] == "decision_saved"
+    result = tools.resolve_decision(token, False, execute=True)
+    assert result["decision"] == "rejected"
+    assert queued == ["[CODE_REJECTED]"]
+
+
 def _register_code_task(token, *, expires_at=None):
     code = "print('done')"
     code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
@@ -792,7 +861,7 @@ def test_folder_access_decision_updates_mission_banner_and_history():
     assert "['executed','rejected','execution_failed','expired']" in dashboard
     assert "await refreshFolderAccessRequests();await loadPermissions();await refreshAll()" in dashboard
     assert "rejected:'Rejected'" in dashboard
-    assert "async def watch_folder_access_decisions()" in main_source
+    assert "async def watch_pending_decisions()" in main_source
     assert 'msg.startswith("[PENDING_RESULT ")' in main_source
 
 

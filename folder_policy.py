@@ -436,6 +436,19 @@ def list_access_requests() -> list[dict[str, Any]]:
         ]
 
 
+def list_decided_access_request_ids() -> list[tuple[str, str]]:
+    """List folder requests whose panel decision is awaiting JARVIS execution."""
+    with _pending_store_lock():
+        requests = _read_pending()
+        _PENDING_REQUESTS.clear()
+        _PENDING_REQUESTS.update(requests)
+    return [
+        (request_id, str(item.get("decision", "")))
+        for request_id, item in requests.items()
+        if item.get("state") == "decided" and item.get("decision") in {"allow_once", "add_folder", "reject"}
+    ]
+
+
 def take_access_request(request_id: str) -> dict[str, Any] | None:
     with _pending_store_lock():
         requests = _read_pending()
@@ -498,7 +511,7 @@ def record_access_decision(request_id: str, decision: str) -> dict[str, Any] | N
     return decided
 
 
-def claim_access_decision() -> dict[str, Any] | None:
+def claim_access_decision(request_id: str | None = None) -> dict[str, Any] | None:
     """Atomically claim the oldest decision so only the JARVIS worker executes it."""
     now = dt.datetime.now(dt.timezone.utc)
     expired: dict[str, Any] | None = None
@@ -506,7 +519,9 @@ def claim_access_decision() -> dict[str, Any] | None:
     changed = False
     with _pending_store_lock():
         requests = _read_pending()
-        for request_id, record in requests.items():
+        for candidate_id, record in requests.items():
+            if request_id is not None and candidate_id != str(request_id):
+                continue
             if record.get("state") != "decided":
                 continue
             if dt.datetime.fromisoformat(record["expires_at"]) <= now:
@@ -518,7 +533,7 @@ def claim_access_decision() -> dict[str, Any] | None:
             record["state"] = "processing"
             record["claimed_at"] = now.isoformat()
             record["claimed_by_pid"] = os.getpid()
-            requests[request_id] = record
+            requests[candidate_id] = record
             claimed = dict(record)
             changed = True
             break
@@ -580,6 +595,16 @@ def complete_access_decision(request_id: str, terminal_state: str, result: dict[
 def process_next_access_decision() -> dict[str, Any] | None:
     """Claim, execute, record, and enqueue one decision in the JARVIS process."""
     request = claim_access_decision()
+    return process_claimed_access_decision(request)
+
+
+def process_access_decision(request_id: str) -> dict[str, Any] | None:
+    """Process one specific decision claimed by the unified resolver."""
+    return process_claimed_access_decision(claim_access_decision(str(request_id)))
+
+
+def process_claimed_access_decision(request: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Execute a claimed request and write its terminal history and queue event."""
     if request is None:
         return None
     decision = request.get("decision")

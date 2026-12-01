@@ -19,6 +19,7 @@ import secrets
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -2278,7 +2279,7 @@ def prepare_autonomous_task(instruction: str, code: str, tag: str = "") -> dict[
 
     with _PENDING_CONFIRMATIONS_LOCK:
         _PENDING_CONFIRMATIONS[token] = ("execute_autonomous_task", pending_payload)
-    _save_pending_confirmations()
+    _persist_pending_confirmation(token)
     _schedule_autonomous_expiry(token, code_hash, pending_payload["expires_at"])
 
     # 3. Popup UI Approval Card (Physical UI Click ONLY, voice approval strictly disabled)
@@ -2334,7 +2335,7 @@ def _verify_and_execute_task(arguments: dict[str, Any]) -> dict[str, Any]:
             return {"ok": False, "error": "Security Rejection: Code hash mismatch in server registry.", "blocked": True}
 
         _PENDING_CONFIRMATIONS.pop(token, None)
-        _save_pending_confirmations()
+        _remove_pending_confirmation(token)
 
     import smart_runtime
     return smart_runtime.run_task(
@@ -2359,20 +2360,20 @@ def _handle_ui_decision(token: str, expected_hash: str, approved: bool) -> None:
         # Verify hash integrity and expiry
         if time.time() > payload.get("expires_at", 0):
             _PENDING_CONFIRMATIONS.pop(token, None)
-            _save_pending_confirmations()
+            _remove_pending_confirmation(token)
             expired = True
         elif payload.get("code_hash") != expected_hash:
             _PENDING_CONFIRMATIONS.pop(token, None)
-            _save_pending_confirmations()
+            _remove_pending_confirmation(token)
             _cancel_autonomous_expiry(token)
             print(f"[cockpit-ui] Security alert: Code hash mismatch for task {token}!")
             return
         elif approved:
             _PENDING_CONFIRMATIONS.pop(token, None)
-            _save_pending_confirmations()
+            _remove_pending_confirmation(token)
         else:
             _PENDING_CONFIRMATIONS.pop(token, None)
-            _save_pending_confirmations()
+            _remove_pending_confirmation(token)
             rejected = True
 
     _cancel_autonomous_expiry(token)
@@ -2561,7 +2562,7 @@ def _expire_autonomous_task(token: str, expected_hash: str) -> None:
                 expired = True
         _AUTONOMOUS_EXPIRY_TIMERS.pop(token, None)
     if expired:
-        _save_pending_confirmations()
+        _remove_pending_confirmation(token)
         _enqueue_code_event("[CODE_EXPIRED]")
         print(f"[cockpit-ui] Task {token} expired.")
 
@@ -2598,32 +2599,297 @@ def _save_pending_confirmations() -> None:
     try:
         with _PENDING_CONFIRMATIONS_LOCK:
             snapshot = list(_PENDING_CONFIRMATIONS.items())
-        rows = {
-            token: {"name": name, "arguments": arguments, "created_at": time.time()}
-            for token, (name, arguments) in snapshot
-        }
-        PENDING_CONFIRMATIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        temporary = PENDING_CONFIRMATIONS_FILE.with_suffix(".tmp")
-        temporary.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(PENDING_CONFIRMATIONS_FILE)
+        with _pending_confirmation_store_lock():
+            previous = _read_pending_confirmation_rows()
+            rows = dict(previous)
+            for token, (name, raw_arguments) in snapshot:
+                rows[token] = _pending_confirmation_row(token, name, raw_arguments, previous.get(token))
+            _write_pending_confirmation_rows(rows)
     except Exception:
         pass
+
+
+@contextmanager
+def _pending_confirmation_store_lock():
+    """Serialize approval-file mutations across the dashboard and JARVIS processes."""
+    lock_path = PENDING_CONFIRMATIONS_FILE.with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        try:
+            with lock_path.open("xb") as initial_lock:
+                initial_lock.write(b"0")
+                initial_lock.flush()
+        except FileExistsError:
+            pass
+        with lock_path.open("r+b") as lock_file:
+            import msvcrt
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        with lock_path.open("a+b") as lock_file:
+            import fcntl
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _read_pending_confirmation_rows() -> dict[str, dict[str, Any]]:
+    try:
+        value = json.loads(PENDING_CONFIRMATIONS_FILE.read_text(encoding="utf-8"))
+        return {str(key): row for key, row in value.items() if isinstance(row, dict)} if isinstance(value, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _write_pending_confirmation_rows(rows: dict[str, dict[str, Any]]) -> None:
+    PENDING_CONFIRMATIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = PENDING_CONFIRMATIONS_FILE.with_suffix(".tmp")
+    temporary.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, PENDING_CONFIRMATIONS_FILE)
+
+
+def _pending_confirmation_row(token: str, name: str, raw_arguments: dict[str, Any], previous: dict[str, Any] | None = None) -> dict[str, Any]:
+    arguments = dict(raw_arguments)
+    record = {
+        "name": name,
+        "arguments": {key: value for key, value in arguments.items() if key not in {"_decision", "_decision_state"}},
+        "created_at": (previous or {}).get("created_at", arguments.get("created_at", time.time())),
+    }
+    decision = arguments.get("_decision", (previous or {}).get("decision"))
+    decision_state = arguments.get("_decision_state", (previous or {}).get("decision_state", "pending"))
+    if decision in {"approve", "reject"}:
+        record["decision"] = decision
+        record["decision_state"] = decision_state
+        for field in ("decided_at", "claimed_by_pid", "claimed_at", "result"):
+            if field in (previous or {}):
+                record[field] = previous[field]
+    return record
+
+
+def _persist_pending_confirmation(token: str) -> None:
+    """Atomically update one approval without overwriting other processes' rows."""
+    with _PENDING_CONFIRMATIONS_LOCK:
+        pending = _PENDING_CONFIRMATIONS.get(str(token))
+    if pending is None:
+        return
+    name, arguments = pending
+    with _pending_confirmation_store_lock():
+        rows = _read_pending_confirmation_rows()
+        rows[str(token)] = _pending_confirmation_row(str(token), name, arguments, rows.get(str(token)))
+        _write_pending_confirmation_rows(rows)
+
+
+def _remove_pending_confirmation(token: str) -> None:
+    """Atomically consume one approval while preserving concurrent requests."""
+    with _pending_confirmation_store_lock():
+        rows = _read_pending_confirmation_rows()
+        if rows.pop(str(token), None) is not None:
+            _write_pending_confirmation_rows(rows)
+
+
+def _refresh_pending_confirmation_cache(rows: dict[str, dict[str, Any]]) -> None:
+    with _PENDING_CONFIRMATIONS_LOCK:
+        _PENDING_CONFIRMATIONS.clear()
+        _PENDING_CONFIRMATIONS.update({
+            token: (str(row.get("name", "")), dict(row.get("arguments") or {}))
+            for token, row in rows.items()
+            if isinstance(row.get("name"), str) and isinstance(row.get("arguments"), dict)
+        })
+
+
+def list_resolved_decision_ids() -> list[tuple[str, bool]]:
+    """Return tool/code approvals already decided in the shared store."""
+    with _pending_confirmation_store_lock():
+        rows = _read_pending_confirmation_rows()
+    return [
+        (token, row.get("decision") == "approve")
+        for token, row in rows.items()
+        if row.get("decision_state") == "decided" and row.get("decision") in {"approve", "reject"}
+    ]
+
+
+def resolve_decision(request_id: str, approve: bool | str, *, execute: bool = False) -> dict[str, Any]:
+    """Record a web-panel decision, or execute that recorded decision in JARVIS.
+
+    The dashboard calls this without ``execute`` to record the click. The JARVIS
+    worker calls the same resolver with ``execute=True`` after reading that
+    shared decision. Folder requests retain their prepared-operation store;
+    tool and code requests use pending_confirmations.json.
+    """
+    clean_id = str(request_id or "").strip()
+    if not clean_id or len(clean_id) > 128:
+        return {"ok": False, "error": "A valid decision id is required."}
+
+    folder_request = None
+    try:
+        import folder_policy
+        folder_request = folder_policy.peek_access_request(clean_id)
+    except Exception:
+        folder_policy = None
+
+    if folder_request is not None:
+        if not execute:
+            if approve is True or approve == "allow_once":
+                folder_decision = "allow_once"
+            elif approve == "add_folder":
+                folder_decision = "add_folder"
+            elif approve is False or approve == "reject":
+                folder_decision = "reject"
+            else:
+                return {"ok": False, "error": "Choose allow_once, add_folder, or reject."}
+            saved = folder_policy.record_access_decision(clean_id, folder_decision)
+            if saved is None:
+                return {"ok": False, "error": "This folder request is missing, expired, or already decided."}
+            return {"ok": True, "status": "decision_saved", "request_id": clean_id, "decision": folder_decision}
+        try:
+            result = folder_policy.process_access_decision(clean_id)
+        except AttributeError:
+            result = folder_policy.process_next_access_decision()
+        return result or {"ok": False, "error": "The folder decision was not available to the JARVIS worker."}
+
+    if not execute:
+        decision = "approve" if approve is True else "reject" if approve is False else ""
+        if not decision:
+            return {"ok": False, "error": "Tool and code decisions must be approve or reject."}
+        with _pending_confirmation_store_lock():
+            rows = _read_pending_confirmation_rows()
+            record = rows.get(clean_id)
+            if not record or record.get("decision_state", "pending") != "pending":
+                return {"ok": False, "error": "This approval is missing, expired, or already decided."}
+            arguments = record.get("arguments") if isinstance(record.get("arguments"), dict) else {}
+            expiry = float(arguments.get("expires_at", float(record.get("created_at", 0)) + 900))
+            if expiry <= time.time():
+                rows.pop(clean_id, None)
+                _write_pending_confirmation_rows(rows)
+                _refresh_pending_confirmation_cache(rows)
+                return {"ok": False, "error": "This approval has expired."}
+            record["decision"] = decision
+            record["decision_state"] = "decided"
+            record["decided_at"] = time.time()
+            rows[clean_id] = record
+            _write_pending_confirmation_rows(rows)
+        _refresh_pending_confirmation_cache(rows)
+        return {"ok": True, "status": "decision_saved", "request_id": clean_id, "decision": decision}
+
+    claimed: dict[str, Any] | None = None
+    with _pending_confirmation_store_lock():
+        rows = _read_pending_confirmation_rows()
+        record = rows.get(clean_id)
+        wanted = "approve" if approve is True else "reject" if approve is False else str(approve)
+        if not record or record.get("decision_state") != "decided" or record.get("decision") != wanted:
+            return {"ok": False, "error": "The recorded approval decision is missing or already consumed."}
+        arguments = record.get("arguments") if isinstance(record.get("arguments"), dict) else {}
+        expiry = float(arguments.get("expires_at", float(record.get("created_at", 0)) + 900))
+        record["decision_state"] = "processing"
+        record["claimed_by_pid"] = os.getpid()
+        record["claimed_at"] = time.time()
+        rows[clean_id] = record
+        _write_pending_confirmation_rows(rows)
+        claimed = dict(record)
+    _refresh_pending_confirmation_cache(rows)
+
+    name = str(claimed.get("name", ""))
+    arguments = dict(claimed.get("arguments") or {})
+    is_code = name == "execute_autonomous_task"
+    if expiry <= time.time() and not is_code:
+        result: dict[str, Any] = {"ok": False, "error": "This approval expired before execution."}
+    elif wanted == "reject" and not is_code:
+        result = {"ok": False, "decision": "rejected", "error": "Action rejected by the user; it was not executed."}
+    elif is_code:
+        if expiry <= time.time():
+            result = {"ok": False, "error": "This code approval expired before execution."}
+            _enqueue_code_event("[CODE_EXPIRED]")
+        elif wanted == "reject":
+            result = {"ok": False, "decision": "rejected", "error": "Code execution rejected by the user."}
+            _enqueue_code_event("[CODE_REJECTED]")
+        else:
+            code = str(arguments.get("code", ""))
+            if not secrets.compare_digest(hashlib.sha256(code.encode("utf-8")).hexdigest(), str(arguments.get("code_hash", ""))):
+                result = {"ok": False, "error": "Security Rejection: Code hash mismatch in server approval records."}
+            else:
+                arguments["human_approved"] = True
+                with _pending_confirmation_store_lock():
+                    rows = _read_pending_confirmation_rows()
+                    persisted = rows.get(clean_id)
+                    if persisted and persisted.get("decision_state") == "processing":
+                        persisted_args = dict(persisted.get("arguments") or {})
+                        persisted_args["human_approved"] = True
+                        persisted["arguments"] = persisted_args
+                        rows[clean_id] = persisted
+                        _write_pending_confirmation_rows(rows)
+                with _PENDING_CONFIRMATIONS_LOCK:
+                    _PENDING_CONFIRMATIONS[clean_id] = (name, arguments)
+                try:
+                    result = _verify_and_execute_task({"confirmation_token": clean_id})
+                except Exception as exc:
+                    result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            stdout = str(result.get("stdout") or result.get("error") or "").replace("\r", " ").replace("\n", " ")[:300]
+            _enqueue_code_event(f"[CODE_RESULT ok={str(bool(result.get('ok'))).lower()} stdout={stdout}]")
+        _record_permission_event(clean_id, name, arguments, "rejected" if wanted == "reject" else ("executed" if result.get("ok") else "execution_failed"), result)
+        with _pending_confirmation_store_lock():
+            rows = _read_pending_confirmation_rows()
+            persisted = rows.get(clean_id)
+            if persisted and persisted.get("decision_state") == "processing":
+                persisted["decision_state"] = "rejected" if wanted == "reject" else "completed" if result.get("ok") else "failed"
+                persisted["result"] = {"ok": bool(result.get("ok")), "summary": str(result.get("error") or "Completed")[:200]}
+                rows[clean_id] = persisted
+                _write_pending_confirmation_rows(rows)
+        _refresh_pending_confirmation_cache(rows)
+        return result
+    else:
+        try:
+            arguments.pop("_decision", None)
+            arguments.pop("_decision_state", None)
+            if name in _SCREEN_TOOLS:
+                _begin_screen_approval_scope()
+            result = execute_tool(name, arguments, _confirmed=True)
+        except Exception as exc:
+            result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    decision_label = "rejected" if wanted == "reject" else ("executed" if result.get("ok") else "execution_failed")
+    _record_permission_event(clean_id, name, arguments, decision_label, result)
+    try:
+        from proactive_engine import enqueue_suggestion
+        payload = json.dumps({"request_id": clean_id, "tool": name, "decision": wanted, "result": result}, ensure_ascii=False)
+        enqueue_suggestion("[PENDING_RESULT " + payload + "]")
+    except Exception:
+        pass
+    with _pending_confirmation_store_lock():
+        rows = _read_pending_confirmation_rows()
+        current = rows.get(clean_id)
+        if current and current.get("decision_state") == "processing":
+            current["decision_state"] = "rejected" if wanted == "reject" else "completed"
+            current["result"] = {"ok": bool(result.get("ok")), "summary": str(result.get("error") or result.get("message") or "Completed")[:200]}
+            rows[clean_id] = current
+            _write_pending_confirmation_rows(rows)
+    _refresh_pending_confirmation_cache(rows)
+    return result
 
 
 def _load_pending_confirmations() -> None:
     loaded: dict[str, tuple[str, dict[str, Any]]] = {}
     try:
-        if PENDING_CONFIRMATIONS_FILE.is_file():
-            data = json.loads(PENDING_CONFIRMATIONS_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                now = time.time()
-                for token, item in data.items():
-                    if not isinstance(item, dict) or now - float(item.get("created_at", 0)) > 900:
-                        continue
-                    name = item.get("name")
-                    arguments = item.get("arguments")
-                    if isinstance(name, str) and isinstance(arguments, dict):
-                        loaded[str(token)] = (name, arguments)
+        with _pending_confirmation_store_lock():
+            data = _read_pending_confirmation_rows()
+        now = time.time()
+        for token, item in data.items():
+            if now - float(item.get("created_at", 0)) > 900:
+                continue
+            name = item.get("name")
+            arguments = item.get("arguments")
+            if isinstance(name, str) and isinstance(arguments, dict):
+                arguments = dict(arguments)
+                if item.get("decision") in {"approve", "reject"}:
+                    arguments["_decision"] = item["decision"]
+                    arguments["_decision_state"] = item.get("decision_state", "decided")
+                loaded[str(token)] = (name, arguments)
     except Exception:
         pass
     # The persisted file is shared by the voice process and dashboard process.
@@ -2693,6 +2959,7 @@ def list_pending_confirmations() -> list[dict[str, Any]]:
             "created_at": timestamps.get(token),
         }
         for token, (name, arguments) in snapshot
+        if arguments.get("_decision_state", "pending") == "pending"
     ]
 
 
@@ -2710,7 +2977,7 @@ def reject_pending_confirmation(token: str) -> dict[str, Any]:
     clean_token = str(token or "").strip()
     with _PENDING_CONFIRMATIONS_LOCK:
         pending = _PENDING_CONFIRMATIONS.pop(clean_token, None)
-    _save_pending_confirmations()
+    _remove_pending_confirmation(clean_token)
     if pending is None:
         return {"ok": False, "error": "This approval is missing or expired."}
     name, arguments = pending
@@ -3027,7 +3294,7 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
 
         with _PENDING_CONFIRMATIONS_LOCK:
             _PENDING_CONFIRMATIONS[token] = (name, dict(arguments))
-        _save_pending_confirmations()
+        _persist_pending_confirmation(token)
         _record_permission_event(token, name, dict(arguments), "requested")
 
         return {
@@ -3626,7 +3893,7 @@ def _confirm_pending_action(token: str, *, panel_approval: bool = False) -> dict
         if pending and pending[0] in _TIER_3_TOOLS and not panel_approval:
             return {"ok": False, "permission_denied": True, "error": "Tier 3 actions require approval using the panel button."}
         pending = _PENDING_CONFIRMATIONS.pop(token, None)
-    _save_pending_confirmations()
+    _remove_pending_confirmation(token)
 
     if pending is None:
 
