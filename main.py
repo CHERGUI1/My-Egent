@@ -646,7 +646,15 @@ async def handle_tool_call(session: object, tool_call: object, sound_fx: SoundFX
                     print(f"[tool] {call.name}: {result}")
                     if ACTIVE_LIVE_TASK_ID:
                         summary = result.get("message") or result.get("error") or ("Tool completed successfully." if result.get("ok", True) else "Tool failed.")
-                        LIVE_LEDGER.event(ACTIVE_LIVE_TASK_ID, f"Finished {call.name}: {str(summary)[:500]}", metadata={"tool": call.name})
+                        LIVE_LEDGER.event(
+                            ACTIVE_LIVE_TASK_ID,
+                            f"Finished {call.name}: {str(summary)[:500]}",
+                            metadata={
+                                "tool": call.name,
+                                "ok": str(bool(result.get("ok", False))),
+                                "awaiting_approval": str(bool(result.get("awaiting_approval") or result.get("outcome") == "awaiting_approval")),
+                            },
+                        )
                     if isinstance(result, dict):
                         outcome = result.get("_user_visible_outcome")
                         if result.get("confirmation_required") or result.get("awaiting_approval") or result.get("outcome") == "awaiting_approval":
@@ -792,7 +800,7 @@ async def receive_responses(session: object, audio: AudioManager, state: LiveSes
                         LIVE_LEDGER.update(ACTIVE_LIVE_TASK_ID, "awaiting_confirmation", "JARVIS is waiting for your decision. The protected action has not been run.")
                         conversation_status = "awaiting_confirmation"
                     elif ACTIVE_LIVE_TASK_FINAL_STATE == "failed":
-                        LIVE_LEDGER.update(ACTIVE_LIVE_TASK_ID, "failed", "Voice approval was received, but the approved action failed. See the permission history for details.")
+                        LIVE_LEDGER.update(ACTIVE_LIVE_TASK_ID, "failed", "JARVIS could not complete this task. See the task details for the error.")
                         conversation_status = "failed"
                     else:
                         LIVE_LEDGER.update(ACTIVE_LIVE_TASK_ID, "completed", "Jarvis finished the turn and delivered the response.")

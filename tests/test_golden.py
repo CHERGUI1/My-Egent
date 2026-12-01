@@ -720,3 +720,15 @@ def test_sandbox_allows_os_path_and_converts_path_enumeration_to_file_tool_guida
     allowed, reason = smart_runtime.validate_code_ast("import os\nos.listdir('C:/')")
     assert allowed is False
     assert "عمليات ملفات المستخدم تتم بـ manage_file وread_text_file وlist_files" in reason
+
+
+def test_failed_live_steps_render_red_and_do_not_claim_voice_approval():
+    root = Path(__file__).resolve().parents[1]
+    main_source = (root / "main.py").read_text(encoding="utf-8")
+    dashboard = (root / "desktop_pc_next.html").read_text(encoding="utf-8")
+    assert '"ok": str(bool(result.get("ok", False)))' in main_source
+    assert "Voice approval was received, but the approved action failed" not in main_source
+    assert "JARVIS could not complete this task. See the task details for the error." in main_source
+    assert ".step.failed .step-dot" in dashboard
+    assert "(isLast&&task.state==='failed')||(metadata.ok==='False'&&!awaiting)" in dashboard
+    assert "failed?'×'" in dashboard
