@@ -974,7 +974,9 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
             if clean_path == "/api/folder-policy" and self._authorized():
                 import folder_policy
-                self._respond(HTTPStatus.OK, {"ok": True, "grants": folder_policy.list_grants(include_expired=True)})
+                grants = folder_policy.list_grants(include_expired=True)
+                summary = {"granted_count": sum(grant.get("status") == "active" for grant in grants), "last_rejection": folder_policy.last_rejection()}
+                self._respond(HTTPStatus.OK, {"ok": True, "grants": grants, "summary": summary})
                 return
 
             if clean_path == "/api/folder-policy/requests":

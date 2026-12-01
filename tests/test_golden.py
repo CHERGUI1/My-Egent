@@ -397,6 +397,18 @@ def test_folder_grant_endpoint_requires_session_token(monkeypatch):
             assert picked.status == 200
             assert picked_body["path"] == str(allowed.resolve())
             connection.close()
+
+            folder_policy.record_rejection(allowed / "private.txt", "read")
+            headers["X-Jarvis-Token"] = "dashboard-token"
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            connection.request("GET", "/api/folder-policy", headers=headers)
+            summary_response = connection.getresponse()
+            summary = json.loads(summary_response.read())
+            assert summary_response.status == 200
+            assert summary["summary"]["granted_count"] == sum(item["status"] == "active" for item in summary["grants"])
+            assert summary["summary"]["last_rejection"]["operation"] == "read"
+            assert summary["summary"]["last_rejection"]["path"] == str((allowed / "private.txt").resolve())
+            connection.close()
         finally:
             server.shutdown()
             server.server_close()

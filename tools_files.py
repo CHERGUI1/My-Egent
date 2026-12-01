@@ -52,6 +52,7 @@ def _ungranted_target(value: str | None) -> Path:
 
 def _ungranted_result(path: str | Path, operation: str, tool: str, arguments: dict[str, Any], *, field: str = "path") -> dict[str, Any]:
     target = Path(path).resolve()
+    folder_policy.record_rejection(target, operation)
     if folder_policy._protected(target):
         return {"ok": False, "error": f"المسار {target} محمي دائماً ولا يمكن منحه."}
     request = folder_policy.create_access_request(target, operation, tool, {**arguments, "_folder_requested_field": field})

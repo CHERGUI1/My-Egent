@@ -34,6 +34,36 @@ def policy_path() -> Path:
     return _base() / "folder-permissions.json"
 
 
+def _status_path() -> Path:
+    return _base() / "folder-access-status.json"
+
+
+def record_rejection(path: str | Path, operation: str) -> dict[str, str]:
+    rejection = {
+        "path": str(Path(path).expanduser().resolve()),
+        "operation": str(operation),
+        "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+    target = _status_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(".tmp")
+    with _LOCK:
+        temporary.write_text(json.dumps({"last_rejection": rejection}, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temporary, target)
+    return rejection
+
+
+def last_rejection() -> dict[str, str] | None:
+    try:
+        data = json.loads(_status_path().read_text(encoding="utf-8"))
+        item = data.get("last_rejection") if isinstance(data, dict) else None
+        if isinstance(item, dict) and all(isinstance(item.get(key), str) for key in ("path", "operation", "timestamp")):
+            return {key: item[key] for key in ("path", "operation", "timestamp")}
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
 def denial_message(path: str | Path) -> str:
     return f"المسار {Path(path).resolve()} غير ممنوح. يمكن للمستخدم إضافته من لوحة الصلاحيات."
 
