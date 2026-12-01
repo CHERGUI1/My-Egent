@@ -1,8 +1,14 @@
 import tempfile
+import hashlib
+import threading
+import time
 from pathlib import Path
 
+import proactive_engine
+import pytest
 import tools
 import tools_files
+from modules.core import local_reminder
 
 
 def test_search_files_returns_a_real_match(monkeypatch):
@@ -26,3 +32,130 @@ def test_work_env_and_browser_data_are_excluded():
     assert tools_files._resolve_approved_path(str(tools_files.PROJECT_ROOT / ".env")) is None
     browser_data = tools_files.Path.home() / "AppData" / "Local" / "Google" / "Chrome" / "User Data"
     assert tools_files._resolve_approved_path(str(browser_data)) is None
+
+
+def test_proactive_queue_accepts_events_from_other_threads(monkeypatch):
+    scheduled = []
+    delivered = []
+
+    class LoopProbe:
+        def is_closed(self):
+            return False
+
+        def is_running(self):
+            return True
+
+        def call_soon_threadsafe(self, callback):
+            scheduled.append(callback)
+
+    class QueueProbe:
+        def put_nowait(self, message):
+            delivered.append(message)
+
+    monkeypatch.setattr(proactive_engine, "_suggestion_queue", QueueProbe())
+    monkeypatch.setattr(proactive_engine, "_suggestion_loop", LoopProbe())
+    result = []
+    producer = threading.Thread(target=lambda: result.append(proactive_engine.enqueue_suggestion("thread-event")))
+    producer.start()
+    producer.join(timeout=1)
+
+    assert not producer.is_alive()
+    assert result == [True]
+    assert delivered == []
+    assert len(scheduled) == 1
+    scheduled[0]()
+    assert delivered == ["thread-event"]
+
+
+def test_local_reminder_dispatches_through_thread_safe_queue(monkeypatch):
+    scheduled = []
+    delivered = []
+
+    class LoopProbe:
+        def is_closed(self):
+            return False
+
+        def is_running(self):
+            return True
+
+        def call_soon_threadsafe(self, callback):
+            scheduled.append(callback)
+
+    class QueueProbe:
+        def put_nowait(self, message):
+            delivered.append(message)
+
+    class ImmediateTimer:
+        def __init__(self, _delay, function):
+            self.function = function
+
+        def start(self):
+            self.function()
+
+    monkeypatch.setattr(proactive_engine, "_suggestion_queue", QueueProbe())
+    monkeypatch.setattr(proactive_engine, "_suggestion_loop", LoopProbe())
+    monkeypatch.setattr(local_reminder.threading, "Timer", ImmediateTimer)
+    monkeypatch.setattr("ui_dashboard.get_dashboard", lambda: None)
+
+    result = local_reminder.schedule_local_reminder(1, "golden reminder")
+
+    assert result["ok"] is True
+    assert len(scheduled) == 1
+    scheduled[0]()
+    assert delivered == ["[TIMER_DUE] golden reminder"]
+
+
+def _register_code_task(token, *, expires_at=None):
+    code = "print('done')"
+    code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+    payload = {
+        "action": "execute_autonomous_task",
+        "instruction": "run test code",
+        "code": code,
+        "code_hash": code_hash,
+        "tag": "test",
+        "created_at": time.time(),
+        "expires_at": expires_at if expires_at is not None else time.time() + 300,
+    }
+    with tools._PENDING_CONFIRMATIONS_LOCK:
+        tools._PENDING_CONFIRMATIONS[token] = ("execute_autonomous_task", payload)
+    return code_hash
+
+
+def test_code_card_approve_executes_and_queues_bounded_result(monkeypatch):
+    events = []
+    token = "golden-approve"
+    code_hash = _register_code_task(token)
+    monkeypatch.setattr(tools, "_save_pending_confirmations", lambda: None)
+    monkeypatch.setattr(tools, "_enqueue_code_event", events.append)
+    monkeypatch.setattr("smart_runtime.run_task", lambda **kwargs: {"ok": True, "stdout": "x" * 400})
+
+    tools._handle_ui_decision(token, code_hash, True)
+
+    assert events[0].startswith("[CODE_RESULT ok=true stdout=")
+    assert len(events[0].split("stdout=", 1)[1][:-1]) == 300
+
+
+def test_code_card_reject_queues_rejection_without_running(monkeypatch):
+    events = []
+    token = "golden-reject"
+    code_hash = _register_code_task(token)
+    monkeypatch.setattr(tools, "_save_pending_confirmations", lambda: None)
+    monkeypatch.setattr(tools, "_enqueue_code_event", events.append)
+    monkeypatch.setattr("smart_runtime.run_task", lambda **kwargs: pytest.fail("rejected code ran"))
+
+    tools._handle_ui_decision(token, code_hash, False)
+
+    assert events == ["[CODE_REJECTED]"]
+
+
+def test_code_card_expiry_queues_expired_event(monkeypatch):
+    events = []
+    token = "golden-expired"
+    code_hash = _register_code_task(token, expires_at=time.time() - 1)
+    monkeypatch.setattr(tools, "_save_pending_confirmations", lambda: None)
+    monkeypatch.setattr(tools, "_enqueue_code_event", events.append)
+
+    tools._expire_autonomous_task(token, code_hash)
+
+    assert events == ["[CODE_EXPIRED]"]

@@ -2293,6 +2293,7 @@ def prepare_autonomous_task(instruction: str, code: str, tag: str = "") -> dict[
     with _PENDING_CONFIRMATIONS_LOCK:
         _PENDING_CONFIRMATIONS[token] = ("execute_autonomous_task", pending_payload)
     _save_pending_confirmations()
+    _schedule_autonomous_expiry(token, code_hash, pending_payload["expires_at"])
 
     # 3. Popup UI Approval Card (Physical UI Click ONLY, voice approval strictly disabled)
     try:
@@ -2359,6 +2360,9 @@ def _verify_and_execute_task(arguments: dict[str, Any]) -> dict[str, Any]:
 
 def _handle_ui_decision(token: str, expected_hash: str, approved: bool) -> None:
     """Callback triggered ONLY by physical click on Desktop Cockpit UI."""
+    expired = False
+    rejected = False
+    payload: dict[str, Any] | None = None
     with _PENDING_CONFIRMATIONS_LOCK:
         pending = _PENDING_CONFIRMATIONS.get(token)
         if not pending:
@@ -2370,30 +2374,43 @@ def _handle_ui_decision(token: str, expected_hash: str, approved: bool) -> None:
         if time.time() > payload.get("expires_at", 0):
             _PENDING_CONFIRMATIONS.pop(token, None)
             _save_pending_confirmations()
-            print(f"[cockpit-ui] Task {token} expired.")
-            return
-
-        if payload.get("code_hash") != expected_hash:
+            expired = True
+        elif payload.get("code_hash") != expected_hash:
             _PENDING_CONFIRMATIONS.pop(token, None)
             _save_pending_confirmations()
+            _cancel_autonomous_expiry(token)
             print(f"[cockpit-ui] Security alert: Code hash mismatch for task {token}!")
             return
-
-        if approved:
+        elif approved:
             _PENDING_CONFIRMATIONS.pop(token, None)
             _save_pending_confirmations()
-            # Execute safely
-            import smart_runtime
-            res = smart_runtime.run_task(
-                instruction=payload.get("instruction", ""),
-                code=payload.get("code", ""),
-                tag=payload.get("tag", "")
-            )
-            print(f"[cockpit-ui] Task {token} executed with result: {res.get('ok')}")
         else:
             _PENDING_CONFIRMATIONS.pop(token, None)
             _save_pending_confirmations()
-            print(f"[cockpit-ui] Task {token} rejected by user.")
+            rejected = True
+
+    _cancel_autonomous_expiry(token)
+    if expired:
+        _enqueue_code_event("[CODE_EXPIRED]")
+        print(f"[cockpit-ui] Task {token} expired.")
+        return
+    if rejected:
+        _enqueue_code_event("[CODE_REJECTED]")
+        print(f"[cockpit-ui] Task {token} rejected by user.")
+        return
+
+    try:
+        import smart_runtime
+        res = smart_runtime.run_task(
+            instruction=payload.get("instruction", ""),
+            code=payload.get("code", ""),
+            tag=payload.get("tag", "")
+        )
+    except Exception as exc:
+        res = {"ok": False, "stdout": "", "error": f"{type(exc).__name__}: {exc}"}
+    stdout = str(res.get("stdout") or res.get("error") or "").replace("\r", " ").replace("\n", " ")[:300]
+    _enqueue_code_event(f"[CODE_RESULT ok={str(bool(res.get('ok'))).lower()} stdout={stdout}]")
+    print(f"[cockpit-ui] Task {token} executed with result: {res.get('ok')}")
 
 
 def get_jarvis_diagnostics() -> dict[str, Any]:
@@ -2509,10 +2526,59 @@ if os.getenv("JARVIS_PERMISSION_PROFILE", "normal").strip().lower() == "high_sec
 
 _PENDING_CONFIRMATIONS: dict[str, tuple[str, dict[str, Any]]] = {}
 _PENDING_CONFIRMATIONS_LOCK = threading.RLock()
+_AUTONOMOUS_EXPIRY_TIMERS: dict[str, threading.Timer] = {}
 
 _LAST_USER_CONFIRMATION_TEXT = ""
 _SCREEN_APPROVAL_SCOPE_UNTIL = 0.0
 _SCREEN_TOOLS = {"take_screenshot", "analyze_screen", "inspect_screen_selection_or_cursor"}
+
+
+def _enqueue_code_event(message: str) -> None:
+    try:
+        from proactive_engine import enqueue_suggestion
+        if not enqueue_suggestion(message):
+            print("[cockpit-ui] Live event queue is unavailable.")
+    except Exception as exc:
+        print(f"[cockpit-ui] Could not queue code result: {type(exc).__name__}: {exc}")
+
+
+def _cancel_autonomous_expiry(token: str) -> None:
+    with _PENDING_CONFIRMATIONS_LOCK:
+        timer = _AUTONOMOUS_EXPIRY_TIMERS.pop(token, None)
+    if timer is not None:
+        timer.cancel()
+
+
+def _schedule_autonomous_expiry(token: str, code_hash: str, expires_at: float) -> None:
+    delay = max(0.0, expires_at - time.time())
+    timer = threading.Timer(delay, _expire_autonomous_task, args=(token, code_hash))
+    timer.daemon = True
+    with _PENDING_CONFIRMATIONS_LOCK:
+        previous = _AUTONOMOUS_EXPIRY_TIMERS.pop(token, None)
+        _AUTONOMOUS_EXPIRY_TIMERS[token] = timer
+    if previous is not None:
+        previous.cancel()
+    timer.start()
+
+
+def _expire_autonomous_task(token: str, expected_hash: str) -> None:
+    expired = False
+    with _PENDING_CONFIRMATIONS_LOCK:
+        pending = _PENDING_CONFIRMATIONS.get(token)
+        if pending and pending[0] == "execute_autonomous_task":
+            payload = pending[1]
+            if payload.get("code_hash") == expected_hash:
+                remaining = float(payload.get("expires_at", 0)) - time.time()
+                if remaining > 0:
+                    _schedule_autonomous_expiry(token, expected_hash, time.time() + remaining + 0.05)
+                    return
+                _PENDING_CONFIRMATIONS.pop(token, None)
+                expired = True
+        _AUTONOMOUS_EXPIRY_TIMERS.pop(token, None)
+    if expired:
+        _save_pending_confirmations()
+        _enqueue_code_event("[CODE_EXPIRED]")
+        print(f"[cockpit-ui] Task {token} expired.")
 
 
 def clear_screen_approval_scope() -> None:

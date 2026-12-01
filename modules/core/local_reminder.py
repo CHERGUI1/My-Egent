@@ -39,11 +39,10 @@ def schedule_local_reminder(minutes: float, message: str) -> dict[str, Any]:
                 ui.remove_timer_entry(reminder_id)
         except Exception:
             pass
-        # 1. Enqueue directly to Jarvis's Live voice queue
+        # 1. Schedule delivery safely onto Jarvis's Live event loop.
         try:
-            from proactive_engine import _suggestion_queue
-            if _suggestion_queue is not None:
-                _suggestion_queue.put_nowait(f"[TIMER_DUE] {reminder_text}")
+            from proactive_engine import enqueue_suggestion
+            if enqueue_suggestion(f"[TIMER_DUE] {reminder_text}"):
                 print(f"[local-reminder:{reminder_id}] Dispatched to Jarvis Live Voice!")
                 return
         except Exception as e:

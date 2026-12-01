@@ -31,15 +31,40 @@ CHECK_INTERVAL  = int(os.getenv("JARVIS_PROACTIVE_INTERVAL", "30"))  # check eve
 
 _last_fired: dict[str, float] = defaultdict(float)       # topic -> last fire timestamp
 _suggestion_queue: asyncio.Queue[str] | None = None       # injected by main.py
+_suggestion_loop: asyncio.AbstractEventLoop | None = None
 _lock = threading.Lock()
 _active_app_cache: str = ""                               # last known active app
 
 # ------------------------------------------------------------------ QUEUE INTERFACE
 
-def set_suggestion_queue(q: asyncio.Queue[str]) -> None:
-    """Called once by main.py to wire up the injection channel."""
-    global _suggestion_queue
+def set_suggestion_queue(q: asyncio.Queue[str], loop: asyncio.AbstractEventLoop | None = None) -> None:
+    """Called once by main.py to wire up the thread-safe injection channel."""
+    global _suggestion_queue, _suggestion_loop
     _suggestion_queue = q
+    try:
+        _suggestion_loop = loop or asyncio.get_running_loop()
+    except RuntimeError:
+        _suggestion_loop = loop
+
+
+def enqueue_suggestion(message: str) -> bool:
+    """Schedule a message on the Live event loop from any thread."""
+    queue = _suggestion_queue
+    loop = _suggestion_loop
+    if queue is None or loop is None or loop.is_closed() or not loop.is_running():
+        return False
+
+    def put() -> None:
+        try:
+            queue.put_nowait(str(message))
+        except asyncio.QueueFull:
+            print("[proactive] suggestion queue is full; event dropped")
+
+    try:
+        loop.call_soon_threadsafe(put)
+        return True
+    except RuntimeError:
+        return False
 
 
 def _can_fire(topic: str) -> bool:
@@ -56,12 +81,8 @@ def _fire(topic: str, message: str) -> None:
         return
     with _lock:
         _last_fired[topic] = time.time()
-    if _suggestion_queue is not None:
-        try:
-            _suggestion_queue.put_nowait(message)
-            print(f"[proactive] fired topic='{topic}': {message[:80]}")
-        except asyncio.QueueFull:
-            pass  # never block; drop if queue full
+    if enqueue_suggestion(message):
+        print(f"[proactive] fired topic='{topic}': {message[:80]}")
 
 
 # ------------------------------------------------------------------ SUGGESTION RULES
