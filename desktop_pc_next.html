@@ -262,7 +262,7 @@
         <div id="settingsFolderAccessList" class="approval-list" aria-live="polite"></div>
         <div class="result-actions" style="margin:14px 0"><button id="pickFolderButton" class="primary" type="button">Add folder</button><span id="folderGrantStatus" class="meta" aria-live="polite"></span></div>
         <div id="folderGrantEditor" hidden style="display:none;grid-template-columns:minmax(220px,2fr) 1fr 1fr auto;gap:10px;align-items:end;margin:12px 0">
-          <label>Selected folder<input id="folderGrantPath" readonly></label>
+          <label>Selected folder<input id="folderGrantPath" placeholder="Choose a folder or enter its full path"></label>
           <label>Access<select id="folderGrantLevel"><option value="read">Read</option><option value="read_write">Read and write</option><option value="full">Full</option></select></label>
           <label>Duration (minutes, optional)<input id="folderGrantDuration" type="number" min="1" max="525600" placeholder="No expiry"></label>
           <button id="saveFolderGrant" class="primary" type="button">Save permission</button>
