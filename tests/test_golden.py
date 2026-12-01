@@ -273,3 +273,24 @@ def test_model_instructions_prefer_tools_then_code_then_screen():
     assert "(2) use sandbox code" in task_prompt
     assert "(3) use screen interaction last" in task_prompt
     assert "Read user files with file tools, never generated Python." in task_prompt
+
+
+def test_folder_permission_changes_require_local_panel_session():
+    from email.message import Message
+    from approval_endpoint import get_session_token
+    from dashboard.routes import make_handler
+
+    handler_type = make_handler("dashboard-token", None, "", None)
+    handler = object.__new__(handler_type)
+    handler.client_address = ("127.0.0.1", 12345)
+    handler.headers = Message()
+    handler.headers["Host"] = "127.0.0.1:8000"
+    handler.headers["Origin"] = "http://127.0.0.1:8000"
+    handler.headers["X-Jarvis-Session-Token"] = get_session_token()
+    assert handler._folder_policy_panel_authorized() is True
+
+    handler.client_address = ("192.168.1.20", 12345)
+    assert handler._folder_policy_panel_authorized() is False
+    handler.client_address = ("127.0.0.1", 12345)
+    handler.headers.replace_header("Origin", "https://evil.example")
+    assert handler._folder_policy_panel_authorized() is False
