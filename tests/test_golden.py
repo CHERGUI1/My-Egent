@@ -258,3 +258,18 @@ def test_folder_grant_rejects_junction_escape(monkeypatch):
         if completed.returncode != 0:
             pytest.skip(f"Windows junction creation unavailable: {completed.stderr.strip()}")
         assert tools_files.read_text_file(str(junction / "secret.txt"))["ok"] is False
+
+
+def test_model_instructions_prefer_tools_then_code_then_screen():
+    main_source = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
+    from modules.core.task_orchestrator import _system_prompt
+    expected_order = "(1) call a direct local tool"
+    assert expected_order in main_source
+    assert "(2) use sandbox code" in main_source
+    assert "(3) use the screen as a last resort" in main_source
+    assert "Read user files with file tools, never through generated code." in main_source
+    task_prompt = _system_prompt("test", "", set())
+    assert "(1) use a direct tool" in task_prompt
+    assert "(2) use sandbox code" in task_prompt
+    assert "(3) use screen interaction last" in task_prompt
+    assert "Read user files with file tools, never generated Python." in task_prompt
