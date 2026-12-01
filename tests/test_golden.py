@@ -784,3 +784,15 @@ def test_failed_live_steps_render_red_and_do_not_claim_voice_approval():
     assert "failed?'×'" in dashboard
 
 
+def test_folder_access_decision_updates_mission_banner_and_history():
+    root = Path(__file__).resolve().parents[1]
+    dashboard = (root / "desktop_pc_next.html").read_text(encoding="utf-8")
+    main_source = (root / "main.py").read_text(encoding="utf-8")
+    assert "async function waitForFolderDecision(requestId" in dashboard
+    assert "['executed','rejected','execution_failed','expired']" in dashboard
+    assert "await refreshFolderAccessRequests();await loadPermissions();await refreshAll()" in dashboard
+    assert "rejected:'Rejected'" in dashboard
+    assert "async def watch_folder_access_decisions()" in main_source
+    assert 'msg.startswith("[PENDING_RESULT ")' in main_source
+
+
