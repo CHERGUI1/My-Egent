@@ -305,17 +305,12 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                         self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Choose allow_once, add_folder, or reject."})
                         return
                     request_id = str(body.get("request_id", ""))
-                    request = folder_policy.record_access_decision(request_id, decision)
-                    if request is None:
-                        self._respond(HTTPStatus.CONFLICT, {"ok": False, "error": "This folder request is missing, expired, or already decided."})
+                    from tools import resolve_decision
+                    result = resolve_decision(request_id, decision)
+                    if not result.get("ok"):
+                        self._respond(HTTPStatus.CONFLICT, result)
                         return
-                    self._respond(HTTPStatus.ACCEPTED, {
-                        "ok": True,
-                        "status": "decision_saved",
-                        "decision": decision,
-                        "request_id": request_id,
-                        "message": "Decision saved. JARVIS will execute the prepared action and report its result.",
-                    })
+                    self._respond(HTTPStatus.ACCEPTED, {**result, "message": "Decision saved. JARVIS will execute the prepared action and report its result."})
                 else:
                     removed = folder_policy.remove_grant(str(body.get("path", "")))
                     self._respond(HTTPStatus.OK, {"ok": True, "removed": removed, "grants": folder_policy.list_grants(include_expired=True)})
@@ -2199,31 +2194,10 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 if not permission_token or len(permission_token) > 64:
                     self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "A valid approval token is required."})
                     return
-                from tools import list_pending_confirmations
-                pending_item = next((item for item in list_pending_confirmations() if item.get("token") == permission_token), None)
-                if clean_path == "/api/permissions/approve":
-                    from tools import approve_pending_confirmation
-                    result = approve_pending_confirmation(permission_token)
-                else:
-                    from tools import reject_pending_confirmation
-                    result = reject_pending_confirmation(permission_token)
-                if pending_item and TASK_LEDGER:
-                    tool_name = pending_item.get("tool")
-                    matching = []
-                    for task in TASK_LEDGER.active():
-                        if task.get("state") not in {"awaiting_confirmation", "running"}:
-                            continue
-                        if any((event.get("metadata") or {}).get("tool") == tool_name for event in task.get("events", [])[-6:]):
-                            matching.append(task)
-                    if matching:
-                        task = matching[-1]
-                        if clean_path == "/api/permissions/reject" and result.get("ok"):
-                            TASK_LEDGER.update(task["id"], "cancelled", "User rejected the pending action; it was not executed.")
-                        elif clean_path == "/api/permissions/approve":
-                            state = "completed" if result.get("ok") else "failed"
-                            detail = result.get("message") or result.get("error") or "Approved action finished."
-                            TASK_LEDGER.update(task["id"], state, str(detail))
-                self._respond(HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST, result)
+                from tools import resolve_decision
+                result = resolve_decision(permission_token, clean_path.endswith("/approve"))
+                status = HTTPStatus.ACCEPTED if result.get("ok") else HTTPStatus.CONFLICT
+                self._respond(status, result)
                 return
 
             if clean_path == "/api/settings":

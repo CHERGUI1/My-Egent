@@ -2282,27 +2282,12 @@ def prepare_autonomous_task(instruction: str, code: str, tag: str = "") -> dict[
     _persist_pending_confirmation(token)
     _schedule_autonomous_expiry(token, code_hash, pending_payload["expires_at"])
 
-    # 3. Popup UI Approval Card (Physical UI Click ONLY, voice approval strictly disabled)
-    try:
-        from ui_dashboard import get_dashboard
-        ui = get_dashboard()
-        if ui:
-            ui.show_approval_request(
-                task_name=instruction,
-                code=code,
-                packages=[tag] if tag else [],
-                files=[],
-                callback=lambda approved: _handle_ui_decision(token, code_hash, approved)
-            )
-    except Exception as e:
-        print(f"[tools] UI card notification error: {e}")
-
     return {
         "ok": True,
         "awaiting_approval": True,
         "confirmation_token": token,
-        "message": f"Code prepared for '{instruction}'. It is displayed on your screen. You MUST click 'Approve' in the UI cockpit within 5 minutes to run it. Voice approval is disabled for security.",
-        "_user_visible_outcome": f"PENDING PHYSICAL APPROVAL: The Python script is displayed in your Cockpit. Please review and click 'Approve' on your screen."
+        "message": f"Code prepared for '{instruction}'. Review and decide in the web panel within 5 minutes. Voice approval is disabled for security.",
+        "_user_visible_outcome": "PENDING WEB PANEL APPROVAL: The exact Python code is queued for review in the local web panel."
     }
 
 
@@ -2346,58 +2331,8 @@ def _verify_and_execute_task(arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_ui_decision(token: str, expected_hash: str, approved: bool) -> None:
-    """Callback triggered ONLY by physical click on Desktop Cockpit UI."""
-    expired = False
-    rejected = False
-    payload: dict[str, Any] | None = None
-    with _PENDING_CONFIRMATIONS_LOCK:
-        pending = _PENDING_CONFIRMATIONS.get(token)
-        if not pending:
-            print(f"[cockpit-ui] Task {token} expired or missing.")
-            return
-
-        name, payload = pending
-        # Verify hash integrity and expiry
-        if time.time() > payload.get("expires_at", 0):
-            _PENDING_CONFIRMATIONS.pop(token, None)
-            _remove_pending_confirmation(token)
-            expired = True
-        elif payload.get("code_hash") != expected_hash:
-            _PENDING_CONFIRMATIONS.pop(token, None)
-            _remove_pending_confirmation(token)
-            _cancel_autonomous_expiry(token)
-            print(f"[cockpit-ui] Security alert: Code hash mismatch for task {token}!")
-            return
-        elif approved:
-            _PENDING_CONFIRMATIONS.pop(token, None)
-            _remove_pending_confirmation(token)
-        else:
-            _PENDING_CONFIRMATIONS.pop(token, None)
-            _remove_pending_confirmation(token)
-            rejected = True
-
-    _cancel_autonomous_expiry(token)
-    if expired:
-        _enqueue_code_event("[CODE_EXPIRED]")
-        print(f"[cockpit-ui] Task {token} expired.")
-        return
-    if rejected:
-        _enqueue_code_event("[CODE_REJECTED]")
-        print(f"[cockpit-ui] Task {token} rejected by user.")
-        return
-
-    try:
-        import smart_runtime
-        res = smart_runtime.run_task(
-            instruction=payload.get("instruction", ""),
-            code=payload.get("code", ""),
-            tag=payload.get("tag", "")
-        )
-    except Exception as exc:
-        res = {"ok": False, "stdout": "", "error": f"{type(exc).__name__}: {exc}"}
-    stdout = str(res.get("stdout") or res.get("error") or "").replace("\r", " ").replace("\n", " ")[:300]
-    _enqueue_code_event(f"[CODE_RESULT ok={str(bool(res.get('ok'))).lower()} stdout={stdout}]")
-    print(f"[cockpit-ui] Task {token} executed with result: {res.get('ok')}")
+    """Disabled: code approvals are submitted only from the authenticated web panel."""
+    print("[cockpit-ui] Code approval cards are disabled; use the local web panel.")
 
 
 def get_jarvis_diagnostics() -> dict[str, Any]:

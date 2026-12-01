@@ -221,31 +221,17 @@ def _register_code_task(token, *, expires_at=None):
     return code_hash
 
 
-def test_code_card_approve_executes_and_queues_bounded_result(monkeypatch):
-    events = []
-    token = "golden-approve"
+def test_cockpit_code_approval_path_is_disabled(monkeypatch):
+    token = "golden-cockpit-disabled"
     code_hash = _register_code_task(token)
-    monkeypatch.setattr(tools, "_save_pending_confirmations", lambda: None)
-    monkeypatch.setattr(tools, "_enqueue_code_event", events.append)
-    monkeypatch.setattr("smart_runtime.run_task", lambda **kwargs: {"ok": True, "stdout": "x" * 400})
+    monkeypatch.setattr("smart_runtime.run_task", lambda **kwargs: pytest.fail("Cockpit must not execute code"))
 
     tools._handle_ui_decision(token, code_hash, True)
 
-    assert events[0].startswith("[CODE_RESULT ok=true stdout=")
-    assert len(events[0].split("stdout=", 1)[1][:-1]) == 300
-
-
-def test_code_card_reject_queues_rejection_without_running(monkeypatch):
-    events = []
-    token = "golden-reject"
-    code_hash = _register_code_task(token)
-    monkeypatch.setattr(tools, "_save_pending_confirmations", lambda: None)
-    monkeypatch.setattr(tools, "_enqueue_code_event", events.append)
-    monkeypatch.setattr("smart_runtime.run_task", lambda **kwargs: pytest.fail("rejected code ran"))
-
-    tools._handle_ui_decision(token, code_hash, False)
-
-    assert events == ["[CODE_REJECTED]"]
+    assert token in tools._PENDING_CONFIRMATIONS
+    ui_source = Path("ui_dashboard.py").read_text(encoding="utf-8")
+    assert 'self.notebook.add(self.tab_approval' not in ui_source
+    assert "ui.show_approval_request(" not in Path("tools.py").read_text(encoding="utf-8")
 
 
 def test_code_card_expiry_queues_expired_event(monkeypatch):

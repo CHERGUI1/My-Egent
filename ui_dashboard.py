@@ -83,17 +83,13 @@ class JarvisCockpit(tk.Tk):
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=20, pady=10)
 
-        # Tab 1: Code Approval Center
-        self.tab_approval = tk.Frame(self.notebook, bg=BG_DARK, padx=10, pady=10)
-        self.notebook.add(self.tab_approval, text="🛡️ Code Approvals")
-        self._build_approval_tab()
-
-        # Tab 2: Active Timers & Tasks
+        # Approval decisions are handled only by the authenticated web panel.
+        # Keep the Cockpit focused on active timers and the audit view.
         self.tab_timers = tk.Frame(self.notebook, bg=BG_DARK, padx=10, pady=10)
         self.notebook.add(self.tab_timers, text="⏱️ Active Timers")
         self._build_timers_tab()
 
-        # Tab 3: Security Audit Log
+        # Security Audit Log
         self.tab_audit = tk.Frame(self.notebook, bg=BG_DARK, padx=10, pady=10)
         self.notebook.add(self.tab_audit, text="📋 Audit Log")
         self._build_audit_tab()
@@ -267,24 +263,8 @@ class JarvisCockpit(tk.Tk):
             self.audit_viewer.insert(tk.END, "No audit logs recorded yet.\n")
 
     def show_approval_request(self, task_name: str, code: str, packages: list[str], files: list[str], callback: Callable[[bool], None]):
-        """Pop up the approval card for Mohamed-Amine to inspect."""
-        self._pending_approval = {"task": task_name, "code": code}
-        self._approval_callback = callback
-
-        self.no_approval_lbl.pack_forget()
-        self.task_lbl.config(text=f"Task: {task_name}")
-        details = f"Required Packages: {', '.join(packages) if packages else 'Standard Lib'}\nStaged Files: {', '.join(files) if files else 'None'}"
-        self.details_lbl.config(text=details)
-
-        self.code_viewer.delete("1.0", tk.END)
-        self.code_viewer.insert(tk.END, code)
-
-        self.approval_content.pack(fill=tk.BOTH, expand=True)
-        self.notebook.select(self.tab_approval)
-        self.deiconify()
-        self.lift()
-        self.attributes("-topmost", True)
-        self.after(500, lambda: self.attributes("-topmost", False))
+        """Compatibility no-op: approval cards now appear only in the web panel."""
+        print("[cockpit-ui] Approval request kept in the web panel.")
 
     def _on_approve(self):
         if self._approval_callback:
