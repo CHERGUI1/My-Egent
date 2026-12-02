@@ -222,57 +222,71 @@ class ModelRouter:
         system_instruction: str = "",
         max_output_tokens: int | None = None,
     ) -> str:
-        """Execute text generation with seamless automatic key rotation on 429."""
-        model = self.get_model_for_task(task)
-        attempts = max(1, len(self._keys))
+        """Execute text generation with unified QuotaManager failover."""
+        from modules.core.routing_manager import ErrorKind, get_quota_manager
 
-        for _ in range(attempts):
-            client, key_state = self._get_active_client()
+        if not self._keys:
+            self._reload_keys()
+        if not self._keys:
+            raise ValueError("No Gemini API keys configured. Please add an API key.")
+
+        model = self.get_model_for_task(task)
+        qm = get_quota_manager()
+        total = len(self._keys)
+        start_idx = 1 if total >= 2 else 0
+        ordered_indices = [(start_idx + offset) % total for offset in range(total)]
+
+        last_exc: Exception | None = None
+        for idx in ordered_indices:
+            if not qm.is_available("Gemini", model, idx):
+                continue
+            key_state = self._keys[idx]
+            client = genai.Client(api_key=key_state.key)
+            config = gtypes.GenerateContentConfig()
+            if system_instruction:
+                config.system_instruction = system_instruction
+            if max_output_tokens:
+                config.max_output_tokens = max_output_tokens
+
             try:
                 key_state.requests_count += 1
-                config = gtypes.GenerateContentConfig()
-                if system_instruction:
-                    config.system_instruction = system_instruction
-                if max_output_tokens:
-                    config.max_output_tokens = max_output_tokens
-
                 resp = client.models.generate_content(
                     model=model,
                     contents=prompt,
                     config=config,
                 )
+                qm.record_success("Gemini", model, idx)
                 return resp.text or ""
             except Exception as exc:
-                err_str = str(exc).lower()
+                last_exc = exc
                 key_state.errors_count += 1
                 key_state.last_error_time = time.time()
                 key_state.last_error_msg = str(exc)
+                kind = qm.record_failure("Gemini", model, idx, str(exc))
 
-                if "429" in err_str or "quota" in err_str or "resource_exhausted" in err_str:
-                    logger.warning(f"Key {key_state.key[:6]}... hit quota. Switching to next key...")
-                    with self._lock:
-                        self._current_key_idx = (self._current_key_idx + 1) % len(self._keys)
+                if kind in (ErrorKind.RATE_LIMIT_MINUTE, ErrorKind.RATE_LIMIT_DAY, ErrorKind.INVALID_KEY):
+                    logger.warning(f"Gemini key #{idx} hit {kind.value} on {model}; trying next key...")
                     continue
-                elif any(m in err_str for m in ("404", "503", "not_found", "unavailable", "high demand")):
-                    # Automatic fallback for deprecated or overloaded models
+                if kind == ErrorKind.MODEL_UNAVAILABLE:
                     fallbacks = ["gemini-3.1-flash-lite", "gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"]
                     for fb in fallbacks:
-                        if fb == model:
+                        if fb == model or not qm.is_available("Gemini", fb, idx):
                             continue
                         try:
-                            logger.info(f"Trying fallback model {fb} for task {task}...")
                             resp = client.models.generate_content(
                                 model=fb,
                                 contents=prompt,
                                 config=config,
                             )
+                            qm.record_success("Gemini", fb, idx)
                             return resp.text or ""
-                        except Exception:
+                        except Exception as fb_exc:
+                            qm.record_failure("Gemini", fb, idx, str(fb_exc))
                             continue
-                    raise exc
-                else:
-                    raise exc
+                raise exc
 
+        if last_exc is not None:
+            raise last_exc
         raise RuntimeError("All Gemini API keys in the pool failed or hit rate limits.")
 
 

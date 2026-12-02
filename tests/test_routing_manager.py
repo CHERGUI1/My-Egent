@@ -1,0 +1,237 @@
+"""Unit & integration tests for unified routing, OpenRouter tool whitelist, persistent PT quotas, and privacy."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+from types import SimpleNamespace
+
+import modules.core.routing_manager as rm
+import modules.core.task_orchestrator as orchestrator
+import tools
+from modules.core.routing_manager import (
+    OPENROUTER_ROUTINE_TOOLS,
+    ErrorKind,
+    QuotaManager,
+    TaskTier,
+    classify_api_error,
+    classify_task,
+    seconds_until_next_day_pt,
+)
+
+
+def test_ambiguous_request_defaults_to_general_on_gemini(monkeypatch):
+    monkeypatch.setattr(rm, "TASK_PROVIDER_ORDER", ("openrouter", "gemini"))
+    cls = classify_task("ما رأيك في هذا الموضوع الغامض؟")
+    assert cls.tier == TaskTier.GENERAL
+    assert cls.reason == "default_general"
+
+    qm = QuotaManager(state_file=rm.ROOT_DIR / "work" / "test_unused_quota.json")
+    routes = qm.plan_routes(cls, gemini_keys=["AIzaKey0", "AIzaKey1"], openrouter_keys=["sk-or-0"])
+    assert routes[0].provider == "Gemini"
+    assert routes[0].model == "gemini-3.1-flash-lite"
+    assert routes[0].key_index == 1
+
+
+def test_routine_task_uses_fast_model_with_routine_cues():
+    cls = classify_task("كم الساعة الآن في طنجة؟", selected_tools={"get_current_time"})
+    assert cls.tier == TaskTier.ROUTINE
+    assert cls.privacy_sensitive is False
+    assert cls.allow_openrouter is True
+
+
+def test_openrouter_outgoing_request_contains_only_routine_tool_whitelist(monkeypatch, tmp_path):
+    monkeypatch.setattr(rm, "ROUTING_LOG_FILE", tmp_path / "routing_log.jsonl")
+    monkeypatch.setattr(rm, "TASK_PROVIDER_ORDER", ("openrouter", "gemini"))
+    qm = QuotaManager(state_file=tmp_path / "quota_state.json")
+    monkeypatch.setattr(rm, "_QUOTA_MANAGER", qm)
+    monkeypatch.setattr(rm, "get_api_keys", lambda: ["AIzaKey0"])
+    monkeypatch.setattr(rm, "get_openrouter_api_keys", lambda: ["sk-or-0"])
+
+    # Even if mixed (routine + private/code) declarations are passed directly to _run_openrouter
+    # (independent of privacy_sensitive), outgoing HTTP payload must contain ONLY OPENROUTER_ROUTINE_TOOLS.
+    mixed_declarations = [
+        {"name": "get_weather", "description": "weather", "parameters": {"type": "OBJECT", "properties": {}}},
+        {"name": "read_text_file", "description": "read file", "parameters": {"type": "OBJECT", "properties": {}}},
+        {"name": "execute_autonomous_task", "description": "run code", "parameters": {"type": "OBJECT", "properties": {}}},
+        {"name": "send_whatsapp_message", "description": "whatsapp", "parameters": {"type": "OBJECT", "properties": {}}},
+    ]
+
+    captured_payloads = []
+    call_count = {"n": 0}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured_payloads.append(json)
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "choices": [
+                        {
+                            "message": {
+                                "tool_calls": [
+                                    {"id": "c1", "function": {"name": "get_weather", "arguments": "{}"}}
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+        return SimpleNamespace(
+            status_code=200,
+            text="",
+            json=lambda: {"choices": [{"message": {"content": "الطقس معتدل."}}]},
+        )
+
+    monkeypatch.setattr(orchestrator.httpx, "post", fake_post)
+    monkeypatch.setattr(tools, "execute_tool", lambda name, args: {"ok": True, "temp": 21})
+
+    # 1. Direct _run_openrouter path with mixed declarations
+    route = orchestrator.Route("OpenRouter", "nvidia/nemotron-3.5-lightning:free", "sk-or-0", 0)
+    res_direct = orchestrator._run_openrouter(
+        route,
+        "ما هو الطقس الآن؟",
+        "",
+        mixed_declarations,
+        {d["name"] for d in mixed_declarations},
+    )
+    assert res_direct["ok"] is True
+
+    # 2. Full run_task path for a routine request
+    routine_decls = [mixed_declarations[0]]
+    monkeypatch.setattr(
+        orchestrator,
+        "_selected_tool_declarations",
+        lambda _req: (routine_decls, {"get_weather"}),
+    )
+    call_count["n"] = 0
+    res_full = orchestrator.run_task("ما هو الطقس الآن؟")
+    assert res_full["ok"] is True
+    assert len(captured_payloads) >= 2
+    for payload in captured_payloads:
+        sent_tool_names = {t["function"]["name"] for t in payload["tools"]}
+        assert sent_tool_names <= OPENROUTER_ROUTINE_TOOLS
+        assert "read_text_file" not in sent_tool_names
+        assert "execute_autonomous_task" not in sent_tool_names
+        assert "send_whatsapp_message" not in sent_tool_names
+
+
+def test_file_task_never_reaches_openrouter(monkeypatch, tmp_path):
+    monkeypatch.setattr(rm, "ROUTING_LOG_FILE", tmp_path / "routing_log.jsonl")
+    monkeypatch.setattr(rm, "TASK_PROVIDER_ORDER", ("openrouter", "gemini"))
+    qm = QuotaManager(state_file=tmp_path / "quota_state.json")
+    monkeypatch.setattr(rm, "_QUOTA_MANAGER", qm)
+    monkeypatch.setattr(rm, "get_api_keys", lambda: ["AIzaKey0"])
+    monkeypatch.setattr(rm, "get_openrouter_api_keys", lambda: ["sk-or-0"])
+
+    def forbid_openrouter(*args, **kwargs):
+        raise AssertionError("OpenRouter must NEVER be called for private/file tasks!")
+
+    monkeypatch.setattr(orchestrator.httpx, "post", forbid_openrouter)
+
+    gemini_turns = iter([
+        SimpleNamespace(
+            function_calls=[SimpleNamespace(name="read_text_file", args={"path": "secret.txt"})],
+            text="",
+            candidates=[],
+        ),
+        SimpleNamespace(function_calls=[], text="تمت قراءة الملف.", candidates=[]),
+    ])
+
+    class FakeGeminiClient:
+        class models:
+            @staticmethod
+            def generate_content(**kwargs):
+                return next(gemini_turns)
+
+    monkeypatch.setattr(orchestrator.genai, "Client", lambda **kwargs: FakeGeminiClient())
+    monkeypatch.setattr(tools, "execute_tool", lambda name, args: {"ok": True, "content": "hello"})
+
+    res = orchestrator.run_task("اقرأ الملف secret.txt")
+    assert res["ok"] is True
+    assert res["provider"] == "Gemini"
+
+
+def test_quota_persistence_across_restart_and_pacific_midnight(tmp_path):
+    state_file = tmp_path / "quota_state.json"
+    now = dt.datetime(2026, 12, 2, 10, 0, tzinfo=rm.PACIFIC_TZ).timestamp()
+    expected_secs = seconds_until_next_day_pt(now)
+    assert 13 * 3600 < expected_secs < 15 * 3600  # 10:00 PT -> 00:01 PT next day (~14h)
+
+    qm1 = QuotaManager(state_file=state_file)
+    qm1.record_failure(
+        "Gemini",
+        "gemini-3.8-flash",
+        1,
+        "429 RESOURCE_EXHAUSTED: Requests per day limit: 20",
+        status_code=429,
+        now=now,
+    )
+    qm1.record_failure("OpenRouter", "nvidia/nemotron-3.5-lightning:free", 0, "401 Unauthorized", status_code=401, now=now)
+
+    # Simulate process restart with a fresh QuotaManager reading the same state file
+    qm2 = QuotaManager(state_file=state_file)
+    assert qm2.is_available("Gemini", "gemini-3.8-flash", 1, now=now + 3600) is False
+    # Available after Pacific midnight reset
+    assert qm2.is_available("Gemini", "gemini-3.8-flash", 1, now=now + expected_secs + 5) is True
+    # flash-lite on same key 1 stays ready
+    assert qm2.is_available("Gemini", "gemini-3.1-flash-lite", 1, now=now + 60) is True
+    # 401 key stays permanently disabled across all models
+    assert qm2.is_available("OpenRouter", "google/gemma-4-31b-it:free", 0, now=now + 100_000) is False
+
+
+def test_has_mutated_state_prevents_provider_failover_after_write(monkeypatch, tmp_path):
+    monkeypatch.setattr(rm, "ROUTING_LOG_FILE", tmp_path / "routing_log.jsonl")
+    qm = QuotaManager(state_file=tmp_path / "quota_state.json")
+    monkeypatch.setattr(rm, "_QUOTA_MANAGER", qm)
+    monkeypatch.setattr(rm, "get_api_keys", lambda: ["AIzaKey0", "AIzaKey1"])
+    monkeypatch.setattr(rm, "get_openrouter_api_keys", lambda: [])
+
+    calls_seen = []
+
+    class FakeGeminiClient:
+        def __init__(self, api_key=None):
+            self.api_key = api_key
+
+        class models:
+            @staticmethod
+            def generate_content(**kwargs):
+                calls_seen.append(kwargs.get("model"))
+                if len(calls_seen) == 1:
+                    return SimpleNamespace(
+                        function_calls=[SimpleNamespace(name="manage_file", args={"operation": "write_text", "path": "a.txt", "content": "x"})],
+                        text="",
+                        candidates=[],
+                    )
+                raise RuntimeError("500 Internal error mid-task")
+
+    monkeypatch.setattr(orchestrator.genai, "Client", lambda api_key=None: FakeGeminiClient(api_key))
+    monkeypatch.setattr(tools, "execute_tool", lambda name, args: {"ok": True, "operation": "write_text"})
+
+    res = orchestrator.run_task("أنشئ ملف a.txt واكتب فيه x")
+    assert res["ok"] is False
+    assert res.get("partial") is True
+    assert "No other provider was started to avoid repeating actions" in res["error"]
+    assert len(calls_seen) == 2  # Stopped immediately without starting second route
+
+
+def test_routing_log_excludes_task_text_and_raw_keys(monkeypatch, tmp_path):
+    log_path = tmp_path / "routing_log.jsonl"
+    monkeypatch.setattr(rm, "ROUTING_LOG_FILE", log_path)
+    qm = QuotaManager(state_file=tmp_path / "quota_state.json")
+    secret_user_text = "ULTRA_SECRET_USER_PROMPT_XYZ"
+    cls = classify_task(secret_user_text, selected_tools={"get_weather"})
+    qm.log_route_event(
+        purpose="task",
+        classification=cls,
+        provider="Gemini",
+        model="gemini-3.1-flash-lite",
+        key_index=1,
+        outcome="completed",
+        reason=cls.reason,
+        latency_ms=123.4,
+    )
+    raw = log_path.read_text(encoding="utf-8")
+    assert secret_user_text not in raw
+    assert "AIza" not in raw and "AQ." not in raw and "sk-or-" not in raw

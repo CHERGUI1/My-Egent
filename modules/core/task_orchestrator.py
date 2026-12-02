@@ -5,6 +5,7 @@ import json
 import os
 import re
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -339,30 +340,21 @@ def _provider_order(complex_task: bool) -> list[str]:
     return ["openrouter", "gemini"] if complex_task else ["gemini", "openrouter"]
 
 
-def _routes(task: str) -> list[Route]:
-    complex_task = _is_complex_task(task)
-    gemini_keys = get_api_keys()
-    router_keys = get_openrouter_api_keys()
-    fast_models = [MODEL_ROLE_FAST_TOOLS, *MODEL_ROLE_FAST_TOOLS_FALLBACKS]
-    task_models = [MODEL_ROLE_TASK, *MODEL_ROLE_TASK_FALLBACKS, *fast_models]
-    router_models = list(OPENROUTER_TASK_MODELS)
-    if not router_models:
-        router_models = [os.getenv("OPENROUTER_MODEL", "nvidia/nemotron-3.5-lightning:free").strip()]
-    router_models = list(dict.fromkeys(model for model in router_models if model))
+def _routes(task: str, allowed: set[str] | None = None) -> list[Route]:
+    from modules.core.routing_manager import classify_task, get_quota_manager
 
-    routes: list[Route] = []
-    for provider in _provider_order(complex_task):
-        provider_routes: list[Route] = []
-        if provider == "gemini" and gemini_keys:
-            models = task_models if complex_task else [*fast_models, MODEL_ROLE_TASK]
-            provider_routes.extend(Route("Gemini", model, key, index) for model in dict.fromkeys(models) for index, key in enumerate(gemini_keys))
-        elif provider == "openrouter" and router_keys:
-            provider_routes.extend(Route("OpenRouter", model, key, index) for model in router_models for index, key in enumerate(router_keys))
-        routes.extend(provider_routes[:MAX_ROUTE_ATTEMPTS_PER_PROVIDER])
-    return routes
+    classification = classify_task(task, selected_tools=allowed)
+    planned = get_quota_manager().plan_routes(
+        classification,
+        purpose="task",
+        max_routes_per_provider=MAX_ROUTE_ATTEMPTS_PER_PROVIDER,
+    )
+    return [Route(p.provider, p.model, p.key, p.key_index) for p in planned]
 
 
 def _openrouter_tools(declarations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    from modules.core.routing_manager import OPENROUTER_ROUTINE_TOOLS
+
     def normalize_schema(value: Any) -> Any:
         if isinstance(value, list):
             return [normalize_schema(item) for item in value]
@@ -376,6 +368,12 @@ def _openrouter_tools(declarations: list[dict[str, Any]]) -> list[dict[str, Any]
                 converted[key] = normalize_schema(item)
         return converted
 
+    safe_declarations = [
+        declaration
+        for declaration in declarations
+        if declaration.get("name") in OPENROUTER_ROUTINE_TOOLS
+    ]
+
     return [
         {
             "type": "function",
@@ -385,7 +383,7 @@ def _openrouter_tools(declarations: list[dict[str, Any]]) -> list[dict[str, Any]
                 "parameters": normalize_schema(declaration.get("parameters", {"type": "OBJECT", "properties": {}})),
             },
         }
-        for declaration in declarations
+        for declaration in safe_declarations
     ]
 
 
@@ -610,7 +608,9 @@ def _run_openrouter(route: Route, task: str, context: str, declarations: list[di
                     "error": f"OpenRouter failed with HTTP {response.status_code} after {executed} tool step(s) with mutating action(s); no other provider was started to avoid repeating actions.",
                     "steps": executed,
                 }
-            raise RuntimeError(f"OpenRouter returned HTTP {response.status_code}: {response.text[:400]}")
+            err = RuntimeError(f"OpenRouter returned HTTP {response.status_code}: {response.text[:400]}")
+            setattr(err, "status_code", response.status_code)
+            raise err
         try:
             from api_usage_tracker import record_api_call
             record_api_call("OpenRouter", route.model, success=True)
@@ -723,25 +723,62 @@ def run_task(task: str) -> dict[str, Any]:
             set_active_model("Local", "Discord channel index", "voice-channel lookup", "completed")
             return {**result, "provider": "Local", "model": "Discord channel index", "steps": 1}
         set_active_model("Local", "Discord channel index", "voice-channel lookup", "failed")
+    from modules.core.routing_manager import OPENROUTER_ROUTINE_TOOLS, classify_task, get_quota_manager
+
     declarations, allowed = _selected_tool_declarations(request)
-    routes = _routes(request)
+    classification = classify_task(request, selected_tools=allowed)
+    qm = get_quota_manager()
+    planned = qm.plan_routes(
+        classification,
+        purpose="task",
+        max_routes_per_provider=MAX_ROUTE_ATTEMPTS_PER_PROVIDER,
+    )
+    routes = [Route(p.provider, p.model, p.key, p.key_index) for p in planned]
     if not routes:
         set_active_model("Router", "unavailable", "task planner", "failed")
         return {"ok": False, "error": "No task model is available. Configure Gemini keys or an OpenRouter key in Settings."}
 
     context = recent_context(limit=12)
-    complex_task = _is_complex_task(request)
     route_errors: list[str] = []
     for index, route in enumerate(routes):
         set_active_model(route.provider, route.model, "task planner", "working")
-        _progress(f"Planning with {route.provider} / {route.model} ({'multi-step' if complex_task else 'quick task'}).")
+        _progress(f"Planning with {route.provider} / {route.model} ({classification.tier.value}).")
+        t0 = time.perf_counter()
         try:
-            result = _run_openrouter(route, request, context, declarations, allowed) if route.provider == "OpenRouter" else _run_gemini(route, request, context, declarations, allowed)
+            if route.provider == "OpenRouter":
+                or_decls = [d for d in declarations if d.get("name") in OPENROUTER_ROUTINE_TOOLS]
+                or_allowed = allowed & OPENROUTER_ROUTINE_TOOLS
+                result = _run_openrouter(route, request, context, or_decls, or_allowed)
+            else:
+                result = _run_gemini(route, request, context, declarations, allowed)
+            latency_ms = (time.perf_counter() - t0) * 1000.0
             if result.pop("no_action", False):
                 route_errors.append(f"{route.provider}/{route.model}: no compatible tool call was produced ({str(result.get('error', ''))[:180]})")
                 set_active_model(route.provider, route.model, "task planner", "failed")
+                qm.log_route_event(
+                    purpose="task",
+                    classification=classification,
+                    provider=route.provider,
+                    model=route.model,
+                    key_index=route.key_index,
+                    outcome="no_action",
+                    reason=classification.reason,
+                    latency_ms=latency_ms,
+                )
                 continue
             state = "awaiting_confirmation" if result.get("confirmation_required") or result.get("awaiting_approval") else ("completed" if result.get("ok") else "failed")
+            if result.get("ok") or result.get("confirmation_required") or result.get("awaiting_approval"):
+                qm.record_success(route.provider, route.model, route.key_index)
+            qm.log_route_event(
+                purpose="task",
+                classification=classification,
+                provider=route.provider,
+                model=route.model,
+                key_index=route.key_index,
+                outcome=state,
+                reason=classification.reason,
+                latency_ms=latency_ms,
+            )
             result.setdefault("provider", route.provider)
             result.setdefault("model", route.model)
             set_active_model(route.provider, route.model, "task planner", state)
@@ -750,6 +787,25 @@ def run_task(task: str) -> dict[str, Any]:
             # Only fail over on a route error before a tool action. A tool may
             # already have changed local state, so replaying on another provider
             # could duplicate the action.
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            status_code = getattr(exc, "status_code", None)
+            err_kind = qm.record_failure(
+                route.provider,
+                route.model,
+                route.key_index,
+                str(exc),
+                status_code=status_code,
+            )
+            qm.log_route_event(
+                purpose="task",
+                classification=classification,
+                provider=route.provider,
+                model=route.model,
+                key_index=route.key_index,
+                outcome=f"error:{err_kind.value}",
+                reason=classification.reason,
+                latency_ms=latency_ms,
+            )
             route_errors.append(f"{route.provider}/{route.model}: {type(exc).__name__}: {str(exc)[:260]}")
             set_active_model(route.provider, route.model, "task planner", "failed")
             _progress(f"{route.provider} / {route.model} unavailable; trying the next configured route.")
