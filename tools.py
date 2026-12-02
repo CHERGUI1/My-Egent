@@ -2583,11 +2583,28 @@ def _read_pending_confirmation_rows() -> dict[str, dict[str, Any]]:
         return {}
 
 
+_REPLACE_BACKOFF_SECONDS = (0.01, 0.02, 0.03, 0.05, 0.07, 0.09, 0.12, 0.15, 0.18)
+
+
 def _write_pending_confirmation_rows(rows: dict[str, dict[str, Any]]) -> None:
     PENDING_CONFIRMATIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    temporary = PENDING_CONFIRMATIONS_FILE.with_suffix(".tmp")
+    temporary = PENDING_CONFIRMATIONS_FILE.with_name(
+        f"{PENDING_CONFIRMATIONS_FILE.stem}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+    )
     temporary.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temporary, PENDING_CONFIRMATIONS_FILE)
+    for attempt in range(len(_REPLACE_BACKOFF_SECONDS) + 1):
+        try:
+            os.replace(temporary, PENDING_CONFIRMATIONS_FILE)
+            return
+        except PermissionError as exc:
+            if attempt >= len(_REPLACE_BACKOFF_SECONDS):
+                print(f"[tools] Failed to replace {PENDING_CONFIRMATIONS_FILE}: {type(exc).__name__}: {exc}")
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return
+            time.sleep(_REPLACE_BACKOFF_SECONDS[attempt])
 
 
 def _pending_confirmation_row(token: str, name: str, raw_arguments: dict[str, Any], previous: dict[str, Any] | None = None) -> dict[str, Any]:

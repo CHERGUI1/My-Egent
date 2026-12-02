@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import threading
+import time
 import uuid
 from contextvars import ContextVar
 from contextlib import contextmanager
@@ -96,12 +97,34 @@ def _read_pending() -> dict[str, dict[str, Any]]:
         return {}
 
 
-def _write_pending(rows: dict[str, dict[str, Any]]) -> None:
-    target = _pending_path()
+_REPLACE_BACKOFF_SECONDS = (0.01, 0.02, 0.03, 0.05, 0.07, 0.09, 0.12, 0.15, 0.18)
+
+
+def _atomic_write_json(target: Path, payload: Any) -> bool:
+    """Write JSON atomically using a unique temp file and retry on Windows PermissionError."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"version": 1, "requests": rows}, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temporary, target)
+    temporary = target.with_name(
+        f"{target.stem}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+    )
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    for attempt in range(len(_REPLACE_BACKOFF_SECONDS) + 1):
+        try:
+            os.replace(temporary, target)
+            return True
+        except PermissionError as exc:
+            if attempt >= len(_REPLACE_BACKOFF_SECONDS):
+                print(f"[folder-policy] Failed to replace {target}: {type(exc).__name__}: {exc}")
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return False
+            time.sleep(_REPLACE_BACKOFF_SECONDS[attempt])
+    return False
+
+
+def _write_pending(rows: dict[str, dict[str, Any]]) -> None:
+    _atomic_write_json(_pending_path(), {"version": 1, "requests": rows})
 
 
 @contextmanager
@@ -159,11 +182,8 @@ def record_rejection(path: str | Path, operation: str) -> dict[str, str]:
         "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
     }
     target = _status_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_suffix(".tmp")
     with _LOCK:
-        temporary.write_text(json.dumps({"last_rejection": rejection}, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temporary, target)
+        _atomic_write_json(target, {"last_rejection": rejection})
     return rejection
 
 
@@ -295,9 +315,7 @@ def _save(grants: list[dict[str, Any]]) -> None:
         backup_dir = _base() / "backups"
         backup_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(target, backup_dir / f"folder-permissions-{dt.datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.json")
-    temporary = target.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"version": 1, "grants": grants}, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temporary, target)
+    _atomic_write_json(target, {"version": 1, "grants": grants})
 
 
 def add_grant(path: str, level: str, duration_minutes: int | None = None) -> dict[str, Any]:
