@@ -386,6 +386,8 @@ def _save_device_registry(items: list[dict[str, Any]]) -> None:
 
 PHONE_ALLOWED_TOOL_NAMES = {
 
+    "delegate_task",
+
     "get_current_time", "get_system_specs", "get_system_status",
 
     "search_web", "get_weather", "check_product_price",
@@ -507,6 +509,9 @@ def main() -> None:
     if not api_keys or not token:
 
         raise RuntimeError("GEMINI_API_KEY and JARVIS_PHONE_TOKEN must be set in .env.")
+
+    import conversation_history
+    conversation_history.start_stale_turn_reaper()
 
     maximum = max(1, int(os.getenv("JARVIS_PHONE_MAX_REQUESTS_PER_MINUTE", "15")))
 
