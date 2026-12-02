@@ -66,14 +66,15 @@ def _preferred_browser() -> Path | None:
     return None
 
 
-def get_current_time() -> dict[str, str]:
+def get_current_time() -> dict[str, Any]:
     now = dt.datetime.now().astimezone()
-    return {"local_time": now.isoformat(), "timezone": str(now.tzinfo)}
+    return {"ok": True, "local_time": now.isoformat(), "timezone": str(now.tzinfo)}
 
 
 def get_system_specs() -> dict[str, Any]:
     memory = psutil.virtual_memory()
     return {
+        "ok": True,
         "os": platform.platform(),
         "python": platform.python_version(),
         "cpu": platform.processor() or platform.machine(),
@@ -99,6 +100,7 @@ def get_system_status() -> dict[str, Any]:
         })
     battery = psutil.sensors_battery()
     return {
+        "ok": True,
         "cpu_percent": psutil.cpu_percent(interval=0.2),
         "memory_percent": memory.percent,
         "disk_free_gib": round(disk.free / 1024**3, 1),
@@ -352,8 +354,8 @@ def launch_application(app_name: str) -> dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
 
-def list_available_apps() -> dict[str, list[str]]:
-    return {"applications": sorted({*APPLICATIONS, *PACKAGED_APPLICATIONS})}
+def list_available_apps() -> dict[str, Any]:
+    return {"ok": True, "applications": sorted({*APPLICATIONS, *PACKAGED_APPLICATIONS})}
 
 
 PROTECTED_PROCESSES = {

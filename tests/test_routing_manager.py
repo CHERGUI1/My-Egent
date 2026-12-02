@@ -235,3 +235,12 @@ def test_routing_log_excludes_task_text_and_raw_keys(monkeypatch, tmp_path):
     raw = log_path.read_text(encoding="utf-8")
     assert secret_user_text not in raw
     assert "AIza" not in raw and "AQ." not in raw and "sk-or-" not in raw
+
+
+def test_system_discovery_tools_return_ok_true():
+    import tools_system
+
+    assert tools_system.list_available_apps().get("ok") is True
+    assert tools_system.get_current_time().get("ok") is True
+    assert tools_system.get_system_specs().get("ok") is True
+    assert tools_system.get_system_status().get("ok") is True
