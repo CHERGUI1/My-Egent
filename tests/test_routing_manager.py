@@ -258,3 +258,21 @@ def test_quota_snapshot_reports_status_without_raw_keys(tmp_path):
     assert by_model["gemini-3.8-flash"]["cooldown_remaining_s"] > 0
     raw = json.dumps(snap)
     assert "AIza" not in raw and "AQ." not in raw and "sk-or-" not in raw
+
+
+def test_local_reminder_list_registers_and_cancels_cleanly():
+    from modules.core import local_reminder
+
+    res = local_reminder.schedule_local_reminder(5, "صلاة العشاء")
+    assert res["ok"] is True
+    rid = res["reminder_id"]
+    timers = local_reminder.list_local_reminders()
+    match = [t for t in timers if t["reminder_id"] == rid]
+    assert len(match) == 1
+    assert match[0]["message"] == "صلاة العشاء"
+    assert match[0]["remaining_seconds"] > 0
+    # Cancel timer so test leaves no background timer
+    with local_reminder._TIMERS_LOCK:
+        entry = local_reminder._ACTIVE_TIMERS.pop(rid, None)
+        if entry and entry.get("timer"):
+            entry["timer"].cancel()

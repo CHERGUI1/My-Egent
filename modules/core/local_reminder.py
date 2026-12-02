@@ -8,6 +8,27 @@ from typing import Any
 
 # Global queue reference injected by main.py or proactive_engine
 _suggestion_queue = None
+_TIMERS_LOCK = threading.Lock()
+_ACTIVE_TIMERS: dict[str, dict[str, Any]] = {}
+
+
+def list_local_reminders() -> list[dict[str, Any]]:
+    """Return active upcoming local timers sorted by due time."""
+    now = dt.datetime.now().astimezone()
+    with _TIMERS_LOCK:
+        rows = []
+        for item in _ACTIVE_TIMERS.values():
+            due_dt = item.get("due_dt")
+            remaining_s = max(0, int((due_dt - now).total_seconds())) if isinstance(due_dt, dt.datetime) else 0
+            rows.append({
+                "reminder_id": item["reminder_id"],
+                "message": item["message"],
+                "due_at": item["due_at"],
+                "due_hhmm": item["due_hhmm"],
+                "remaining_seconds": remaining_s,
+            })
+        rows.sort(key=lambda r: r["remaining_seconds"])
+        return rows
 
 
 def set_reminder_queue(q) -> None:
@@ -32,6 +53,8 @@ def schedule_local_reminder(minutes: float, message: str) -> dict[str, Any]:
 
     def notify() -> None:
         print(f"[local-reminder:{reminder_id}] Timer expired: {reminder_text}")
+        with _TIMERS_LOCK:
+            _ACTIVE_TIMERS.pop(reminder_id, None)
         try:
             from ui_dashboard import get_dashboard
             ui = get_dashboard()
@@ -59,6 +82,16 @@ def schedule_local_reminder(minutes: float, message: str) -> dict[str, Any]:
     timer.name = f"jarvis-local-reminder-{reminder_id}"
     timer.daemon = True
     timer.start()
+
+    with _TIMERS_LOCK:
+        _ACTIVE_TIMERS[reminder_id] = {
+            "reminder_id": reminder_id,
+            "message": reminder_text,
+            "due_at": due_at.isoformat(timespec="minutes"),
+            "due_hhmm": due_at.strftime("%H:%M"),
+            "due_dt": due_at,
+            "timer": timer,
+        }
 
     # Update Dashboard UI if available
     try:

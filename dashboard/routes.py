@@ -702,6 +702,11 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     quota_health = get_quota_manager().get_quota_snapshot()
                 except Exception:
                     quota_health = []
+                try:
+                    from modules.core.local_reminder import list_local_reminders
+                    timers = list_local_reminders()
+                except Exception:
+                    timers = []
 
                 status = get_system_status()
                 self._respond(HTTPStatus.OK, {
@@ -728,6 +733,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     },
                     "api_usage": api_usage,
                     "quota_health": quota_health,
+                    "timers": timers,
                 })
                 return
 
