@@ -190,6 +190,19 @@ def _audit_outcome(result: dict[str, Any]) -> str:
 
     error = str(result.get("error", "") or "")
     lowered = error.lower()
+    if result.get("blocked") or any(
+        cue in lowered
+        for cue in (
+            "security violation",
+            "security rejection",
+            "security audit violation",
+            "access denied",
+            "protected",
+            "محمي",
+            "خارج المجلدات",
+        )
+    ):
+        return "blocked"
     if "expired" in lowered or ("confirmation" in lowered and "missing" in lowered):
         return "expired"
     if result.get("not_found") or re.search(r"\bnot found\b|\bno such file\b|\bdoes not exist\b|\bno running .+ found\b", lowered):

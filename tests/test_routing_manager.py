@@ -335,3 +335,10 @@ def test_chat_handler_skips_key_marked_exhausted_in_quota_manager(monkeypatch, t
     )
     assert reply == "أهلا بك!"
     assert seen_indices == [1]  # Skipped exhausted key #0 and used key #1 directly
+
+
+def test_audit_outcome_classifies_security_rejections_as_blocked():
+    assert tools._audit_outcome({"ok": False, "blocked": True, "error": "Security Rejection: Direct execution forbidden"}) == "blocked"
+    assert tools._audit_outcome({"ok": False, "error": "Access Denied: Path escapes sandbox"}) == "blocked"
+    assert tools._audit_outcome({"ok": False, "error": "المسار محمي ولا يمكن قراءته."}) == "blocked"
+    assert tools._audit_outcome({"ok": False, "error": "Unexpected network failure"}) == "tool_error"
