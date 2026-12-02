@@ -85,7 +85,7 @@ from sfx import SoundFX
 from tools import VOICE_TOOL_DECLARATIONS, clear_screen_approval_scope, execute_tool, list_pending_confirmations, register_user_transcript, write_daily_health_report
 from mcp_bridge import MCPBridge
 from context_store import initialise as initialise_context, recent_context, record_event, remember_defaults
-from conversation_history import begin_turn as begin_conversation_turn, finish_turn as finish_conversation_turn
+from conversation_history import begin_turn as begin_conversation_turn, begin_event_turn, finish_turn as finish_conversation_turn
 from task_controller import TaskController, RETRYABLE_TOOLS, verify_result
 from agent_core import TaskLedger
 
@@ -745,7 +745,7 @@ async def receive_responses(session: object, audio: AudioManager, state: LiveSes
                 transcript = content.input_transcription.text
                 if ACTIVE_CONVERSATION_ID is not None:
                     finish_conversation_turn(ACTIVE_CONVERSATION_ID, ACTIVE_LIVE_RESPONSE_TEXT, "interrupted")
-                ACTIVE_CONVERSATION_ID = begin_conversation_turn(transcript, "voice")
+                ACTIVE_CONVERSATION_ID = begin_conversation_turn(transcript, "voice", "user")
                 ACTIVE_LIVE_TASK_REQUEST = transcript
                 register_user_transcript(transcript)
                 record_event("user_turn", transcript, None)
@@ -773,8 +773,11 @@ async def receive_responses(session: object, audio: AudioManager, state: LiveSes
                 txt = content.output_transcription.text.strip()
                 if not txt.startswith("**"):
                     print(f"Jarvis: {txt}")
-                if ACTIVE_LIVE_TASK_ID:
+                if ACTIVE_CONVERSATION_ID is not None:
                     ACTIVE_LIVE_RESPONSE_TEXT = _merge_transcript_chunk(ACTIVE_LIVE_RESPONSE_TEXT, txt)
+                    from conversation_history import save_partial_response
+                    save_partial_response(ACTIVE_CONVERSATION_ID, ACTIVE_LIVE_RESPONSE_TEXT)
+                if ACTIVE_LIVE_TASK_ID:
                     LIVE_LEDGER.event(ACTIVE_LIVE_TASK_ID, f"Jarvis is responding: {txt[:400]}")
             if content.model_turn:
                 for part in content.model_turn.parts or []:
@@ -795,6 +798,7 @@ async def receive_responses(session: object, audio: AudioManager, state: LiveSes
                 utterance_ended_at = None
                 _set_runtime_state("listening", model)
                 clear_screen_approval_scope()
+                conversation_status = "completed"
                 if ACTIVE_LIVE_TASK_ID:
                     LIVE_LEDGER.set_assistant_response(ACTIVE_LIVE_TASK_ID, ACTIVE_LIVE_RESPONSE_TEXT)
                     if ACTIVE_LIVE_TASK_AWAITING_APPROVAL:
@@ -806,12 +810,13 @@ async def receive_responses(session: object, audio: AudioManager, state: LiveSes
                     else:
                         LIVE_LEDGER.update(ACTIVE_LIVE_TASK_ID, "completed", "Jarvis finished the turn and delivered the response.")
                         conversation_status = "completed"
-                    if ACTIVE_CONVERSATION_ID is not None:
-                        finish_conversation_turn(ACTIVE_CONVERSATION_ID, ACTIVE_LIVE_RESPONSE_TEXT, conversation_status)
                     ACTIVE_LIVE_TASK_ID = None
                     ACTIVE_LIVE_TASK_REQUEST = ""
-                    ACTIVE_CONVERSATION_ID = None
                     ACTIVE_LIVE_TASK_FINAL_STATE = None
+                if ACTIVE_CONVERSATION_ID is not None:
+                    finish_conversation_turn(ACTIVE_CONVERSATION_ID, ACTIVE_LIVE_RESPONSE_TEXT, conversation_status)
+                    ACTIVE_CONVERSATION_ID = None
+                    ACTIVE_LIVE_RESPONSE_TEXT = ""
 
 
 async def report_audio_diagnostics(audio: AudioManager) -> None:
@@ -879,6 +884,7 @@ PROACTIVE_SUGGESTION_QUEUE: asyncio.Queue[str] = asyncio.Queue()
 
 async def watch_proactive_events(session: object, audio: AudioManager) -> None:
     """Relay background suggestions and due routine triggers into the live session."""
+    global ACTIVE_CONVERSATION_ID, ACTIVE_LIVE_RESPONSE_TEXT
     def interaction_is_active() -> bool:
         # Transcript/task state covers an understood turn; audio counters cover
         # the gap while speech is still being streamed and before transcription.
@@ -951,6 +957,8 @@ async def watch_proactive_events(session: object, audio: AudioManager) -> None:
             # while the announcement text was being prepared.
             while interaction_is_active():
                 await asyncio.sleep(0.8)
+            ACTIVE_CONVERSATION_ID = begin_event_turn(msg)
+            ACTIVE_LIVE_RESPONSE_TEXT = ""
             await session.send_client_content(
                 turns=[types.Content(role="user", parts=[types.Part.from_text(text=announcement)])],
                 turn_complete=True,
@@ -1234,6 +1242,9 @@ def main() -> None:
     if not _claim_voice_instance():
         print("[main] another Gemini Live audio session is already running; exiting duplicate")
         return
+
+    import conversation_history
+    conversation_history.start_stale_turn_reaper()
 
     # Launch Modern Cockpit UI Dashboard in background thread
     try:
