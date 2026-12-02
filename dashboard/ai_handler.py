@@ -295,6 +295,9 @@ def _run_phone_turn_impl(
             contents.append(types.Content(role=role, parts=[types.Part(text=previous)]))
     contents.append(types.Content(role="user", parts=[types.Part(text=text)]))
 
+    from modules.core.routing_manager import ErrorKind, get_quota_manager
+
+    qm = get_quota_manager()
     max_key_attempts = max(1, len(client_pool.keys))
     awaiting_confirmation = False
     failed_tool_steps: list[str] = []
@@ -306,12 +309,16 @@ def _run_phone_turn_impl(
         for key_try in range(max_key_attempts):
 
             client, idx = client_pool.get_client()
+            if not qm.is_available("Gemini", model, idx) and key_try + 1 < max_key_attempts:
+                client_pool.rotate_on_error(idx)
+                continue
             call_started = time.perf_counter()
 
             try:
                 telemetry.add_request_estimate(contents, config.system_instruction or "")
                 response = client.models.generate_content(model=model, contents=contents, config=config)
                 telemetry.record_model(model, idx, call_started, "ok")
+                qm.record_success("Gemini", model, idx)
 
                 client_pool.mark_success(idx)
 
@@ -322,10 +329,11 @@ def _run_phone_turn_impl(
                 err_str = str(exc).lower()
                 reason = _retry_reason(err_str)
                 telemetry.record_model(model, idx, call_started, "error", reason)
+                err_kind = qm.record_failure("Gemini", model, idx, str(exc))
 
-                if any(q in err_str for q in ("quota", "resource_exhausted", "429", "rate limit")) and len(client_pool.keys) > 1:
+                if err_kind in (ErrorKind.RATE_LIMIT_MINUTE, ErrorKind.RATE_LIMIT_DAY, ErrorKind.INVALID_KEY) and len(client_pool.keys) > 1:
 
-                    print(f"[phone] Key #{idx + 1} quota exhausted, rotating to next key...")
+                    print(f"[phone] Key #{idx + 1} hit {err_kind.value}, rotating to next key...")
 
                     client_pool.rotate_on_error(idx)
 
@@ -341,7 +349,7 @@ def _run_phone_turn_impl(
                         "gemini-3.8-flash",
                     ]
                     for fb_model in fallback_models:
-                        if fb_model == model:
+                        if fb_model == model or not qm.is_available("Gemini", fb_model, idx):
                             continue
                         try:
                             print(f"[phone] Model {model} failed ({err_str[:40]}), trying fallback {fb_model}...")
@@ -349,12 +357,14 @@ def _run_phone_turn_impl(
                             fallback_started = time.perf_counter()
                             response = client.models.generate_content(model=fb_model, contents=contents, config=config)
                             telemetry.record_model(fb_model, idx, fallback_started, "ok")
+                            qm.record_success("Gemini", fb_model, idx)
                             print(f"[phone] Fallback {fb_model} succeeded.")
                             break
                         except Exception as fb_exc:
                             fb_err = str(fb_exc).lower()
                             reason = _retry_reason(fb_err)
                             telemetry.record_model(fb_model, idx, fallback_started, "error", reason)
+                            qm.record_failure("Gemini", fb_model, idx, str(fb_exc))
                             if any(q in fb_err for q in ("503", "unavailable", "high demand", "404", "not_found")):
                                 continue  # try next fallback
                             break  # different error, stop trying

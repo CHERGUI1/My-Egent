@@ -276,3 +276,62 @@ def test_local_reminder_list_registers_and_cancels_cleanly():
         entry = local_reminder._ACTIVE_TIMERS.pop(rid, None)
         if entry and entry.get("timer"):
             entry["timer"].cancel()
+
+
+def test_chat_handler_skips_key_marked_exhausted_in_quota_manager(monkeypatch, tmp_path):
+    from dashboard import ai_handler
+
+    qm = QuotaManager(state_file=tmp_path / "quota_state.json")
+    monkeypatch.setattr(rm, "_QUOTA_MANAGER", qm)
+    # Mark key #0 as exhausted_today for gemini-3.1-flash-lite (e.g. by task_orchestrator)
+    qm.record_failure("Gemini", "gemini-3.1-flash-lite", 0, "429 per day limit", status_code=429)
+
+    seen_indices = []
+
+    class FakeClient:
+        def __init__(self, idx):
+            self._idx = idx
+            self.models = self
+
+        def generate_content(self, **kwargs):
+            seen_indices.append(self._idx)
+            return SimpleNamespace(function_calls=[], text="أهلا بك!", candidates=[])
+
+    class FakePool:
+        keys = ["AIzaKey0", "AIzaKey1"]
+
+        def __init__(self):
+            self.idx = 0
+
+        def get_client(self):
+            return FakeClient(self.idx), self.idx
+
+        def rotate_on_error(self, idx):
+            self.idx = (idx + 1) % len(self.keys)
+
+        def mark_success(self, idx):
+            pass
+
+    class FakeLedger:
+        def create(self, *a, **kw):
+            return SimpleNamespace(id="t1")
+
+        def __getattr__(self, _name):
+            return lambda *a, **kw: None
+
+    monkeypatch.setattr(ai_handler, "_ledger", lambda: FakeLedger())
+    import time
+    reply = ai_handler._run_phone_turn_impl(
+        FakePool(),
+        "gemini-3.1-flash-lite",
+        "أهلا",
+        [],
+        "req-1",
+        "general",
+        "desktop",
+        ai_handler._ChatTelemetry("gemini-3.1-flash-lite", time.perf_counter(), []),
+        [],
+        [],
+    )
+    assert reply == "أهلا بك!"
+    assert seen_indices == [1]  # Skipped exhausted key #0 and used key #1 directly
