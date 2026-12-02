@@ -697,6 +697,11 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     api_usage = get_api_usage()
                 except Exception:
                     api_usage = {}
+                try:
+                    from modules.core.routing_manager import get_quota_manager
+                    quota_health = get_quota_manager().get_quota_snapshot()
+                except Exception:
+                    quota_health = []
 
                 status = get_system_status()
                 self._respond(HTTPStatus.OK, {
@@ -722,6 +727,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                         "disk_free_gib": status.get("disk_free_gib"),
                     },
                     "api_usage": api_usage,
+                    "quota_health": quota_health,
                 })
                 return
 

@@ -244,3 +244,17 @@ def test_system_discovery_tools_return_ok_true():
     assert tools_system.get_current_time().get("ok") is True
     assert tools_system.get_system_specs().get("ok") is True
     assert tools_system.get_system_status().get("ok") is True
+
+
+def test_quota_snapshot_reports_status_without_raw_keys(tmp_path):
+    qm = QuotaManager(state_file=tmp_path / "quota_state.json")
+    qm.record_success("Gemini", "gemini-3.1-flash-lite", 1)
+    qm.record_failure("Gemini", "gemini-3.8-flash", 0, "429 per day limit: 20", status_code=429)
+    snap = qm.get_quota_snapshot()
+    assert len(snap) == 2
+    by_model = {row["model"]: row for row in snap}
+    assert by_model["gemini-3.1-flash-lite"]["status"] == "ready"
+    assert by_model["gemini-3.8-flash"]["status"] == "exhausted_today"
+    assert by_model["gemini-3.8-flash"]["cooldown_remaining_s"] > 0
+    raw = json.dumps(snap)
+    assert "AIza" not in raw and "AQ." not in raw and "sk-or-" not in raw
