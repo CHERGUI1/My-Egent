@@ -346,6 +346,14 @@ class LiveSessionState:
     resume_handle: str | None = None
 
 
+from modules.core.live_vad import (
+    build_realtime_input_config as _build_realtime_input_config,
+    is_manual_ptt_enabled as _is_manual_ptt_enabled,
+    send_utterance_end as _send_utterance_end,
+    send_utterance_start as _send_utterance_start,
+)
+
+
 async def send_microphone(session: object, audio: AudioManager, sound_fx: SoundFX) -> None:
     """Send speech only, retaining enough lead-in to avoid clipped words.
 
@@ -437,6 +445,7 @@ async def send_microphone(session: object, audio: AudioManager, sound_fx: SoundF
                 audio.mark_utterance_started()
                 sound_fx.play("activate")
                 print(f"[ptt] key {ptt_key_name} pressed; streaming audio")
+                await _send_utterance_start(session, audio)
                 if PHONE_INBOX_PENDING:
                     await session.send_client_content(
                         turns=[types.Content(role="user", parts=[types.Part.from_text(text=PHONE_INBOX_RULE)])],
@@ -467,7 +476,7 @@ async def send_microphone(session: object, audio: AudioManager, sound_fx: SoundF
                 get_debug_audio_recorder().save_utterance(b"".join(debug_audio_chunks), mode="ptt")
                 debug_audio_chunks.clear()
             audio.mark_utterance_completed()
-            await session.send_realtime_input(audio_stream_end=True)
+            await _send_utterance_end(session)
             print(f"[ptt] key released; utterance finalized ({duration:.1f}s)")
             continue
 
@@ -479,6 +488,7 @@ async def send_microphone(session: object, audio: AudioManager, sound_fx: SoundF
                 utterance_start = now
                 audio.mark_utterance_started()
                 print(f"[voice] speech detected (rms={rms:.0f}, gate={effective_threshold:.0f}); streaming audio")
+                await _send_utterance_start(session, audio)
                 if PHONE_INBOX_PENDING:
                     await session.send_client_content(
                         turns=[types.Content(role="user", parts=[types.Part.from_text(text=PHONE_INBOX_RULE)])],
@@ -512,7 +522,7 @@ async def send_microphone(session: object, audio: AudioManager, sound_fx: SoundF
                     get_debug_audio_recorder().save_utterance(b"".join(debug_audio_chunks), mode="voice")
                     debug_audio_chunks.clear()
                 audio.mark_utterance_completed()
-                await session.send_realtime_input(audio_stream_end=True)
+                await _send_utterance_end(session)
                 print(f"[voice] utterance finalized ({duration:.1f}s)")
 
 
@@ -1187,6 +1197,7 @@ async def run() -> None:
                     # instruction instead of sending an unsupported field.
                     input_audio_transcription=types.AudioTranscriptionConfig(),
                     output_audio_transcription=types.AudioTranscriptionConfig(),
+                    realtime_input_config=_build_realtime_input_config(),
                     context_window_compression=types.ContextWindowCompressionConfig(
                         sliding_window=types.SlidingWindow(),
                     ),
