@@ -362,6 +362,7 @@ async def send_microphone(session: object, audio: AudioManager, sound_fx: SoundF
     ptt_vk = VK_KEY_MAP.get(ptt_key_name) if ptt_key_name not in {"0", "none", "off", ""} else None
 
     pre_roll = deque[bytes](maxlen=25)  # 500 ms at 20 ms per audio frame.
+    debug_audio_chunks: list[bytes] = []
     streaming = False
     ptt_active = False
     last_speech = 0.0
@@ -446,9 +447,13 @@ async def send_microphone(session: object, audio: AudioManager, sound_fx: SoundF
                 for buffered in pre_roll:
                     await session.send_realtime_input(audio=types.Blob(data=buffered, mime_type="audio/pcm;rate=16000"))
                     audio.mark_sent()
+                    if os.getenv("JARVIS_DEBUG_AUDIO", "0").strip() == "1":
+                        debug_audio_chunks.append(buffered)
                 continue
             await session.send_realtime_input(audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"))
             audio.mark_sent()
+            if os.getenv("JARVIS_DEBUG_AUDIO", "0").strip() == "1":
+                debug_audio_chunks.append(chunk)
             continue
 
         if ptt_active and not key_is_down:
@@ -457,6 +462,10 @@ async def send_microphone(session: object, audio: AudioManager, sound_fx: SoundF
             streaming = False
             ptt_active = False
             pre_roll.clear()
+            if debug_audio_chunks:
+                from modules.core.debug_audio import get_debug_audio_recorder
+                get_debug_audio_recorder().save_utterance(b"".join(debug_audio_chunks), mode="ptt")
+                debug_audio_chunks.clear()
             audio.mark_utterance_completed()
             await session.send_realtime_input(audio_stream_end=True)
             print(f"[ptt] key released; utterance finalized ({duration:.1f}s)")
@@ -480,19 +489,28 @@ async def send_microphone(session: object, audio: AudioManager, sound_fx: SoundF
                 for buffered in pre_roll:
                     await session.send_realtime_input(audio=types.Blob(data=buffered, mime_type="audio/pcm;rate=16000"))
                     audio.mark_sent()
+                    if os.getenv("JARVIS_DEBUG_AUDIO", "0").strip() == "1":
+                        debug_audio_chunks.append(buffered)
                 continue
 
         if streaming and not ptt_active:
             if now - last_speech <= hangover_seconds:
                 await session.send_realtime_input(audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"))
                 audio.mark_sent()
+                if os.getenv("JARVIS_DEBUG_AUDIO", "0").strip() == "1":
+                    debug_audio_chunks.append(chunk)
             else:
                 duration = now - utterance_start
                 streaming = False
                 pre_roll.clear()
                 if duration < min_utterance:
+                    debug_audio_chunks.clear()
                     audio.mark_utterance_completed()
                     continue
+                if debug_audio_chunks:
+                    from modules.core.debug_audio import get_debug_audio_recorder
+                    get_debug_audio_recorder().save_utterance(b"".join(debug_audio_chunks), mode="voice")
+                    debug_audio_chunks.clear()
                 audio.mark_utterance_completed()
                 await session.send_realtime_input(audio_stream_end=True)
                 print(f"[voice] utterance finalized ({duration:.1f}s)")
@@ -769,6 +787,9 @@ async def receive_responses(session: object, audio: AudioManager, state: LiveSes
                 print(f"[heard] {interim_transcript.text}")
             if content.input_transcription and content.input_transcription.text:
                 print(f"[heard-final] {content.input_transcription.text}")
+                if os.getenv("JARVIS_DEBUG_AUDIO", "0").strip() == "1":
+                    from modules.core.debug_audio import get_debug_audio_recorder
+                    get_debug_audio_recorder().record_transcript(content.input_transcription.text)
             if content.output_transcription and content.output_transcription.text:
                 txt = content.output_transcription.text.strip()
                 if not txt.startswith("**"):
