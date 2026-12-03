@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -162,7 +163,17 @@ PERMISSION_AUDIT_LOG = WORK_DIR / "jarvis-permissions.jsonl"
 PENDING_CONFIRMATIONS_FILE = WORK_DIR / "pending_confirmations.json"
 RESEARCH_REPORTS_DIR = DEFAULT_FILE_ROOT / "outputs"
 
-_AUDIT_OUTCOMES = {"ok", "not_found", "bad_args", "tool_error", "awaiting_approval", "denied", "expired", "no_effect"}
+_AUDIT_OUTCOMES = {"ok", "not_found", "bad_args", "tool_error", "awaiting_approval", "denied", "expired", "no_effect", "blocked"}
+_VOICE_TRANSCRIPT_CTX: ContextVar[str] = ContextVar("jarvis_voice_transcript", default="")
+
+
+@contextmanager
+def voice_task_context(transcript: str):
+    token = _VOICE_TRANSCRIPT_CTX.set(" ".join(str(transcript or "").split())[:500])
+    try:
+        yield
+    finally:
+        _VOICE_TRANSCRIPT_CTX.reset(token)
 _AUDIT_REDACTIONS = (
     (re.compile(r"(?i)\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED_KEY]"),
     (re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED_KEY]"),
@@ -223,13 +234,18 @@ def _safe_audit_error(result: dict[str, Any], outcome: str) -> str:
     return error[:200]
 
 
-def _write_tool_audit(name: str, result: dict[str, Any], started: float) -> None:
+def _write_tool_audit(
+    name: str,
+    result: dict[str, Any],
+    started: float,
+    arguments: dict[str, Any] | None = None,
+) -> None:
     try:
         AUDIT_LOG.parent.mkdir(exist_ok=True)
         outcome = _audit_outcome(result)
         if outcome not in _AUDIT_OUTCOMES:
             outcome = "tool_error"
-        record = {
+        record: dict[str, Any] = {
             "timestamp": dt.datetime.now().astimezone().isoformat(),
             "tool": name,
             "ok": result.get("ok", True),
@@ -237,8 +253,12 @@ def _write_tool_audit(name: str, result: dict[str, Any], started: float) -> None
             "outcome": outcome,
             "error": _safe_audit_error(result, outcome),
         }
+        voice_transcript = _VOICE_TRANSCRIPT_CTX.get()
+        if voice_transcript:
+            record["voice_transcript"] = voice_transcript
+            record["call_args"] = _safe_permission_arguments(arguments or {})
         with AUDIT_LOG.open("a", encoding="utf-8") as log:
-            log.write(json.dumps(record) + "\n")
+            log.write(json.dumps(record, ensure_ascii=False) + "\n")
     except OSError:
         pass
 
@@ -3835,9 +3855,10 @@ def execute_tool(name: str, arguments: dict[str, Any], _confirmed: bool = False)
             name,
             {"ok": False, "error": f"Tool failed: {type(exc).__name__}: {exc}"},
             started,
+            arguments=arguments,
         )
         raise
-    _write_tool_audit(name, result, started)
+    _write_tool_audit(name, result, started, arguments=arguments)
     return result
 
 

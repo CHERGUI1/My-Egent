@@ -600,15 +600,20 @@ async def handle_tool_call(session: object, tool_call: object, sound_fx: SoundFX
                     LIVE_LEDGER.event(ACTIVE_LIVE_TASK_ID, f"Starting {call.name} in the background.", metadata={"tool": call.name})
                 if call.name == "delegate_task":
                     from modules.core.task_orchestrator import set_progress_callback
+                    from tools import voice_task_context
 
                     def report_task_progress(message: str) -> None:
                         task_id = ACTIVE_LIVE_TASK_ID
                         if task_id:
                             LIVE_LEDGER.event(task_id, message, metadata={"source": "task_router"})
 
+                    def run_delegated():
+                        with voice_task_context(ACTIVE_LIVE_TASK_REQUEST):
+                            return execute_tool(call.name, arguments)
+
                     set_progress_callback(report_task_progress)
                     try:
-                        result = await asyncio.to_thread(execute_tool, call.name, arguments)
+                        result = await asyncio.to_thread(run_delegated)
                     finally:
                         set_progress_callback(None)
                 elif call.name.startswith("mcp_") and mcp_bridge is not None:
@@ -617,13 +622,18 @@ async def handle_tool_call(session: object, tool_call: object, sound_fx: SoundFX
                     else:
                         result = await mcp_bridge.call(call.name, arguments)
                 elif call.name == "confirm_action" and mcp_bridge is not None and arguments.get("confirmation_token"):
-                    result = await asyncio.to_thread(execute_tool, call.name, arguments)
+                    from tools import voice_task_context
+                    def run_confirm():
+                        with voice_task_context(ACTIVE_LIVE_TASK_REQUEST):
+                            return execute_tool(call.name, arguments)
+                    result = await asyncio.to_thread(run_confirm)
                     if not result.get("ok"):
                         result = await mcp_bridge.confirm(str(arguments["confirmation_token"]))
                 else:
                     import folder_policy
+                    from tools import voice_task_context
                     def run_live_tool():
-                        with folder_policy.pending_task_context(ACTIVE_LIVE_TASK_REQUEST, ACTIVE_LIVE_TASK_ID or ""):
+                        with folder_policy.pending_task_context(ACTIVE_LIVE_TASK_REQUEST, ACTIVE_LIVE_TASK_ID or ""), voice_task_context(ACTIVE_LIVE_TASK_REQUEST):
                             return execute_tool(call.name, arguments)
                     result = await asyncio.to_thread(run_live_tool)
 
@@ -633,7 +643,7 @@ async def handle_tool_call(session: object, tool_call: object, sound_fx: SoundFX
                             and not result.get("ok") and not result.get("confirmation_required")
                             and not result.get("awaiting_approval") and result.get("outcome") != "awaiting_approval"):
                         await asyncio.sleep(0.25)
-                        retry_result = await asyncio.to_thread(execute_tool, call.name, arguments)
+                        retry_result = await asyncio.to_thread(run_live_tool)
                         if isinstance(retry_result, dict) and retry_result.get("ok"):
                             result = retry_result
 

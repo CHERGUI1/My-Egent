@@ -235,22 +235,22 @@ def seconds_until_next_day_pt(now: float | None = None) -> float:
 class QuotaManager:
     """Thread-safe, persistent per-(provider, model, key_index) health & routing manager."""
 
-    def __init__(self, state_file: Path | None = None) -> None:
+    def __init__(self, state_file: Path | None = None, now: float | None = None) -> None:
         self._lock = threading.Lock()
         self._state_file = state_file or QUOTA_STATE_FILE
         self._health: dict[tuple[str, str, int], KeyModelHealth] = {}
         self._invalid_keys: set[tuple[str, int]] = set()
         self._sticky_key_idx: dict[str, int] = {}
-        self._load_state()
+        self._load_state(now=now)
 
-    def _load_state(self) -> None:
+    def _load_state(self, now: float | None = None) -> None:
         try:
             if not self._state_file.is_file():
                 return
             data = json.loads(self._state_file.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 return
-            now = time.time()
+            current_time = time.time() if now is None else now
             for item in data.get("invalid_keys", []):
                 if isinstance(item, list) and len(item) == 2:
                     self._invalid_keys.add((str(item[0]), int(item[1])))
@@ -263,7 +263,7 @@ class QuotaManager:
                 status = str(row.get("status", "ready"))
                 cooldown = row.get("cooldown_until", 0.0)
                 cooldown_val = float("inf") if cooldown == "inf" else float(cooldown or 0.0)
-                if status in ("cooldown_minute", "exhausted_today") and cooldown_val <= now:
+                if status in ("cooldown_minute", "exhausted_today") and cooldown_val <= current_time:
                     status = "ready"
                     cooldown_val = 0.0
                 self._health[(prov, model, idx)] = KeyModelHealth(

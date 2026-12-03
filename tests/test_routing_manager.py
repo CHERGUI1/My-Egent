@@ -171,7 +171,7 @@ def test_quota_persistence_across_restart_and_pacific_midnight(tmp_path):
     qm1.record_failure("OpenRouter", "nvidia/nemotron-3.5-lightning:free", 0, "401 Unauthorized", status_code=401, now=now)
 
     # Simulate process restart with a fresh QuotaManager reading the same state file
-    qm2 = QuotaManager(state_file=state_file)
+    qm2 = QuotaManager(state_file=state_file, now=now + 60)
     assert qm2.is_available("Gemini", "gemini-3.8-flash", 1, now=now + 3600) is False
     # Available after Pacific midnight reset
     assert qm2.is_available("Gemini", "gemini-3.8-flash", 1, now=now + expected_secs + 5) is True
@@ -342,3 +342,23 @@ def test_audit_outcome_classifies_security_rejections_as_blocked():
     assert tools._audit_outcome({"ok": False, "error": "Access Denied: Path escapes sandbox"}) == "blocked"
     assert tools._audit_outcome({"ok": False, "error": "المسار محمي ولا يمكن قراءته."}) == "blocked"
     assert tools._audit_outcome({"ok": False, "error": "Unexpected network failure"}) == "tool_error"
+
+
+def test_voice_task_audit_logs_transcript_and_call_args_side_by_side(monkeypatch, tmp_path):
+    audit_file = tmp_path / "jarvis-audit.jsonl"
+    monkeypatch.setattr(tools, "AUDIT_LOG", audit_file)
+    monkeypatch.setattr(tools, "_execute_tool_impl", lambda name, args, _confirmed=False: {"ok": True, "message": "done"})
+
+    with tools.voice_task_context("افتح فالورانت"):
+        res = tools.execute_tool("delegate_task", {"task": "search carbon reserves"})
+    assert res["ok"] is True
+
+    # Non-voice call should not include voice_transcript
+    tools.execute_tool("get_current_time", {})
+
+    rows = [json.loads(line) for line in audit_file.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 2
+    assert rows[0]["tool"] == "delegate_task"
+    assert rows[0]["voice_transcript"] == "افتح فالورانت"
+    assert rows[0]["call_args"] == {"task": "search carbon reserves"}
+    assert "voice_transcript" not in rows[1]
