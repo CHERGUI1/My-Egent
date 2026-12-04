@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import ctypes
 import ctypes.wintypes
+import hashlib
 import json
 import os
 import shutil
@@ -21,6 +22,7 @@ _PENDING_REQUESTS: dict[str, dict[str, Any]] = {}
 _TEMPORARY_ACCESS = threading.local()
 _ACTIVE_TASK_CONTEXT: ContextVar[str] = ContextVar("jarvis_folder_task_context", default="")
 _ACTIVE_TASK_ID: ContextVar[str] = ContextVar("jarvis_folder_task_id", default="")
+_BATCH_FILE_ACCESS: ContextVar[bool] = ContextVar("jarvis_batch_file_access", default=False)
 LEVELS = {"read": 1, "read_write": 2, "full": 3}
 KNOWN_FOLDER_IDS = {
     "desktop": "B4BFCC3A-DB2C-424C-B029-7FE99A87C641",
@@ -138,6 +140,19 @@ def pending_task_context(task: str, task_id: str = ""):
         _ACTIVE_TASK_CONTEXT.reset(token)
 
 
+@contextmanager
+def batch_file_access_context():
+    token = _BATCH_FILE_ACCESS.set(True)
+    try:
+        yield
+    finally:
+        _BATCH_FILE_ACCESS.reset(token)
+
+
+def batch_file_access_active() -> bool:
+    return _BATCH_FILE_ACCESS.get()
+
+
 def _record_access_event(request: dict[str, Any], decision: str, result: dict[str, Any] | None = None) -> None:
     """Append content-free folder decision history while sharing the policy lock."""
     arguments = {
@@ -157,6 +172,16 @@ def _record_access_event(request: dict[str, Any], decision: str, result: dict[st
             "ok": bool(result.get("ok")),
             "summary": str(result.get("error") or result.get("message") or ("Operation completed." if result.get("ok") else "Operation failed."))[:300],
         }
+        if request.get("kind") == "batch" and isinstance(result.get("items"), list):
+            row["result"]["items"] = [
+                {
+                    key: (str(item.get(key) or "")[:1_000] if key in {"operation", "path", "destination", "message", "error"} else item.get(key))
+                    for key in ("index", "operation", "path", "destination", "ok", "message", "error")
+                    if key in item
+                }
+                for item in result["items"][:50]
+                if isinstance(item, dict)
+            ]
     target = _permission_history_path()
     try:
         with _pending_store_lock():
@@ -387,6 +412,8 @@ def authorize(path: str | Path, operation: str = "read") -> Path | None:
 
 
 def create_access_request(path: str | Path, operation: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+    if _BATCH_FILE_ACCESS.get():
+        return None
     target = Path(path).expanduser().resolve()
     level = {"read": "read", "write": "read_write", "full": "full"}.get(operation)
     if level is None or _protected(target):
@@ -443,6 +470,91 @@ def create_access_request(path: str | Path, operation: str, tool: str, arguments
     return public
 
 
+def _normalize_batch_access(access: list[dict[str, str]]) -> list[dict[str, str]]:
+    strongest: dict[str, str] = {}
+    for item in access:
+        path = str(Path(item["path"]).expanduser().resolve())
+        level = str(item["level"])
+        if level not in LEVELS:
+            raise ValueError(f"Unknown batch permission level: {level}")
+        if path not in strongest or LEVELS[level] > LEVELS[strongest[path]]:
+            strongest[path] = level
+    return [{"path": path, "level": strongest[path]} for path in sorted(strongest, key=str.casefold)]
+
+
+def batch_manifest_hash(operations: list[dict[str, Any]], access: list[dict[str, str]]) -> str:
+    payload = {"operations": operations, "access": _normalize_batch_access(access)}
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def create_batch_access_request(operations: list[dict[str, Any]], access: list[dict[str, str]]) -> dict[str, Any] | None:
+    if not operations or not access:
+        return None
+    manifest = json.loads(json.dumps(operations, ensure_ascii=False))
+    scopes = _normalize_batch_access(access)
+    if any(item["level"] not in LEVELS or _protected(Path(item["path"])) for item in scopes):
+        return None
+    if any(_protected(Path(operation[field])) for operation in manifest for field in ("path", "destination") if operation.get(field)):
+        return None
+    manifest_hash = batch_manifest_hash(manifest, scopes)
+    request_id = uuid.uuid4().hex
+    record = {
+        "request_id": request_id,
+        "path": str(manifest[0]["path"]),
+        "grant_path": scopes[0]["path"],
+        "operation": "batch",
+        "level": "batch",
+        "tool": "manage_file_batch",
+        "arguments": {"operations": manifest},
+        "kind": "batch",
+        "operations": manifest,
+        "access": scopes,
+        "manifest_hash": manifest_hash,
+        "original_task": _ACTIVE_TASK_CONTEXT.get(),
+        "original_task_id": _ACTIVE_TASK_ID.get(),
+        "state": "pending",
+        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "expires_at": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=5)).isoformat(),
+    }
+    with _pending_store_lock():
+        requests = _read_pending()
+        for existing in requests.values():
+            active_state = existing.get("state", "pending") in {"pending", "approved", "decided", "processing"}
+            not_expired = dt.datetime.fromisoformat(existing.get("expires_at", "1970-01-01T00:00:00+00:00")) > dt.datetime.now(dt.timezone.utc)
+            if active_state and not_expired and existing.get("manifest_hash") == manifest_hash:
+                return _public_access_request(existing)
+        requests[request_id] = record
+        _write_pending(requests)
+        saved = _read_pending().get(request_id)
+        _PENDING_REQUESTS.clear()
+        _PENDING_REQUESTS.update(requests)
+    if saved is None:
+        return None
+    _record_access_event(saved, "requested")
+    public = _public_access_request(saved)
+    try:
+        from proactive_engine import enqueue_suggestion
+        notice = {key: public[key] for key in ("request_id", "path", "operation", "level", "expires_at", "manifest_hash")}
+        notice.update({"kind": "batch", "original_task": saved["original_task"]})
+        enqueue_suggestion("[PENDING_DECISION " + json.dumps(notice, ensure_ascii=False) + "]")
+    except Exception:
+        pass
+    return public
+
+
+def _public_access_request(item: dict[str, Any]) -> dict[str, Any]:
+    keys = ("request_id", "path", "operation", "level", "expires_at")
+    public = {key: item[key] for key in keys}
+    if item.get("kind") == "batch":
+        public.update({
+            "kind": "batch",
+            "operations": item.get("operations", []),
+            "manifest_hash": item.get("manifest_hash", ""),
+        })
+    return public
+
+
 def list_access_requests() -> list[dict[str, Any]]:
     now = dt.datetime.now(dt.timezone.utc)
     with _pending_store_lock():
@@ -454,11 +566,15 @@ def list_access_requests() -> list[dict[str, Any]]:
             _write_pending(requests)
         _PENDING_REQUESTS.clear()
         _PENDING_REQUESTS.update(requests)
-        return [
-            {key: item[key] for key in ("request_id", "path", "grant_path", "operation", "level", "expires_at", "created_at", "tool")}
-            for item in requests.values()
-            if item.get("state", "pending") == "pending"
-        ]
+        result = []
+        for item in requests.values():
+            if item.get("state", "pending") != "pending":
+                continue
+            row = {key: item[key] for key in ("request_id", "path", "grant_path", "operation", "level", "expires_at", "created_at", "tool")}
+            if item.get("kind") == "batch":
+                row.update({"kind": "batch", "operations": item.get("operations", []), "manifest_hash": item.get("manifest_hash", "")})
+            result.append(row)
+        return result
 
 
 def list_decided_access_request_ids() -> list[tuple[str, str]]:
@@ -551,6 +667,8 @@ def record_access_decision(request_id: str, decision: str) -> dict[str, Any] | N
         record = requests.get(clean_id)
         if not record or record.get("state", "pending") != "pending":
             return None
+        if record.get("kind") == "batch" and decision == "add_folder":
+            return None
         if dt.datetime.fromisoformat(record["expires_at"]) <= now:
             requests.pop(clean_id, None)
             _write_pending(requests)
@@ -608,26 +726,35 @@ def claim_access_decision(request_id: str | None = None) -> dict[str, Any] | Non
 
 def _bounded_access_result(result: dict[str, Any]) -> dict[str, Any]:
     safe: dict[str, Any] = {}
-    for key in ("ok", "error", "message", "content", "path", "operation", "files", "matches", "characters", "truncated"):
+    for key in ("ok", "error", "message", "content", "path", "operation", "files", "matches", "characters", "truncated", "partial", "outcome", "items"):
         if key not in result:
             continue
         value = result[key]
+        if key == "items" and isinstance(value, list):
+            safe[key] = [
+                {
+                    field: (str(item.get(field) or "")[:1_000] if field in {"operation", "path", "destination", "message", "error"} else item.get(field))
+                    for field in ("index", "operation", "path", "destination", "ok", "message", "error")
+                    if field in item
+                }
+                for item in value[:50]
+                if isinstance(item, dict)
+            ]
         if isinstance(value, str):
             safe[key] = value[:1_500]
         elif isinstance(value, bool) or value is None or isinstance(value, (int, float)):
             safe[key] = value
-        elif isinstance(value, list):
+        elif isinstance(value, list) and key != "items":
             safe[key] = [str(item)[:300] for item in value[:12]]
     return safe
 
 
 def complete_access_decision(request_id: str, terminal_state: str, result: dict[str, Any]) -> dict[str, Any] | None:
-    if terminal_state not in {"executed", "completed", "rejected", "failed"}:
+    if terminal_state not in {"executed", "completed", "rejected", "failed", "no_effect"}:
         raise ValueError("Invalid folder decision terminal state.")
-    safe_result = {
-        "ok": bool(result.get("ok")),
-        "error": str(result.get("error") or result.get("message") or ("Operation completed." if result.get("ok") else "Operation failed."))[:300],
-    }
+    safe_result = _bounded_access_result(result)
+    safe_result["ok"] = bool(result.get("ok"))
+    safe_result["error"] = str(result.get("error") or result.get("message") or ("Operation completed." if result.get("ok") else "Operation failed."))[:300]
     finalized: dict[str, Any] | None = None
     with _pending_store_lock():
         requests = _read_pending()
@@ -646,6 +773,8 @@ def complete_access_decision(request_id: str, terminal_state: str, result: dict[
         finalized = dict(record)
     if terminal_state == "rejected":
         decision_name = "rejected"
+    elif terminal_state == "no_effect" or result.get("outcome") == "no_effect":
+        decision_name = "no_effect"
     elif terminal_state == "completed" or result.get("ok"):
         decision_name = "executed"
     else:
@@ -691,7 +820,9 @@ def process_claimed_access_decision(request: dict[str, Any] | None) -> dict[str,
         finalized = complete_access_decision(request["request_id"], terminal, result)
         if finalized is None:
             return None
-    queue_status = "رُفض" if terminal == "rejected" else ("نُفِّذ" if result.get("ok") else "فشل التنفيذ")
+    queue_status = "رُفض" if terminal == "rejected" else (
+        "لم يحدث تغيير" if result.get("outcome") == "no_effect" else ("نُفِّذ" if result.get("ok") else "فشل التنفيذ")
+    )
     queued = queue_access_result(queue_status, finalized, result)
     if queued:
         with _pending_store_lock():
@@ -713,21 +844,32 @@ def process_claimed_access_decision(request: dict[str, Any] | None) -> dict[str,
                 requests[request["request_id"]] = current
                 _write_pending(requests)
                 finalized = dict(current)
-    response_state = "rejected" if terminal == "rejected" else ("completed" if result.get("ok") else "failed")
+    response_state = "rejected" if terminal == "rejected" else (
+        "no_effect" if result.get("outcome") == "no_effect" else ("completed" if result.get("ok") else "failed")
+    )
     return {"request": finalized, "decision": decision, "state": response_state, "result": _bounded_access_result(result)}
 
 
 @contextmanager
 def temporary_access(path: str | Path, level: str):
     """Temporarily authorize only this target/subtree and its ancestors in this thread."""
-    entries = list(getattr(_TEMPORARY_ACCESS, "entries", ()))
-    entries.append((str(Path(path).resolve()), level))
-    _TEMPORARY_ACCESS.entries = entries
+    with temporary_access_many([(path, level)]):
+        yield
+
+
+@contextmanager
+def temporary_access_many(entries: list[tuple[str | Path, str]]):
+    """Temporarily authorize a fixed set of paths for one operation batch."""
+    additions = [
+        (str(Path(path).expanduser().resolve()), str(level))
+        for path, level in entries
+    ]
+    previous = list(getattr(_TEMPORARY_ACCESS, "entries", ()))
+    _TEMPORARY_ACCESS.entries = previous + additions
     try:
         yield
     finally:
-        entries.pop()
-        _TEMPORARY_ACCESS.entries = entries
+        _TEMPORARY_ACCESS.entries = previous
 
 
 def queue_access_result(status: str, request: dict[str, Any], result: dict[str, Any] | None = None) -> bool:

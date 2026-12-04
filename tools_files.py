@@ -36,7 +36,7 @@ def _approved_roots() -> list[Path]:
 
 def _ungranted_target(value: str | None) -> Path:
     candidate = Path(os.path.expandvars(str(value or ".").strip())).expanduser()
-    aliases = {"desktop": "desktop", "documents": "documents", "downloads": "downloads"}
+    aliases = {name: name for name in ("desktop", "documents", "downloads", "pictures", "videos", "music")}
     if not candidate.is_absolute():
         parts = candidate.parts
         if parts and parts[0].casefold() in aliases:
@@ -53,6 +53,17 @@ def _ungranted_target(value: str | None) -> Path:
 def _ungranted_result(path: str | Path, operation: str, tool: str, arguments: dict[str, Any], *, field: str = "path") -> dict[str, Any]:
     target = Path(path).resolve()
     folder_policy.record_rejection(target, operation)
+    if folder_policy.batch_file_access_active():
+        error = (
+            f"المسار {target} محمي دائماً ولا يمكن منحه."
+            if folder_policy._protected(target)
+            else f"Batch authorization no longer covers {target}; remaining operations were stopped."
+        )
+        return {
+            "ok": False,
+            "batch_authorization_failed": True,
+            "error": error,
+        }
     if folder_policy._protected(target):
         return {"ok": False, "error": f"المسار {target} محمي دائماً ولا يمكن منحه."}
     request = folder_policy.create_access_request(target, operation, tool, {**arguments, "_folder_requested_field": field})
@@ -65,6 +76,19 @@ def _ungranted_result(path: str | Path, operation: str, tool: str, arguments: di
 def execute_folder_access_request(request: dict[str, Any]) -> dict[str, Any]:
     """Execute one stored file operation inside a thread-local one-time grant."""
     tool = request.get("tool")
+    if tool == "manage_file_batch":
+        operations = request.get("operations")
+        access = request.get("access")
+        expected_hash = folder_policy.batch_manifest_hash(operations, access)
+        if expected_hash != request.get("manifest_hash"):
+            return {"ok": False, "error": "The approved file batch no longer matches its saved manifest."}
+        prepared = _prepare_file_batch(operations, check_authorization=False)
+        if not prepared.get("ok") or prepared["operations"] != operations:
+            return {"ok": False, "error": prepared.get("error") or "The approved file batch changed before execution."}
+        scopes = [(item["path"], item["level"]) for item in access]
+        with folder_policy.temporary_access_many(scopes):
+            return _execute_file_batch(operations)
+
     arguments = dict(request.get("arguments") or {})
     field = arguments.pop("_folder_requested_field", "path")
     arguments[field] = str(request["path"])
@@ -82,6 +106,233 @@ def execute_folder_access_request(request: dict[str, Any]) -> dict[str, Any]:
         if tool == "prepare_attachment":
             return prepare_attachment(str(arguments.get("path", request["path"])))
     return {"ok": False, "error": "Unsupported pending file access operation."}
+
+
+_BATCH_PERMISSION = {"read": "read", "write": "read_write", "full": "full"}
+
+
+def _resolve_batch_target(value: Any) -> tuple[Path | None, str]:
+    raw = str(value or "").strip()
+    if not raw or "\0" in raw:
+        return None, "A file batch path is empty or contains a null character."
+    try:
+        candidate = Path(os.path.expandvars(raw)).expanduser()
+        if os.name == "nt":
+            if candidate.drive and not candidate.is_absolute():
+                return None, f"Drive-relative paths are not valid in a file batch: {raw}"
+            reserved = {"CON", "PRN", "AUX", "NUL"}
+            for part in candidate.parts:
+                if part == candidate.anchor:
+                    continue
+                if any(char in part for char in '<>:"|?*') or part.endswith((" ", ".")):
+                    return None, f"Invalid Windows path component in file batch: {part}"
+                stem = part.split(".", 1)[0].upper()
+                if stem in reserved or re.fullmatch(r"(?:COM|LPT)[1-9]", stem):
+                    return None, f"Reserved Windows device name in file batch: {part}"
+        return _ungranted_target(raw), ""
+    except (OSError, RuntimeError, ValueError) as exc:
+        return None, f"Invalid file batch path {raw}: {exc}"
+
+
+def _prepare_file_batch(operations: Any, *, check_authorization: bool = True) -> dict[str, Any]:
+    if not isinstance(operations, list) or not operations or len(operations) > 50:
+        return {"ok": False, "error": "A file batch must contain between 1 and 50 operations."}
+
+    normalized: list[dict[str, Any]] = []
+    scopes: list[dict[str, str]] = []
+    scheduled_destinations: set[str] = set()
+    created_directories: dict[str, int] = {}
+    future_directories: dict[str, int] = {}
+    for index, raw in enumerate(operations):
+        if isinstance(raw, dict) and str(raw.get("operation", "")).strip().lower() == "create_folder":
+            raw_path = str(raw.get("path") or "").strip()
+            if raw_path:
+                path, error = _resolve_batch_target(raw_path)
+                if not error and path is not None:
+                    future_directories[str(path)] = index
+
+    def reject_if_protected(path: Path) -> str | None:
+        if folder_policy._protected(path):
+            return f"Protected path in file batch: {path}"
+        if path.name.casefold() in EXCLUDED_FILENAMES or any(part.casefold() in EXCLUDED_DIRECTORIES for part in path.parts):
+            return f"Excluded path in file batch: {path}"
+        return None
+
+    def add_scope(path: Path, permission: str) -> None:
+        level = _BATCH_PERMISSION[permission]
+        scopes.append({"path": str(path), "level": level})
+
+    for index, raw in enumerate(operations):
+        if not isinstance(raw, dict):
+            return {"ok": False, "error": f"File batch operation {index + 1} must be an object."}
+        operation = str(raw.get("operation") or "").strip().lower()
+        if operation not in {"create_folder", "write_text", "copy", "move", "delete"}:
+            return {"ok": False, "error": f"Unsupported file batch operation at item {index + 1}: {operation or '(empty)'}"}
+        raw_path = str(raw.get("path") or "").strip()
+        if not raw_path:
+            return {"ok": False, "error": f"File batch operation {index + 1} requires a path."}
+        path, path_error = _resolve_batch_target(raw_path)
+        if path_error or path is None:
+            return {"ok": False, "error": path_error or f"Invalid path at item {index + 1}."}
+        protected_error = reject_if_protected(path)
+        if protected_error:
+            return {"ok": False, "error": protected_error}
+
+        item: dict[str, Any] = {"operation": operation, "path": str(path)}
+        if operation == "create_folder":
+            if path.exists() and not path.is_dir():
+                return {"ok": False, "error": f"Cannot create a folder over an existing file: {path}"}
+            created_directories[str(path)] = index
+            add_scope(path, "write")
+        elif operation == "write_text":
+            content = raw.get("content", "")
+            if not isinstance(content, str) or len(content) > 1_000_000:
+                return {"ok": False, "error": f"Invalid or oversized text content for {path}."}
+            if path.exists() and not path.is_file():
+                return {"ok": False, "error": f"Cannot write text to a non-file path: {path}"}
+            item["content"] = content
+            add_scope(path, "write")
+        elif operation in {"copy", "move"}:
+            if not path.is_file():
+                return {"ok": False, "error": f"Source file does not exist or is not a file: {path}"}
+            raw_destination = str(raw.get("destination") or "").strip()
+            if not raw_destination:
+                return {"ok": False, "error": f"{operation} requires a destination at item {index + 1}."}
+            destination, destination_error = _resolve_batch_target(raw_destination)
+            if destination_error or destination is None:
+                return {"ok": False, "error": destination_error or f"Invalid destination at item {index + 1}."}
+            protected_error = reject_if_protected(destination)
+            if protected_error:
+                return {"ok": False, "error": protected_error}
+            destination_key = str(destination)
+            pending_folder_index = future_directories.get(destination_key)
+            if pending_folder_index is not None and pending_folder_index > index:
+                return {"ok": False, "error": f"Create destination folder before moving or copying files into it: {destination}"}
+            is_planned_folder = destination_key in created_directories
+            future_parent = next(
+                (
+                    (Path(folder), folder_index)
+                    for folder, folder_index in future_directories.items()
+                    if Path(folder) in destination.parents and folder_index > index
+                ),
+                None,
+            )
+            if future_parent:
+                return {"ok": False, "error": f"Create destination folder before moving or copying files into it: {future_parent[0]}"}
+            if destination.is_dir() or is_planned_folder:
+                destination = destination / path.name
+            elif destination.exists() and not destination.is_file():
+                return {"ok": False, "error": f"Destination is not a file or folder: {destination}"}
+            elif not destination.exists():
+                parent_ready = destination.parent.is_dir() or str(destination.parent) in created_directories
+                if not parent_ready:
+                    return {"ok": False, "error": f"Destination parent does not exist and is not created earlier in this batch: {destination.parent}"}
+            protected_error = reject_if_protected(destination)
+            if protected_error:
+                return {"ok": False, "error": protected_error}
+            if destination == path:
+                return {"ok": False, "error": f"Cannot {operation} a file onto itself: {path}"}
+            destination_key = str(destination).casefold() if os.name == "nt" else str(destination)
+            if destination_key in scheduled_destinations:
+                return {"ok": False, "error": f"Multiple file operations target the same destination: {destination}"}
+            scheduled_destinations.add(destination_key)
+            item["destination"] = str(destination)
+            add_scope(path, "full" if operation == "move" else "read")
+            add_scope(destination, "write")
+        else:
+            if not path.exists():
+                return {"ok": False, "error": f"File or folder to delete does not exist: {path}"}
+            add_scope(path, "full")
+
+        normalized.append(item)
+
+    if check_authorization:
+        authorization_operation = {"read": "read", "read_write": "write", "full": "full"}
+        missing = [
+            item for item in scopes
+            if folder_policy.authorize(item["path"], authorization_operation[item["level"]]) is None
+        ]
+    else:
+        missing = []
+    return {"ok": True, "operations": normalized, "access": scopes, "missing": missing}
+
+
+def _execute_file_batch(operations: list[dict[str, Any]]) -> dict[str, Any]:
+    results: list[dict[str, Any]] = []
+    successful = 0
+    changed = 0
+    for index, item in enumerate(operations):
+        with folder_policy.batch_file_access_context():
+            result = manage_file(
+                item["operation"],
+                item["path"],
+                item.get("destination", ""),
+                item.get("content", ""),
+            )
+        stop_batch = bool(result.get("awaiting_approval") or result.get("batch_authorization_failed"))
+        if stop_batch:
+            result = {
+                "ok": False,
+                "error": f"Unexpected nested file permission request; the batch stopped: {result.get('error', '')}",
+            }
+        ok = bool(result.get("ok"))
+        successful += int(ok)
+        if ok and (item["operation"] != "create_folder" or result.get("created")):
+            changed += 1
+        results.append({
+            "index": index + 1,
+            "operation": item["operation"],
+            "path": item["path"],
+            "destination": item.get("destination", ""),
+            "ok": ok,
+            "message": str(result.get("message") or "")[:300],
+            "error": str(result.get("error") or "")[:300],
+        })
+        if stop_batch:
+            for skipped_index, skipped in enumerate(operations[index + 1:], start=index + 2):
+                results.append({
+                    "index": skipped_index,
+                    "operation": skipped["operation"],
+                    "path": skipped["path"],
+                    "destination": skipped.get("destination", ""),
+                    "ok": False,
+                    "message": "",
+                    "error": "Not run because the batch stopped after an unexpected permission request.",
+                })
+            break
+
+    total = len(operations)
+    if successful == total and changed == 0:
+        return {"ok": False, "outcome": "no_effect", "items": results, "message": "No file changes were needed."}
+    if successful == total:
+        return {"ok": True, "items": results, "message": f"Completed {successful} file operation(s)."}
+    if changed:
+        return {"ok": False, "partial": True, "outcome": "partial", "items": results, "message": f"Completed {successful} of {total} file operation(s); see each result."}
+    if successful:
+        return {"ok": False, "outcome": "no_effect", "items": results, "message": "No file changes were completed; see each result."}
+    return {"ok": False, "outcome": "failed", "items": results, "message": f"File batch stopped without completing a change; see each result."}
+
+
+def manage_file_batch(operations: list[dict[str, Any]]) -> dict[str, Any]:
+    """Preflight and execute a reviewed batch of file operations."""
+    prepared = _prepare_file_batch(operations)
+    if not prepared.get("ok"):
+        return {"ok": False, "error": prepared["error"], "batch_rejected": True}
+    manifest = prepared["operations"]
+    missing = prepared["missing"]
+    if missing:
+        request = folder_policy.create_batch_access_request(manifest, prepared["access"])
+        if request is None:
+            return {"ok": False, "error": "The file batch could not be prepared for approval.", "batch_rejected": True}
+        return {
+            "ok": False,
+            "awaiting_approval": True,
+            "request_id": request["request_id"],
+            "manifest_hash": request["manifest_hash"],
+            "operations": request["operations"],
+            "error": "بانتظار قرار المستخدم بشأن دفعة الملفات كاملة.",
+        }
+    return _execute_file_batch(manifest)
 
 
 def _resolve_approved_path(value: str | None, *, must_be_file: bool = False, permission: str = "read") -> Path | None:

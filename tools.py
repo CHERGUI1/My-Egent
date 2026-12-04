@@ -110,6 +110,7 @@ from tools_files import (
     get_stored_memories,
     list_files,
     manage_file,
+    manage_file_batch,
     open_file,
     prepare_attachment,
     prepare_project_change,
@@ -1706,6 +1707,52 @@ TOOL_DECLARATIONS = [
 
             {
 
+                "name": "manage_file_batch",
+
+                "description": "Perform a complete, ordered batch of personal-file operations. Use this once for multi-file tasks or when creating a folder and then moving/copying files into it. Include every operation, exact path, and destination; list deletes explicitly. JARVIS preflights the entire batch and requests one approval before executing any item if access is needed. The approval covers only the displayed batch and is one-time. Report the per-item results and never claim full completion when any item fails.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "operations": {
+
+                            "type": "ARRAY",
+
+                            "items": {
+
+                                "type": "OBJECT",
+
+                                "properties": {
+
+                                    "operation": {"type": "STRING", "enum": ["create_folder", "write_text", "copy", "move", "delete"]},
+
+                                    "path": {"type": "STRING"},
+
+                                    "destination": {"type": "STRING"},
+
+                                    "content": {"type": "STRING"},
+
+                                },
+
+                                "required": ["operation", "path"],
+
+                            },
+
+                        },
+
+                    },
+
+                    "required": ["operations"],
+
+                },
+
+            },
+
+            {
+
                 "name": "check_phone_inbox",
 
                 "description": "Check the phone-to-PC inbox at the user's Desktop\\from phone folder for text and files recently sent from the private Jarvis phone dashboard. Read-only; never executes or opens received content.",
@@ -2471,7 +2518,7 @@ _READ_ONLY_BLOCKED_TOOLS = {
 
     "connect_phone", "pair_phone", "setup_phone_usb_wireless", "phone_tap", "phone_type", "discord_control", "send_discord_message", "speak_discord_voice_channel",
 
-    "universal_input", "activate_desktop_control", "activate_open_desktop_window", "run_allowed_command", "run_background_command", "manage_file", "launch_application", "launch_discovered_app",
+    "universal_input", "activate_desktop_control", "activate_open_desktop_window", "run_allowed_command", "run_background_command", "manage_file", "manage_file_batch", "launch_application", "launch_discovered_app",
 
     "launch_steam_game", "open_url", "browser_control", "media_control", "mute_system_volume", "adjust_system_volume",
     "speak_discord_voice_channel", "start_discord_live_voice", "stop_discord_live_voice",
@@ -3709,6 +3756,8 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             str(arguments.get("destination", "")), str(arguments.get("content", ""))
 
         ),
+
+        "manage_file_batch": lambda: manage_file_batch(arguments.get("operations")),
 
         "check_phone_inbox": lambda: check_phone_inbox(),
 

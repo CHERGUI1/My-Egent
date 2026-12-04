@@ -387,14 +387,16 @@ def test_model_instructions_prefer_tools_then_code_then_screen():
     assert expected_order in main_source
     assert "(2) use sandbox code" in main_source
     assert "(3) use the screen as a last resort" in main_source
-    assert "Always use manage_file, read_text_file, list_files, or search_files for user-file creation, reading, editing, listing, or searching." in main_source
-    assert "Never use generated code to perform those user-file operations." in main_source
+    assert "Always use manage_file, manage_file_batch, read_text_file, list_files, or search_files for user-file creation, reading, editing, listing, or searching." in main_source
+    assert "For a multi-file change, or creating a folder before moving/copying files into it, call manage_file_batch once" in main_source
+    assert "Never use generated code to perform user-file operations." in main_source
     task_prompt = _system_prompt("test", "", set())
     assert "(1) use a direct tool" in task_prompt
     assert "(2) use sandbox code" in task_prompt
     assert "(3) use screen interaction last" in task_prompt
-    assert "Always use manage_file, read_text_file, list_files, or search_files for user-file creation, reading, editing, listing, or searching." in task_prompt
-    assert "Never use generated Python to perform those user-file operations." in task_prompt
+    assert "For a task that changes multiple files" in task_prompt
+    assert "call manage_file_batch once with the complete ordered operation list" in task_prompt
+    assert "Never use generated code or another tool path for user-file operations." in task_prompt
 
     declarations = [declaration for group in tools.TOOL_DECLARATIONS for declaration in group.get("function_declarations", [])]
     code_tool = next(declaration for declaration in declarations if declaration["name"] == "execute_autonomous_task")
@@ -1019,7 +1021,9 @@ def test_folder_access_decision_updates_mission_banner_and_history():
     dashboard = (root / "desktop_pc_next.html").read_text(encoding="utf-8")
     main_source = (root / "main.py").read_text(encoding="utf-8")
     assert "async function waitForFolderDecision(requestId" in dashboard
-    assert "['executed','rejected','execution_failed','expired']" in dashboard
+    assert "['executed','rejected','execution_failed','no_effect','expired']" in dashboard
+    assert "دفعة ملفات كاملة تنتظر موافقتك" in dashboard
+    assert "حذف عنصر (صريح)" in dashboard
     assert "await refreshFolderAccessRequests();await loadPermissions();await refreshAll()" in dashboard
     assert "rejected:'Rejected'" in dashboard
     assert "async def watch_pending_decisions()" in main_source

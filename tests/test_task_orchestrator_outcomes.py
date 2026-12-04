@@ -43,7 +43,7 @@ def _run_task(monkeypatch, provider, task, turns, execute_tool):
     if provider == "OpenRouter":
         responses = iter(OpenRouterResponse(turn) for turn in turns)
         monkeypatch.setattr(orchestrator.httpx, "post", lambda *args, **kwargs: next(responses))
-        return orchestrator._run_openrouter(route, task, "", [], {"list_files", "read_text_file", "manage_file"})
+        return orchestrator._run_openrouter(route, task, "", [], {"list_files", "read_text_file", "manage_file", "manage_file_batch"})
 
     responses = iter(
         SimpleNamespace(
@@ -61,7 +61,7 @@ def _run_task(monkeypatch, provider, task, turns, execute_tool):
                 return next(responses)
 
     monkeypatch.setattr(orchestrator.genai, "Client", lambda **kwargs: FakeClient())
-    return orchestrator._run_gemini(route, task, "", [], {"list_files", "read_text_file", "manage_file"})
+    return orchestrator._run_gemini(route, task, "", [], {"list_files", "read_text_file", "manage_file", "manage_file_batch"})
 
 
 def _turn(provider, calls=(), text=""):
@@ -74,6 +74,14 @@ def _turn(provider, calls=(), text=""):
         "function_calls": [_gemini_call(name, args) for name, args in calls],
         "text": text,
     }
+
+
+@pytest.mark.parametrize("task", ["نظف سطح المكتب ورتب الملفات", "Organize files into folders"])
+def test_file_organization_tasks_expose_batch_tool(task):
+    declarations, allowed = orchestrator._selected_tool_declarations(task)
+
+    assert "manage_file_batch" in allowed
+    assert any(item["name"] == "manage_file_batch" for item in declarations)
 
 
 @pytest.mark.parametrize("provider", ["Gemini", "OpenRouter"])
@@ -188,6 +196,44 @@ def test_folder_decision_wait_stops_planner_and_is_not_no_effect(monkeypatch, pr
     assert "لا تجرّب طريقاً آخر" in result["message"]
     assert "لا تولّد كوداً" in result["message"]
     assert tools._audit_outcome(result) == "awaiting_approval"
+
+
+@pytest.mark.parametrize("provider", ["Gemini", "OpenRouter"])
+@pytest.mark.parametrize("outcome", ["partial", "no_effect", "failed"])
+def test_file_batch_non_success_is_returned_without_claiming_full_success(monkeypatch, provider, outcome):
+    results = {
+        "partial": {
+            "ok": False,
+            "partial": True,
+            "outcome": "partial",
+            "items": [
+                {"index": 1, "operation": "move", "path": "a.txt", "destination": "out/a.txt", "ok": True},
+                {"index": 2, "operation": "move", "path": "b.txt", "destination": "out/b.txt", "ok": False, "error": "locked"},
+            ],
+        },
+        "no_effect": {
+            "ok": False,
+            "outcome": "no_effect",
+            "items": [{"index": 1, "operation": "create_folder", "path": "out", "ok": True, "message": "already existed"}],
+        },
+        "failed": {
+            "ok": False,
+            "outcome": "failed",
+            "items": [{"index": 1, "operation": "move", "path": "a.txt", "destination": "out/a.txt", "ok": False, "error": "locked"}],
+        },
+    }
+    batch_result = results[outcome]
+    result = _run_task(
+        monkeypatch,
+        provider,
+        "رتب الملفات في مجلد",
+        [_turn(provider, [("manage_file_batch", {"operations": []})])],
+        lambda *_: batch_result,
+    )
+
+    assert result["ok"] is False
+    assert result["outcome"] == outcome
+    assert result["items"] == batch_result["items"]
 
 
 @pytest.mark.parametrize("provider", ["Gemini", "OpenRouter"])

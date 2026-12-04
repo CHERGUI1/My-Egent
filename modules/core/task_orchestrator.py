@@ -279,8 +279,8 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
     groups: list[set[str]] = []
     if any(word in value for word in ("youtube", "video", "film", "skip ad", "advert", "browser", "chrome", "firefox", "ويب", "متصفح", "يوتيوب", "فيديو", "فيلم", "اعلان", "إعلان", "تخطي الإعلان")):
         groups.append({"browser_control", "search_web", "open_url", "get_active_window", "take_screenshot", "analyze_screen"})
-    if any(word in value for word in ("file", "folder", "document", "photo", "image", "txt", "ملف", "مجلد", "صورة", "انقل", "نقل", "احذف", "حذف", "انسخ")):
-        groups.append({"manage_file", "list_files", "search_files", "read_text_file", "open_file", "prepare_attachment", "check_phone_inbox"})
+    if any(word in value for word in ("file", "folder", "document", "photo", "image", "txt", "organize", "organise", "sort", "tidy", "clean up", "cleanup", "ملف", "مجلد", "صورة", "انقل", "نقل", "احذف", "حذف", "انسخ", "نظف", "تنظيف", "رتب", "ترتيب", "فرز")):
+        groups.append({"manage_file", "manage_file_batch", "list_files", "search_files", "read_text_file", "open_file", "prepare_attachment", "check_phone_inbox"})
     if any(word in value for word in ("code", "project", "website", "unishaire", "كود", "مشروع", "برمج", "موقع", "خطأ", "اصلح", "أصلح")):
         groups.append({"inspect_project_structure", "read_project_file", "link_university_workspace", "diagnose_project", "prepare_project_change", "apply_code_edit", "search_project_code", "read_text_file", "search_files", "list_files"})
     if any(word in value for word in (
@@ -396,14 +396,14 @@ Task: {task}
 Relevant local context (private; use only if needed):\n{context or '(none)'}
 
 Allowed tools: {names}
-Rules:
+RULES:
 - Use one tool at a time and inspect each result before choosing the next step.
 - Do not invent paths, browser content, app state, or successful outcomes.
 - For Discord channel counts, use list_discord_voice_channels for voice rooms and get_discord_server_overview for the complete structure. list_discord_channels reports text channels only; never use it to infer the voice-channel count.
 - For explicit requests to close or quit a running app (e.g. 'close Notepad', 'quit Chrome', 'ferme le bloc-notes', 'اغلق النوت باد', 'أغلق نوتباد'), call `close_application` with the app name as the FIRST and ONLY step — do NOT use find_open_desktop_windows, inspect_desktop_controls, universal_input, analyze_screen, or get_active_window for simple close requests. `close_application` terminates the process directly and reliably without any GUI interaction. For requests to open or launch apps, use launch_application. When the user requests several app actions, perform each requested action in the order given; don't substitute shell commands or unrelated system-status checks.
 - For a Discord request to create multiple categories with matching roles, colors, and channel permissions, call configure_discord_server once with the complete requested plan. Do not merely inspect the server or claim completion after one category. The batch tool asks for one approval, then reports each completed operation; relay a partial failure as partial, never as complete.
-- For file moves/copies, use an exact source and destination and verify folder permissions allow the operation. If permission is missing, stop and explain that the folder must be granted in the local panel.
-- For any user-file operation (create, read, edit, list, or search), call manage_file, read_text_file, list_files, or search_files directly. Do not select execute_autonomous_task or another code path for user-file operations. Use generated code only for calculations, conversions, or processing content after obtaining it with an approved file tool.
+- For a task that changes multiple files, or creates a folder and then moves/copies files into it, call manage_file_batch once with the complete ordered operation list and exact paths. Include every delete explicitly. The tool preflights the entire list and, if access is missing, asks for one approval before doing any operation. Do not split a requested batch into repeated manage_file calls or claim success unless every item is verified.
+- For a single-file mutation, use manage_file with an exact source and destination. For user-file reads, listing, and searches, use read_text_file, list_files, or search_files directly. Never use generated code or another tool path for user-file operations.
 - For Windows desktop tasks, inspect the current foreground app first. If the requested app is already open but is not foreground, use `find_open_desktop_windows` with its app name, then `activate_open_desktop_window` with the exact returned handle. Reuse existing windows; never launch a second Notepad/browser/app for a request to read or continue in an existing window. Use `universal_input` to click, press keys (such as enter), or type text directly into the active window. You can type text with newlines (e.g. action='type', text='\ndone' or text='\nتم') or press enter and then type. If text or state must be read, use `text_content` or `inspect_desktop_controls` when available, or `analyze_screen` if visual verification is needed. Use browser_control for browser pages because it returns page state after acting.
 - When the user or an open note/window asks you to write or type text into an open window (e.g. 'اكتب في سطر جديد تم' or 'write in a new line done'): read the content first (using `analyze_screen` or `text_content`), then execute `universal_input(action='type', text='\nتم')` (or the requested text with a leading newline) directly into the active window. Once `universal_input` succeeds, the action is complete—do not loop or freeze waiting for accessibility checks.
 - For disk file operations, use `manage_file` for changes, `read_text_file` for reading, and `list_files` or `search_files` for discovery. Use GUI/keyboard simulation (`universal_input`) specifically for interacting with already open foreground applications or games.
@@ -534,6 +534,8 @@ def _run_gemini(route: Route, task: str, context: str, declarations: list[dict[s
                 completed_discord_batch = True
             if last_result.get("confirmation_required") or last_result.get("awaiting_approval"):
                 return {**last_result, "provider": route.provider, "model": route.model, "steps": executed, "outcome": "awaiting_approval", "message": "بانتظار قرار المستخدم. في انتظار قرار المستخدم، لا تجرّب طريقاً آخر ولا تولّد كوداً لنفس المهمة."}
+            if name == "manage_file_batch" and not last_result.get("ok"):
+                return {**last_result, "provider": route.provider, "model": route.model, "steps": executed}
             function_responses.append(types.Part.from_function_response(name=name, response=last_result))
             if len(calls) > 1 and (last_result.get("confirmation_required") or last_result.get("awaiting_approval")):
                 break
@@ -686,6 +688,8 @@ def _run_openrouter(route: Route, task: str, context: str, declarations: list[di
                 completed_discord_batch = True
             if last_result.get("confirmation_required") or last_result.get("awaiting_approval"):
                 return {**last_result, "provider": route.provider, "model": route.model, "steps": executed, "outcome": "awaiting_approval", "message": "بانتظار قرار المستخدم. في انتظار قرار المستخدم، لا تجرّب طريقاً آخر ولا تولّد كوداً لنفس المهمة."}
+            if name == "manage_file_batch" and not last_result.get("ok"):
+                return {**last_result, "provider": route.provider, "model": route.model, "steps": executed}
             messages.append({
                 "role": "tool",
                 "tool_call_id": str(call.get("id") or ""),
