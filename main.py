@@ -356,7 +356,11 @@ from modules.core.live_vad import (
     send_utterance_end as _send_utterance_end,
     send_utterance_start as _send_utterance_start,
 )
-from modules.core.live_session_log import log_live_session_connected
+from modules.core.live_session_log import (
+    is_healthy_session_disconnect,
+    log_live_session_connected,
+    log_live_session_disconnected,
+)
 
 
 async def send_microphone(session: object, audio: AudioManager, sound_fx: SoundFX) -> None:
@@ -448,9 +452,9 @@ async def send_microphone(session: object, audio: AudioManager, sound_fx: SoundF
                 ptt_active = True
                 utterance_start = now
                 audio.mark_utterance_started()
+                await _send_utterance_start(session, audio)
                 sound_fx.play("activate")
                 print(f"[ptt] key {ptt_key_name} pressed; streaming audio")
-                await _send_utterance_start(session, audio)
                 if PHONE_INBOX_PENDING:
                     await session.send_client_content(
                         turns=[types.Content(role="user", parts=[types.Part.from_text(text=PHONE_INBOX_RULE)])],
@@ -1173,6 +1177,7 @@ async def run() -> None:
         while True:
             current_model = model_queue[model_idx % len(model_queue)]
             _set_runtime_state("connecting", current_model)
+            session_started_at = time.monotonic()
             try:
                 resumption_config = (
                     types.SessionResumptionConfig(handle=session_state.resume_handle)
@@ -1223,41 +1228,81 @@ async def run() -> None:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                session_duration = max(0.0, time.monotonic() - session_started_at)
                 message = str(exc).lower()
                 # Clear stale resume handle on session-not-found / abnormal closure errors
                 if any(k in message for k in ("1006", "1007", "1008", "session not found", "session history not found", "invalid session", "abnormal closure")):
                     if session_state.resume_handle:
                         session_state.resume_handle = None
                         print("[live] Cleared stale resume handle — reconnecting fresh")
+                healthy_disconnect = is_healthy_session_disconnect(exc, session_duration)
                 rate_limited = any(k in message for k in ("quota", "resource_exhausted", "429", "rate limit"))
-                try:
-                    from api_usage_tracker import record_api_call
-                    record_api_call("Gemini", current_model, success=False, is_rate_limit=rate_limited, error=str(exc))
-                except Exception:
-                    pass
+                if not healthy_disconnect:
+                    try:
+                        from api_usage_tracker import record_api_call
+                        record_api_call("Gemini", current_model, success=False, is_rate_limit=rate_limited, error=str(exc))
+                    except Exception:
+                        pass
                 _set_runtime_state("reconnecting", current_model)
+                if healthy_disconnect:
+                    attempt = 0
+                    log_live_session_disconnected(
+                        _WORK_DIR,
+                        current_model,
+                        exc,
+                        session_duration_seconds=session_duration,
+                        healthy_disconnect=True,
+                    )
+                    print(f"[live] Idle/normal session refresh on {current_model} after {session_duration:.1f}s ({exc}); reconnecting same model...")
+                    await asyncio.sleep(0.5)
+                    continue
+
                 print(f"[live error] {type(exc).__name__}: {exc}")
                 if any(k in message for k in ("quota", "resource_exhausted", "429", "rate limit", "permission", "unauthenticated")):
                     if len(api_keys) > 1:
                         key_idx = (key_idx + 1) % len(api_keys)
                         next_key = api_keys[key_idx]
                         client = genai.Client(api_key=next_key)
+                        log_live_session_disconnected(
+                            _WORK_DIR,
+                            current_model,
+                            exc,
+                            session_duration_seconds=session_duration,
+                            healthy_disconnect=False,
+                        )
                         print(f"[live] Quota/Auth issue encountered. Auto-rotated to API key #{key_idx + 1} of {len(api_keys)}...")
                         notify("Jarvis Key Rotated", f"Switched to Gemini API key #{key_idx + 1}.")
                         await asyncio.sleep(0.5)
                         continue
 
                 if any(fatal in message for fatal in FATAL_ERRORS):
+                    log_live_session_disconnected(
+                        _WORK_DIR,
+                        current_model,
+                        exc,
+                        session_duration_seconds=session_duration,
+                        healthy_disconnect=False,
+                    )
                     notify("Jarvis Error", f"Fatal authentication error: {exc}")
                     raise RuntimeError(f"Gemini Live rejected credentials: {exc}") from exc
 
                 attempt += 1
+                switched_to: str | None = None
                 if attempt > max_reconnects:
                     model_idx += 1
                     attempt = 0
-                    next_model = model_queue[model_idx % len(model_queue)]
-                    print(f"[live] Switching to fallback model {next_model}...")
-                    notify("Jarvis Reconnecting", f"Switching to fallback model {next_model}...")
+                    switched_to = model_queue[model_idx % len(model_queue)]
+                    print(f"[live] Switching to fallback model {switched_to}...")
+                    notify("Jarvis Reconnecting", f"Switching to fallback model {switched_to}...")
+
+                log_live_session_disconnected(
+                    _WORK_DIR,
+                    current_model,
+                    exc,
+                    session_duration_seconds=session_duration,
+                    healthy_disconnect=False,
+                    switched_to_model=switched_to,
+                )
 
                 # Exponential backoff prevents reconnect storms and quota churn.
                 delay = min(30.0, 0.75 * (2 ** max(0, attempt - 1)))
