@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+from google.genai import _live_converters
 from google.genai import types
 
 from modules.core import live_vad
@@ -71,14 +73,14 @@ def test_ptt_manual_interrupts_playback_on_barge_in(monkeypatch):
     assert isinstance(session.calls[0].get("activity_start"), types.ActivityStart)
 
 
-def test_primary_live_transcription_gets_arabic_french_english_hints():
-    cfg = live_vad.build_input_audio_transcription_config("gemini-3.8-live")
-    assert cfg.language_codes == ["ar-MA", "fr-FR", "en-US"]
-
-
-def test_live_fallback_transcription_keeps_model_default():
-    cfg = live_vad.build_input_audio_transcription_config("gemini-3.1-flash-live-preview")
+def test_live_transcription_uses_sdk_supported_automatic_language_detection():
+    cfg = live_vad.build_input_audio_transcription_config()
     assert cfg.language_codes is None
+    assert _live_converters._AudioTranscriptionConfig_to_mldev(cfg) == {}
+
+    hinted = types.AudioTranscriptionConfig(language_codes=["ar-MA", "fr-FR", "en-US"])
+    with pytest.raises(ValueError, match="language_codes parameter is not supported in Gemini API"):
+        _live_converters._AudioTranscriptionConfig_to_mldev(hinted)
 
 
 def test_system_event_is_injected_as_a_complete_live_turn_on_primary_model():
@@ -91,11 +93,11 @@ def test_system_event_is_injected_as_a_complete_live_turn_on_primary_model():
 
     session = _LiveEventSession()
     announcement = "System Event: An approved task finished."
-    config = live_vad.build_input_audio_transcription_config("gemini-3.8-live")
+    config = live_vad.build_input_audio_transcription_config()
 
     asyncio.run(live_vad.send_live_event(session, announcement))
 
-    assert config.language_codes == ["ar-MA", "fr-FR", "en-US"]
+    assert config.language_codes is None
     assert session.turns[0]["turn_complete"] is True
     content = session.turns[0]["turns"][0]
     assert content.role == "user"

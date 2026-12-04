@@ -58,11 +58,11 @@ def _model_list(value: str) -> tuple[str, ...]:
 # Models are assigned by capability. Live audio and text generation use
 # different APIs, so keep their roles separate even when their IDs are set
 # from one place.
-MODEL_ROLE_LIVE_VOICE = get_setting("JARVIS_MODEL", "gemini-3.8-live")
+MODEL_ROLE_LIVE_VOICE = get_setting("JARVIS_MODEL", "gemini-3.1-flash-live-preview")
 MODEL_ROLE_LIVE_VOICE_FALLBACKS = _model_list(
     get_setting(
         "JARVIS_LIVE_MODEL_FALLBACKS",
-        "gemini-3.1-flash-live-preview,gemini-2.5-flash-native-audio-preview-12-2025",
+        "gemini-3.8-live,gemini-2.5-flash-native-audio-preview-12-2025",
     )
 )
 MODEL_ROLE_FAST_TOOLS = get_setting("JARVIS_FAST_MODEL", "gemini-3.1-flash-lite")

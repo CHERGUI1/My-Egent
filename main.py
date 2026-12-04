@@ -1204,7 +1204,7 @@ async def run() -> None:
                     system_instruction=context_instruction,
                     speech_config=speech_config,
                     tools=VOICE_TOOL_DECLARATIONS,
-                    input_audio_transcription=_build_input_audio_transcription_config(current_model),
+                    input_audio_transcription=_build_input_audio_transcription_config(),
                     output_audio_transcription=types.AudioTranscriptionConfig(),
                     realtime_input_config=_build_realtime_input_config(),
                     context_window_compression=types.ContextWindowCompressionConfig(

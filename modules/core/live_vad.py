@@ -19,10 +19,8 @@ def build_realtime_input_config() -> types.RealtimeInputConfig | None:
     )
 
 
-def build_input_audio_transcription_config(model: str) -> types.AudioTranscriptionConfig:
-    """Hint the primary Live model toward the user's Arabic/French/English mix."""
-    if model == "gemini-3.8-live":
-        return types.AudioTranscriptionConfig(language_codes=["ar-MA", "fr-FR", "en-US"])
+def build_input_audio_transcription_config() -> types.AudioTranscriptionConfig:
+    """Use automatic language detection; the installed Gemini SDK rejects language_codes."""
     return types.AudioTranscriptionConfig()
 
 
