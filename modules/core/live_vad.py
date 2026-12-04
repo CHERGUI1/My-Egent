@@ -19,6 +19,20 @@ def build_realtime_input_config() -> types.RealtimeInputConfig | None:
     )
 
 
+def build_input_audio_transcription_config(model: str) -> types.AudioTranscriptionConfig:
+    """Hint the primary Live model toward the user's Arabic/French/English mix."""
+    if model == "gemini-3.8-live":
+        return types.AudioTranscriptionConfig(language_codes=["ar-MA", "fr-FR", "en-US"])
+    return types.AudioTranscriptionConfig()
+
+
+async def send_live_event(session: Any, text: str) -> None:
+    await session.send_client_content(
+        turns=[types.Content(role="user", parts=[types.Part.from_text(text=text)])],
+        turn_complete=True,
+    )
+
+
 async def send_utterance_start(session: Any, audio: Any) -> None:
     if is_manual_ptt_enabled():
         if getattr(audio, "is_playing", False):

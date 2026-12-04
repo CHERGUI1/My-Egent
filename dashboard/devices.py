@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-DEVICE_REGISTRY = ROOT / "work" / "phone_devices.json"
+DEVICE_REGISTRY = Path(os.environ.get("JARVIS_WORK_DIR") or ROOT / "work").expanduser().resolve() / "phone_devices.json"
 
 
 def _device_registry() -> list[dict[str, Any]]:

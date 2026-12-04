@@ -47,7 +47,7 @@ from dashboard.tts import generate_neural_tts
 from dashboard.ai_handler import run_phone_turn, _phone_progress
 
 ROOT = Path(__file__).resolve().parent.parent
-WORK = ROOT / "work"
+WORK = Path(os.environ.get("JARVIS_WORK_DIR") or ROOT / "work").expanduser().resolve()
 MIC_MUTE_FILE = WORK / "microphone-muted.flag"
 
 
@@ -120,7 +120,7 @@ _stream_fps: int = 60
 _stream_quality: int = 72
 _stream_width: int = 1920
 _stream_encoder: str = "cpu-jpeg"
-_stream_hls_dir = ROOT / "work" / "jarvis-stream"
+_stream_hls_dir = WORK / "jarvis-stream"
 _stream_ffmpeg = None
 _stream_thread = None
 
@@ -655,7 +655,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 import psutil
                 from config import get_openrouter_api_keys, get_secret
                 from model_activity import get_active_model
-                runtime_path = ROOT / "work" / "jarvis-runtime.json"
+                runtime_path = WORK / "jarvis-runtime.json"
                 runtime = {}
                 try:
                     runtime = json.loads(runtime_path.read_text(encoding="utf-8"))
@@ -1121,7 +1121,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
             if clean_path == "/api/alerts" and self._authorized():
 
-                alerts_file = ROOT / "work" / "phone_alerts.json"
+                alerts_file = WORK / "phone_alerts.json"
 
                 unread = []
 
@@ -1163,7 +1163,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
                 # installed app sees it (and vice versa).
 
-                alerts_file = ROOT / "work" / "phone_alerts.json"
+                alerts_file = WORK / "phone_alerts.json"
 
                 unread = []
 
@@ -1190,7 +1190,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 return
 
             if clean_path == "/api/mobile/chat/messages" and self._authorized():
-                chat_file = ROOT / "work" / "phone_chat_messages.json"
+                chat_file = WORK / "phone_chat_messages.json"
                 try:
                     data = json.loads(chat_file.read_text(encoding="utf-8")) if chat_file.is_file() else []
                     if not isinstance(data, list):
@@ -1205,13 +1205,13 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 if not re.fullmatch(r"att_[A-Za-z0-9_-]{12,100}", attachment_id):
                     self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid attachment id"})
                     return
-                chat_file = ROOT / "work" / "phone_chat_messages.json"
+                chat_file = WORK / "phone_chat_messages.json"
                 try:
                     rows = json.loads(chat_file.read_text(encoding="utf-8")) if chat_file.is_file() else []
                     item = next((row for row in rows if isinstance(row, dict) and row.get("attachment_id") == attachment_id), None)
                     if not item:
                         raise FileNotFoundError
-                    attachment_dir = (ROOT / "work" / "phone_chat_attachments").resolve()
+                    attachment_dir = (WORK / "phone_chat_attachments").resolve()
                     matches = list(attachment_dir.glob(f"{attachment_id}_*"))
                     if len(matches) != 1:
                         raise FileNotFoundError
@@ -1412,7 +1412,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 if not re.fullmatch(r"[A-Za-z0-9_-]+\.mp3", audio_file):
                     self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid audio file format."})
                     return
-                audio_dir = (ROOT / "work" / "audio").resolve()
+                audio_dir = (WORK / "audio").resolve()
                 target_path = (audio_dir / audio_file).resolve()
                 if not target_path.exists() or not target_path.is_file() or not target_path.is_relative_to(audio_dir):
                     self._respond(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Audio file not found."})
@@ -1757,7 +1757,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
                 wanted = {str(item)[:120] for item in ids if str(item).strip()}
 
-                alerts_file = ROOT / "work" / "phone_alerts.json"
+                alerts_file = WORK / "phone_alerts.json"
 
                 try:
 
@@ -2027,7 +2027,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     new_text = str(body.get("new_text", "")).strip()
                     if not msg_id or not new_text:
                         raise ValueError("id and new_text required")
-                    chat_file = ROOT / "work" / "phone_chat_messages.json"
+                    chat_file = WORK / "phone_chat_messages.json"
                     rows = json.loads(chat_file.read_text(encoding="utf-8")) if chat_file.is_file() else []
                     found = False
                     now_utc = datetime.now(timezone.utc)
@@ -2063,7 +2063,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     msg_id = str(body.get("id", "")).strip()
                     if not msg_id:
                         raise ValueError("id required")
-                    chat_file = ROOT / "work" / "phone_chat_messages.json"
+                    chat_file = WORK / "phone_chat_messages.json"
                     rows = json.loads(chat_file.read_text(encoding="utf-8")) if chat_file.is_file() else []
                     found_idx = -1
                     now_utc = datetime.now(timezone.utc)
@@ -2092,7 +2092,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
             if clean_path == "/api/mobile/chat/clear" and self._authorized():
                 try:
-                    chat_file = ROOT / "work" / "phone_chat_messages.json"
+                    chat_file = WORK / "phone_chat_messages.json"
                     if chat_file.is_file():
                         chat_file.unlink()
                     self._respond(HTTPStatus.OK, {"ok": True, "message": "Chat cleared"})
@@ -2571,7 +2571,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 if not text:
                     self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "No text provided for voiceover."})
                     return
-                audio_dir = ROOT / "work" / "audio"
+                audio_dir = WORK / "audio"
                 audio_dir.mkdir(parents=True, exist_ok=True)
                 file_id = f"voiceover_{int(time.time())}_{secrets.token_hex(4)}.mp3"
                 mp3_path = audio_dir / file_id

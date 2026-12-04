@@ -7,7 +7,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-STATE_FILE = ROOT / "work" / "active-model.json"
+WORK_DIR = Path(os.environ.get("JARVIS_WORK_DIR") or ROOT / "work").expanduser().resolve()
+STATE_FILE = WORK_DIR / "active-model.json"
 
 
 def set_active_model(provider: str, model: str, task: str = "", state: str = "working") -> None:

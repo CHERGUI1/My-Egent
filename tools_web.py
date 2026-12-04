@@ -27,7 +27,7 @@ from config import (
 from tools_system import _preferred_browser
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-WORK_DIR = PROJECT_ROOT / "work"
+WORK_DIR = Path(os.environ.get("JARVIS_WORK_DIR") or PROJECT_ROOT / "work").expanduser().resolve()
 RESEARCH_REPORTS_DIR = PROJECT_ROOT / "outputs" / "research"
 
 _SEARCH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}

@@ -206,6 +206,7 @@ def test_file_batch_non_success_is_returned_without_claiming_full_success(monkey
             "ok": False,
             "partial": True,
             "outcome": "partial",
+            "message": "نُقل 2 من 3، وفشل 1 بسبب الملف قيد الاستخدام. العناصر الفاشلة: 2. b.txt: الملف قيد الاستخدام",
             "items": [
                 {"index": 1, "operation": "move", "path": "a.txt", "destination": "out/a.txt", "ok": True},
                 {"index": 2, "operation": "move", "path": "b.txt", "destination": "out/b.txt", "ok": False, "error": "locked"},
@@ -234,6 +235,9 @@ def test_file_batch_non_success_is_returned_without_claiming_full_success(monkey
     assert result["ok"] is False
     assert result["outcome"] == outcome
     assert result["items"] == batch_result["items"]
+    if outcome == "partial":
+        assert result["message"] == batch_result["message"]
+        assert "تم" not in result["message"]
 
 
 @pytest.mark.parametrize("provider", ["Gemini", "OpenRouter"])

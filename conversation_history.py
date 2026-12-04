@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import sqlite3
+import os
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-DB_PATH = Path(__file__).resolve().parent / "work" / "jarvis-conversations.sqlite3"
+DB_PATH = Path(os.environ.get("JARVIS_WORK_DIR") or Path(__file__).resolve().parent / "work").expanduser().resolve() / "jarvis-conversations.sqlite3"
 _LOCK = threading.RLock()
 _REAPER_GUARD = threading.Lock()
 _REAPER_STARTED = False

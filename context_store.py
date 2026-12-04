@@ -6,13 +6,14 @@ tool outcomes without running a local model or scanning the whole disk.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
-DB_PATH = Path(__file__).resolve().parent / "work" / "jarvis-context.sqlite3"
+DB_PATH = Path(os.environ.get("JARVIS_WORK_DIR") or Path(__file__).resolve().parent / "work").expanduser().resolve() / "jarvis-context.sqlite3"
 _LOCK = threading.RLock()
 
 

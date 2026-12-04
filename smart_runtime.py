@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parent
-WORK_DIR = ROOT_DIR / "work"
+WORK_DIR = Path(os.environ.get("JARVIS_WORK_DIR") or ROOT_DIR / "work").expanduser().resolve()
 SANDBOX_BASE = WORK_DIR / "sandbox"
 SKILLS_DIR = ROOT_DIR / "skills"
 AUDIT_LOG_FILE = WORK_DIR / "audit_log.jsonl"

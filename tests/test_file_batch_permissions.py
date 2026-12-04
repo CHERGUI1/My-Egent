@@ -1,9 +1,11 @@
+import json
 import tempfile
 from pathlib import Path
 
 import folder_policy
 import proactive_engine
 import pytest
+import tools
 import tools_files
 
 
@@ -260,3 +262,44 @@ def test_unexpected_batch_authorization_failure_stops_without_another_prompt(mon
     assert result["result"]["items"][0]["error"].startswith("Unexpected nested file permission request")
     assert result["result"]["items"][1]["error"].startswith("Not run because the batch stopped")
     assert pending["request_id"] == request["request_id"]
+
+
+def test_partial_move_batch_reports_exact_counts_and_is_not_audit_success(monkeypatch, file_batch_root):
+    root = file_batch_root
+    _isolate_policy(monkeypatch, root)
+    monkeypatch.setattr(folder_policy, "authorize", lambda path, _operation: Path(path))
+    audit_log = root / "jarvis-audit.jsonl"
+    monkeypatch.setattr(tools, "AUDIT_LOG", audit_log)
+    sources = [root / f"source-{index}.txt" for index in range(3)]
+    destination = root / "destination"
+    destination.mkdir()
+    for index, source in enumerate(sources):
+        source.write_text(f"item {index}", encoding="utf-8")
+
+    original_manage_file = tools_files.manage_file
+
+    def fail_one_move(operation, path, target="", content=""):
+        if Path(path) == sources[1]:
+            return {"ok": False, "error": "الملف قيد الاستخدام"}
+        return original_manage_file(operation, path, target, content)
+
+    monkeypatch.setattr(tools_files, "manage_file", fail_one_move)
+    result = tools.execute_tool("manage_file_batch", {
+        "operations": [
+            {"operation": "move", "path": str(source), "destination": str(destination)}
+            for source in sources
+        ]
+    })
+
+    assert result["ok"] is False
+    assert result["outcome"] == "partial"
+    assert result["partial"] is True
+    assert result["message"].startswith("نُقل 2 من 3، وفشل 1 بسبب الملف قيد الاستخدام.")
+    assert str(sources[1]) in result["message"]
+    assert not sources[0].exists() and sources[1].exists() and not sources[2].exists()
+
+    audit = json.loads(audit_log.read_text(encoding="utf-8").splitlines()[-1])
+    assert audit["tool"] == "manage_file_batch"
+    assert audit["ok"] is False
+    assert audit["outcome"] == "partial"
+    assert "نُقل 2 من 3، وفشل 1" in audit["error"]

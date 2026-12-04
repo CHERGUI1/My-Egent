@@ -62,7 +62,7 @@ class AutoFlush:
 
 # Automatic logging redirection when launched via pythonw.exe or in background
 if sys.executable.lower().endswith("pythonw.exe") or os.getenv("JARVIS_BG", "") == "1":
-    _log_dir = Path(__file__).resolve().parent / "work"
+    _log_dir = Path(os.environ.get("JARVIS_WORK_DIR") or Path(__file__).resolve().parent / "work").expanduser().resolve()
     _log_dir.mkdir(exist_ok=True)
     _log_file = open(_log_dir / "jarvis-phone.log", "a", encoding="utf-8")
     sys.stdout = AutoFlush(_log_file)
@@ -99,7 +99,7 @@ from dashboard.ai_handler import (
 from dashboard.routes import make_handler, set_runtime_state
 
 ROOT = Path(__file__).resolve().parent
-WORK = ROOT / "work"
+WORK = Path(os.environ.get("JARVIS_WORK_DIR") or ROOT / "work").expanduser().resolve()
 MIC_MUTE_FILE = WORK / "microphone-muted.flag"
 
 _stream_lock = threading.Lock()
@@ -111,7 +111,7 @@ _stream_fps = 60
 _stream_quality = 72
 _stream_width = 1920
 _stream_encoder = "cpu-jpeg"
-_stream_hls_dir = ROOT / "work" / "jarvis-stream"
+_stream_hls_dir = WORK / "jarvis-stream"
 _stream_ffmpeg: subprocess.Popen[bytes] | None = None
 
 _phone_stream_lock = threading.Lock()

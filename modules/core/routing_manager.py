@@ -24,8 +24,9 @@ from config import (
 )
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
-ROUTING_LOG_FILE = ROOT_DIR / "work" / "routing_log.jsonl"
-QUOTA_STATE_FILE = ROOT_DIR / "work" / "quota_state.json"
+WORK_DIR = Path(os.environ.get("JARVIS_WORK_DIR") or ROOT_DIR / "work").expanduser().resolve()
+ROUTING_LOG_FILE = WORK_DIR / "routing_log.jsonl"
+QUOTA_STATE_FILE = WORK_DIR / "quota_state.json"
 PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
 
 

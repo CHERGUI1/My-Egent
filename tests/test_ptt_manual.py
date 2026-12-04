@@ -69,3 +69,34 @@ def test_ptt_manual_interrupts_playback_on_barge_in(monkeypatch):
     assert audio.cleared is True
     assert audio.is_playing is False
     assert isinstance(session.calls[0].get("activity_start"), types.ActivityStart)
+
+
+def test_primary_live_transcription_gets_arabic_french_english_hints():
+    cfg = live_vad.build_input_audio_transcription_config("gemini-3.8-live")
+    assert cfg.language_codes == ["ar-MA", "fr-FR", "en-US"]
+
+
+def test_live_fallback_transcription_keeps_model_default():
+    cfg = live_vad.build_input_audio_transcription_config("gemini-3.1-flash-live-preview")
+    assert cfg.language_codes is None
+
+
+def test_system_event_is_injected_as_a_complete_live_turn_on_primary_model():
+    class _LiveEventSession:
+        def __init__(self):
+            self.turns = []
+
+        async def send_client_content(self, **kwargs):
+            self.turns.append(kwargs)
+
+    session = _LiveEventSession()
+    announcement = "System Event: An approved task finished."
+    config = live_vad.build_input_audio_transcription_config("gemini-3.8-live")
+
+    asyncio.run(live_vad.send_live_event(session, announcement))
+
+    assert config.language_codes == ["ar-MA", "fr-FR", "en-US"]
+    assert session.turns[0]["turn_complete"] is True
+    content = session.turns[0]["turns"][0]
+    assert content.role == "user"
+    assert content.parts[0].text == announcement

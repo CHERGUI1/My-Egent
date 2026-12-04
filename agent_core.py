@@ -8,6 +8,7 @@ an LLM on the PC.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 import uuid
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 
-TASKS_FILE = Path(__file__).resolve().parent / "work" / "jarvis-tasks.json"
+TASKS_FILE = Path(os.environ.get("JARVIS_WORK_DIR") or Path(__file__).resolve().parent / "work").expanduser().resolve() / "jarvis-tasks.json"
 MAX_TASKS = 200
 VALID_STATES = {"queued", "running", "awaiting_confirmation", "completed", "failed", "rejected", "cancelled"}
 

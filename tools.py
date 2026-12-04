@@ -13,6 +13,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -161,10 +162,12 @@ from tools_social import (
 
 AUDIT_LOG = WORK_DIR / "jarvis-audit.jsonl"
 PERMISSION_AUDIT_LOG = WORK_DIR / "jarvis-permissions.jsonl"
-PENDING_CONFIRMATIONS_FILE = WORK_DIR / "pending_confirmations.json"
+PENDING_CONFIRMATIONS_FILE = Path(
+    os.environ.get("JARVIS_PENDING_CONFIRMATIONS_FILE") or WORK_DIR / "pending_confirmations.json"
+).expanduser().resolve()
 RESEARCH_REPORTS_DIR = DEFAULT_FILE_ROOT / "outputs"
 
-_AUDIT_OUTCOMES = {"ok", "not_found", "bad_args", "tool_error", "awaiting_approval", "denied", "expired", "no_effect", "blocked"}
+_AUDIT_OUTCOMES = {"ok", "partial", "not_found", "bad_args", "tool_error", "awaiting_approval", "denied", "expired", "no_effect", "blocked"}
 _VOICE_TRANSCRIPT_CTX: ContextVar[str] = ContextVar("jarvis_voice_transcript", default="")
 
 
@@ -197,6 +200,8 @@ def _audit_outcome(result: dict[str, Any]) -> str:
         return "awaiting_approval"
     if result.get("outcome") == "no_effect":
         return "no_effect"
+    if result.get("partial") or result.get("outcome") == "partial":
+        return "partial"
     if result.get("permission_denied") or str(result.get("decision", "")).lower() in {"denied", "rejected"}:
         return "denied"
 
@@ -229,7 +234,7 @@ def _audit_outcome(result: dict[str, Any]) -> str:
 def _safe_audit_error(result: dict[str, Any], outcome: str) -> str:
     if outcome in {"ok", "awaiting_approval", "no_effect"}:
         return ""
-    error = str(result.get("error", "") or "").replace("\x00", "")
+    error = str(result.get("error") or result.get("message") or "").replace("\x00", "")
     for pattern, replacement in _AUDIT_REDACTIONS:
         error = pattern.sub(replacement, error)
     return error[:200]
@@ -2528,6 +2533,9 @@ _READ_ONLY_BLOCKED_TOOLS = {
 _PENDING_CONFIRMATIONS: dict[str, tuple[str, dict[str, Any]]] = {}
 _PENDING_CONFIRMATIONS_LOCK = threading.RLock()
 _AUTONOMOUS_EXPIRY_TIMERS: dict[str, threading.Timer] = {}
+_PENDING_CONFIRMATION_TTL_SECONDS = 5 * 60
+_RESOLVED_CONFIRMATION_TTL_SECONDS = 15 * 60
+_TERMINAL_CONFIRMATION_STATES = {"completed", "failed", "rejected", "expired"}
 
 _LAST_USER_CONFIRMATION_TEXT = ""
 _SCREEN_APPROVAL_SCOPE_UNTIL = 0.0
@@ -2687,12 +2695,47 @@ def _write_pending_confirmation_rows(rows: dict[str, dict[str, Any]]) -> None:
             time.sleep(_REPLACE_BACKOFF_SECONDS[attempt])
 
 
+def _confirmation_timestamp(value: Any, default: float = 0.0) -> float:
+    try:
+        timestamp = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return timestamp if math.isfinite(timestamp) else default
+
+
+def _pending_confirmation_expiry(row: dict[str, Any]) -> float:
+    created_at = _confirmation_timestamp(row.get("created_at"))
+    arguments = row.get("arguments")
+    expiry = row.get("expires_at")
+    if expiry is None and isinstance(arguments, dict):
+        expiry = arguments.get("expires_at")
+    return _confirmation_timestamp(expiry, created_at + _PENDING_CONFIRMATION_TTL_SECONDS)
+
+
+def _pending_confirmation_is_stale(row: dict[str, Any], now: float) -> bool:
+    created_at = _confirmation_timestamp(row.get("created_at"))
+    decision_state = row.get("decision_state")
+    if isinstance(decision_state, str) and decision_state in _TERMINAL_CONFIRMATION_STATES:
+        resolved_at = _confirmation_timestamp(row.get("decided_at"), created_at)
+        return now - resolved_at >= _RESOLVED_CONFIRMATION_TTL_SECONDS
+    return _pending_confirmation_expiry(row) <= now
+
+
 def _pending_confirmation_row(token: str, name: str, raw_arguments: dict[str, Any], previous: dict[str, Any] | None = None) -> dict[str, Any]:
     arguments = dict(raw_arguments)
+    created_at = _confirmation_timestamp(
+        (previous or {}).get("created_at", arguments.get("created_at")),
+        time.time(),
+    )
+    expires_at = _confirmation_timestamp(
+        (previous or {}).get("expires_at", arguments.get("expires_at")),
+        created_at + _PENDING_CONFIRMATION_TTL_SECONDS,
+    )
     record = {
         "name": name,
         "arguments": {key: value for key, value in arguments.items() if key not in {"_decision", "_decision_state"}},
-        "created_at": (previous or {}).get("created_at", arguments.get("created_at", time.time())),
+        "created_at": created_at,
+        "expires_at": expires_at,
     }
     decision = arguments.get("_decision", (previous or {}).get("decision"))
     decision_state = arguments.get("_decision_state", (previous or {}).get("decision_state", "pending"))
@@ -2738,6 +2781,7 @@ def _refresh_pending_confirmation_cache(rows: dict[str, dict[str, Any]]) -> None
 
 def list_resolved_decision_ids() -> list[tuple[str, bool]]:
     """Return tool/code approvals already decided in the shared store."""
+    _load_pending_confirmations()
     with _pending_confirmation_store_lock():
         rows = _read_pending_confirmation_rows()
     return [
@@ -2786,6 +2830,7 @@ def resolve_decision(request_id: str, approve: bool | str, *, execute: bool = Fa
             result = folder_policy.process_next_access_decision()
         return result or {"ok": False, "error": "The folder decision was not available to the JARVIS worker."}
 
+    _load_pending_confirmations()
     if not execute:
         decision = "approve" if approve is True else "reject" if approve is False else ""
         if not decision:
@@ -2795,8 +2840,7 @@ def resolve_decision(request_id: str, approve: bool | str, *, execute: bool = Fa
             record = rows.get(clean_id)
             if not record or record.get("decision_state", "pending") != "pending":
                 return {"ok": False, "error": "This approval is missing, expired, or already decided."}
-            arguments = record.get("arguments") if isinstance(record.get("arguments"), dict) else {}
-            expiry = float(arguments.get("expires_at", float(record.get("created_at", 0)) + 900))
+            expiry = _pending_confirmation_expiry(record)
             if expiry <= time.time():
                 rows.pop(clean_id, None)
                 _write_pending_confirmation_rows(rows)
@@ -2817,8 +2861,7 @@ def resolve_decision(request_id: str, approve: bool | str, *, execute: bool = Fa
         wanted = "approve" if approve is True else "reject" if approve is False else str(approve)
         if not record or record.get("decision_state") != "decided" or record.get("decision") != wanted:
             return {"ok": False, "error": "The recorded approval decision is missing or already consumed."}
-        arguments = record.get("arguments") if isinstance(record.get("arguments"), dict) else {}
-        expiry = float(arguments.get("expires_at", float(record.get("created_at", 0)) + 900))
+        expiry = _pending_confirmation_expiry(record)
         record["decision_state"] = "processing"
         record["claimed_by_pid"] = os.getpid()
         record["claimed_at"] = time.time()
@@ -2905,15 +2948,24 @@ def resolve_decision(request_id: str, approve: bool | str, *, execute: bool = Fa
     return result
 
 
-def _load_pending_confirmations() -> None:
+def _load_pending_confirmations() -> dict[str, dict[str, Any]]:
     loaded: dict[str, tuple[str, dict[str, Any]]] = {}
+    rows: dict[str, dict[str, Any]] = {}
+    now = time.time()
     try:
         with _pending_confirmation_store_lock():
             data = _read_pending_confirmation_rows()
-        now = time.time()
-        for token, item in data.items():
-            if now - float(item.get("created_at", 0)) > 900:
-                continue
+            rows = {
+                token: item
+                for token, item in data.items()
+                if not _pending_confirmation_is_stale(item, now)
+            }
+            if len(rows) != len(data):
+                try:
+                    _write_pending_confirmation_rows(rows)
+                except OSError as exc:
+                    print(f"[tools] Failed to clean expired confirmations: {type(exc).__name__}: {exc}")
+        for token, item in rows.items():
             name = item.get("name")
             arguments = item.get("arguments")
             if isinstance(name, str) and isinstance(arguments, dict):
@@ -2922,14 +2974,15 @@ def _load_pending_confirmations() -> None:
                     arguments["_decision"] = item["decision"]
                     arguments["_decision_state"] = item.get("decision_state", "decided")
                 loaded[str(token)] = (name, arguments)
-    except Exception:
-        pass
+    except OSError as exc:
+        print(f"[tools] Could not load pending confirmations: {type(exc).__name__}: {exc}")
     # The persisted file is shared by the voice process and dashboard process.
     # Replace the in-memory view so approvals handled elsewhere do not remain
     # stale and get replayed on a later voice turn.
     with _PENDING_CONFIRMATIONS_LOCK:
         _PENDING_CONFIRMATIONS.clear()
         _PENDING_CONFIRMATIONS.update(loaded)
+    return rows
 
 
 _load_pending_confirmations()
@@ -2973,14 +3026,7 @@ def _record_permission_event(token: str, name: str, arguments: dict[str, Any], d
 
 def list_pending_confirmations() -> list[dict[str, Any]]:
     """List pending approvals for the authenticated desktop companion."""
-    _load_pending_confirmations()
-    timestamps: dict[str, float] = {}
-    try:
-        stored = json.loads(PENDING_CONFIRMATIONS_FILE.read_text(encoding="utf-8"))
-        if isinstance(stored, dict):
-            timestamps = {str(k): float(v.get("created_at", 0)) for k, v in stored.items() if isinstance(v, dict)}
-    except (OSError, ValueError, TypeError):
-        pass
+    rows = _load_pending_confirmations()
     with _PENDING_CONFIRMATIONS_LOCK:
         snapshot = list(_PENDING_CONFIRMATIONS.items())
     return [
@@ -2988,10 +3034,11 @@ def list_pending_confirmations() -> list[dict[str, Any]]:
             "token": token,
             "tool": name,
             "arguments": _safe_permission_arguments(arguments),
-            "created_at": timestamps.get(token),
+            "created_at": _confirmation_timestamp(rows[token].get("created_at")),
         }
         for token, (name, arguments) in snapshot
-        if arguments.get("_decision_state", "pending") == "pending"
+        if token in rows
+        and arguments.get("_decision_state", rows[token].get("decision_state", "pending")) == "pending"
     ]
 
 

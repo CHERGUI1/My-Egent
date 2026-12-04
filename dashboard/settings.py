@@ -14,7 +14,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from config import PHONE_TOKEN
 
 ROOT = Path(__file__).resolve().parent.parent
-SETTINGS_FILE = ROOT / "work" / "jarvis-settings.bin"
+SETTINGS_FILE = Path(os.environ.get("JARVIS_WORK_DIR") or ROOT / "work").expanduser().resolve() / "jarvis-settings.bin"
 
 DEFAULT_PROFILE = "Normal"
 PROFILE_NAMES = {"Gaming", "Coding", "Research", "Quiet", "Normal"}

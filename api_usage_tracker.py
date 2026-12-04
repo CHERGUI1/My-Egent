@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent
-USAGE_FILE = ROOT / "work" / "api_usage.json"
+WORK_DIR = Path(os.environ.get("JARVIS_WORK_DIR") or ROOT / "work").expanduser().resolve()
+USAGE_FILE = WORK_DIR / "api_usage.json"
 _LOCK = threading.Lock()
 
 

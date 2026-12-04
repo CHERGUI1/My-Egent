@@ -19,7 +19,7 @@ from modules.desktop.paths import get_desktop_path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_FILE_ROOT = PROJECT_ROOT
-WORK_DIR = PROJECT_ROOT / "work"
+WORK_DIR = Path(os.environ.get("JARVIS_WORK_DIR") or PROJECT_ROOT / "work").expanduser().resolve()
 
 EXCLUDED_DIRECTORIES = {
     ".git", ".venv", "__pycache__", "node_modules", "work", "$recycle.bin",
@@ -302,15 +302,29 @@ def _execute_file_batch(operations: list[dict[str, Any]]) -> dict[str, Any]:
             break
 
     total = len(operations)
+    is_move_batch = all(item["operation"] == "move" for item in operations)
+    completion = f"نُقل {successful} من {total}" if is_move_batch else f"اكتملت {successful} من {total} عملية"
     if successful == total and changed == 0:
-        return {"ok": False, "outcome": "no_effect", "items": results, "message": "No file changes were needed."}
+        return {"ok": False, "outcome": "no_effect", "items": results, "message": "لم يحدث أي تغيير في الملفات."}
     if successful == total:
-        return {"ok": True, "items": results, "message": f"Completed {successful} file operation(s)."}
-    if changed:
-        return {"ok": False, "partial": True, "outcome": "partial", "items": results, "message": f"Completed {successful} of {total} file operation(s); see each result."}
+        return {"ok": True, "items": results, "message": f"{completion}."}
+
+    failed_items = [item for item in results if not item["ok"]]
+    causes = list(dict.fromkeys(item["error"] or "سبب غير محدد" for item in failed_items))
+    cause_summary = causes[0] if len(causes) == 1 else "أسباب متعددة"
+    failed_list = "؛ ".join(
+        f'{item["index"]}. {item["path"]}'
+        + (f' -> {item["destination"]}' if item["destination"] else "")
+        + f': {item["error"] or "سبب غير محدد"}'
+        for item in failed_items
+    )
+    message = (
+        f"{completion}، وفشل {len(failed_items)} بسبب {cause_summary}. "
+        f"العناصر الفاشلة: {failed_list}"
+    )
     if successful:
-        return {"ok": False, "outcome": "no_effect", "items": results, "message": "No file changes were completed; see each result."}
-    return {"ok": False, "outcome": "failed", "items": results, "message": f"File batch stopped without completing a change; see each result."}
+        return {"ok": False, "partial": True, "outcome": "partial", "items": results, "message": message}
+    return {"ok": False, "outcome": "failed", "items": results, "message": message}
 
 
 def manage_file_batch(operations: list[dict[str, Any]]) -> dict[str, Any]:
