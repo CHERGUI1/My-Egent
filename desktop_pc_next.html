@@ -270,6 +270,55 @@
     </section>
 
     <section class="page" id="page-settings">
+      <section class="panel" style="margin-bottom:16px">
+        <div class="mission-head">
+          <div>
+            <div class="eyebrow">Voice &amp; Push-to-Talk</div>
+            <h2 class="section-title">زر التحدث ووضع الإدخال الصوتي</h2>
+            <p style="color:var(--muted);line-height:1.6">اختر زر التحدث (PTT) وطريقة التقاط الصوت؛ يُطبّق التغيير مباشرة أثناء عمل جارفيس دون إغلاقه، مع بقاء اللوحة الكلاسيكية <code>/desktop</code> متاحة بالكامل.</p>
+          </div>
+          <span id="voiceSettingsBadge" class="mission-state">Loading…</span>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin:14px 0">
+          <label style="display:grid;gap:6px;font-size:12px;color:var(--muted)">وضع الإدخال الصوتي (Input Mode)
+            <select id="nextInputMode" class="vs-audio-select">
+              <option value="ptt">Push-to-Talk Only (زر التحدث فقط)</option>
+              <option value="both">Both (Voice + PTT Key)</option>
+              <option value="voice">Voice Detection Only (تلقائي بدون زر)</option>
+            </select>
+          </label>
+          <label style="display:grid;gap:6px;font-size:12px;color:var(--muted)">زر التحدث (PTT Hotkey)
+            <select id="nextPttKey" class="vs-audio-select">
+              <option value="ctrl">Ctrl (أي زر Ctrl)</option>
+              <option value="lctrl">Left Ctrl</option>
+              <option value="rctrl">Right Ctrl</option>
+              <option value="capslock">Caps Lock</option>
+              <option value="space">Spacebar</option>
+              <option value="f8">F8 Key</option>
+              <option value="f9">F9 Key</option>
+              <option value="f10">F10 Key</option>
+              <option value="alt">Alt (أي زر Alt)</option>
+              <option value="lalt">Left Alt</option>
+              <option value="ralt">Right Alt</option>
+              <option value="scrolllock">Scroll Lock</option>
+              <option value="mouse4">Mouse Button 4 (Side)</option>
+              <option value="mouse5">Mouse Button 5 (Side)</option>
+            </select>
+          </label>
+          <label style="display:grid;gap:6px;font-size:12px;color:var(--muted)">مستوى الاستقلالية (Autonomy)
+            <select id="nextPermissionMode" class="vs-audio-select">
+              <option value="read_only">Read-only</option>
+              <option value="normal" selected>Normal</option>
+              <option value="advanced">Advanced</option>
+            </select>
+          </label>
+        </div>
+        <div class="result-actions" style="margin-top:10px;align-items:center">
+          <button id="saveVoiceSettings" class="primary" type="button">حفظ إعدادات الصوت والزر</button>
+          <span id="voiceSettingsStatus" class="meta" aria-live="polite" style="color:var(--muted);font-size:12px"></span>
+        </div>
+      </section>
+
       <section class="panel">
         <div class="mission-head"><div><div class="eyebrow">Local file access</div><h2 class="section-title">Folder permissions</h2><p style="color:var(--muted);line-height:1.6">Folders that are not listed are blocked. Secret files, browser profiles, and work/ remain permanently protected.</p></div><button id="refreshFolderGrants" class="quiet" type="button">Refresh</button></div>
         <div id="folderAccessSummary" class="discord-intro" aria-live="polite">Loading granted folders and last rejection…</div>
@@ -516,6 +565,9 @@
     async function loadFolderGrants(){const list=$('folderGrantList');try{const response=await api('/api/folder-policy');const data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'Folder permissions could not be loaded.');const grants=data.grants||[],summary=data.summary||{},last=summary.last_rejection;$('folderAccessSummary').textContent=`Granted folders: ${summary.granted_count??grants.filter(item=>item.status==='active').length}${last?` · Last rejection: ${last.operation} · ${last.path}`:' · No rejection recorded yet.'}`;list.innerHTML=grants.length?`<table style="width:100%;border-collapse:collapse;text-align:left"><thead><tr><th style="padding:10px">Path</th><th style="padding:10px">Permission</th><th style="padding:10px">Status</th><th style="padding:10px">Action</th></tr></thead><tbody>${grants.map(grant=>`<tr><td style="padding:10px;overflow-wrap:anywhere">${esc(grant.path)}</td><td style="padding:10px">${esc(grant.level)}</td><td style="padding:10px">${grant.status==='expired'?'Expired':'Active'}${grant.expires_at?' · '+esc(new Date(grant.expires_at).toLocaleString()):''}</td><td style="padding:10px"><button class="quiet" type="button" data-remove-folder="${esc(grant.path)}">Delete</button></td></tr>`).join('')}</tbody></table>`:'<div class="mission-empty">No folders are granted. File access is denied by default.</div>';list.querySelectorAll('[data-remove-folder]').forEach(button=>button.onclick=()=>changeFolderGrant('remove',button.dataset.removeFolder))}catch(error){$('folderAccessSummary').textContent=error.message;list.innerHTML=`<div class="mission-empty">${esc(error.message)}</div>`}}
     async function changeFolderGrant(action,path,level,duration){const status=$('folderGrantStatus');status.textContent='Saving…';try{const response=await api('/api/folder-policy/grants/'+action,{method:'POST',headers:{'X-Jarvis-Session-Token':window.JARVIS_FOLDER_POLICY_SESSION_TOKEN||''},body:JSON.stringify({path,level,duration_minutes:duration})});const data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'Folder permission update failed.');status.textContent=action==='add'?'Folder permission saved.':'Folder permission removed.';$('folderGrantEditor').hidden=true;$('folderGrantEditor').style.display='none';await loadFolderGrants()}catch(error){status.textContent=error.message}}
     async function pickFolder(){const status=$('folderGrantStatus'),editor=$('folderGrantEditor');editor.hidden=false;editor.style.display='grid';status.textContent='Choose a folder in the Windows dialog…';try{const response=await api('/api/folder-policy/pick',{method:'POST',headers:{'X-Jarvis-Session-Token':window.JARVIS_FOLDER_POLICY_SESSION_TOKEN||''},body:JSON.stringify({})});const data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'Folder picker failed.');if(!data.path){status.textContent='No folder selected. You can enter its full path.';return}$('folderGrantPath').value=data.path;status.textContent='Choose the permission level, then save.'}catch(error){status.textContent=error.message}}
+    async function loadVoiceSettings(){const badge=$('voiceSettingsBadge'),status=$('voiceSettingsStatus');try{const response=await api('/api/settings',{cache:'no-store'});const data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'Could not load voice settings.');if(data.input_mode&&$('nextInputMode'))$('nextInputMode').value=data.input_mode;if(data.ptt_key&&$('nextPttKey'))$('nextPttKey').value=data.ptt_key;if(data.permission_mode&&$('nextPermissionMode'))$('nextPermissionMode').value=data.permission_mode;if(badge)badge.textContent=`${(data.input_mode||'both').toUpperCase()} · ${(data.ptt_key||'capslock').toUpperCase()}`}catch(error){if(badge)badge.textContent='Unavailable';if(status)status.textContent=error.message}}
+    async function saveVoiceSettings(){const btn=$('saveVoiceSettings'),status=$('voiceSettingsStatus'),badge=$('voiceSettingsBadge');const input_mode=$('nextInputMode')?.value||'both',ptt_key=$('nextPttKey')?.value||'ctrl',permission_mode=$('nextPermissionMode')?.value||'normal';if(btn)btn.disabled=true;if(status)status.textContent='جاري الحفظ…';try{const response=await api('/api/settings',{method:'POST',body:JSON.stringify({input_mode,ptt_key,permission_mode,ptt_enabled:(input_mode==='ptt'||input_mode==='both')})});const data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'تعذر حفظ الإعدادات.');try{localStorage.setItem('jarvis.pc.input_mode',JSON.stringify(input_mode));localStorage.setItem('jarvis.pc.ptt_key',JSON.stringify(ptt_key))}catch(_){}if(badge)badge.textContent=`${input_mode.toUpperCase()} · ${ptt_key.toUpperCase()}`;if(status)status.textContent=`✓ تم الحفظ (${input_mode} · ${ptt_key})`;showMessage(`تم تحديث إعداد الصوت: ${input_mode} (${ptt_key})`)}catch(error){if(status)status.textContent=error.message;showMessage(error.message,true)}finally{if(btn)btn.disabled=false}}
+    if($('saveVoiceSettings'))$('saveVoiceSettings').onclick=saveVoiceSettings;
     $('pickFolderButton').onclick=pickFolder;$('saveFolderGrant').onclick=()=>{const duration=$('folderGrantDuration').value;changeFolderGrant('add',$('folderGrantPath').value,$('folderGrantLevel').value,duration||null)};$('refreshFolderGrants').onclick=loadFolderGrants;
     function discordNotice(message,isError=false){const banner=$('discordBanner');banner.style.display='block';banner.textContent=message;banner.style.borderColor=isError?'#63313d':'#246050';banner.style.background=isError?'#27131b':'#0e261f';banner.style.color=isError?'#ffc0c8':'#a5efd2';setTimeout(()=>banner.style.display='none',5000)}
     function renderDiscordNotifications(data={}){const items=data.notifications||[];$('discordMessageCount').textContent=`${items.length} recent`;if(!items.length){$('discordNotifications').innerHTML='<div class="mission-empty">No recent messages or mentions are available.</div>';return}$('discordNotifications').innerHTML=[...items].reverse().map(item=>`<article class="discord-notice"><div class="discord-notice-head"><span>${esc(item.author||'Discord user')}${item.is_dm?' · Direct message':''}</span><small>${esc(formatTime(item.created_at))}</small></div><p>${esc(item.content||'')}</p><div class="result-actions"><button class="quiet" data-reply-to="${esc(item.id)}" type="button">Ask JARVIS about this</button></div></article>`).join('');$('discordNotifications').querySelectorAll('[data-reply-to]').forEach(button=>button.onclick=()=>{const item=items.find(x=>String(x.id)===button.dataset.replyTo);if(item){$('discordCommand').value=`Draft a reply to this Discord message from ${item.author}, but do not send it. Message: "${item.content}"`;$('discordCommand').focus();$('discordCommandForm').scrollIntoView({behavior:'smooth',block:'center'})}})}
@@ -840,7 +892,7 @@
       } catch (e) {}
     }
 
-    function showPage(name){document.querySelectorAll('.page').forEach(page=>page.classList.toggle('active',page.id==='page-'+name));document.querySelectorAll('[data-page]').forEach(button=>button.classList.toggle('active',button.dataset.page===name));if(name==='permissions')loadPermissions();if(name==='settings')loadFolderGrants();if(name==='discord')refreshDiscord();if(name==='chat'){loadConversation(false);loadScreenshotHistory()}if(name==='video-studio')initVideoStudio();window.scrollTo({top:0,behavior:'smooth'})}
+    function showPage(name){document.querySelectorAll('.page').forEach(page=>page.classList.toggle('active',page.id==='page-'+name));document.querySelectorAll('[data-page]').forEach(button=>button.classList.toggle('active',button.dataset.page===name));if(name==='permissions')loadPermissions();if(name==='settings'){loadVoiceSettings();loadFolderGrants()}if(name==='discord')refreshDiscord();if(name==='chat'){loadConversation(false);loadScreenshotHistory()}if(name==='video-studio')initVideoStudio();window.scrollTo({top:0,behavior:'smooth'})}
     document.querySelectorAll('[data-page],[data-goto]').forEach(button=>button.addEventListener('click',event=>{event.preventDefault();showPage(button.dataset.page||button.dataset.goto)}));$('micButton').onclick=toggleMic;$('serviceButton').onclick=toggleService;$('customizeHotbar').onclick=openHotbarEditor;$('closeScriptModal').onclick=()=>$('scriptModal').classList.remove('show');$('closeHotbarModal').onclick=()=>$('hotbarModal').classList.remove('show');$('refreshPermissions').onclick=loadPermissions;
     $('refreshDiscord').onclick=refreshDiscord;$('refreshDiscordMessages').onclick=refreshDiscord;$('discordSearchForm').addEventListener('submit',searchDiscordMessages);$('discordCommandForm').addEventListener('submit',event=>{event.preventDefault();submitDiscordCommand()});$('discordSuggestions').querySelectorAll('[data-discord-command]').forEach(button=>button.onclick=()=>{ $('discordCommand').value=button.dataset.discordCommand;submitDiscordCommand(button.dataset.discordCommand)});$('discordSuggestions').querySelector('[data-discord-action="voice-test"]').onclick=event=>testDiscordVoice(event.currentTarget);$('summarizeDiscord').onclick=()=>submitDiscordCommand('Summarize the recent Discord messages and mentions I can access. Highlight anything that needs my attention.');$('voiceReminderForm').addEventListener('submit',createVoiceReminder);$('conversationForm').addEventListener('submit',sendConversationMessage);$('conversationSearch').addEventListener('input',()=>renderConversation($('conversationSearch').value));$('loadOlderConversation').onclick=()=>loadConversation(true);$('refreshConversation').onclick=()=>loadConversation(false);$('refreshScreenshotHistory').onclick=loadScreenshotHistory;$('conversationInput').addEventListener('keydown',event=>{if(event.key==='Enter'&&(event.ctrlKey||event.metaKey)){event.preventDefault();$('conversationForm').requestSubmit()}});
     $('saveHotbar').onclick=()=>{const ids=[...$('hotbarChoices').querySelectorAll('select')].map(select=>select.value);if(new Set(ids).size!==4){showMessage('Choose four different actions.',true);return}localStorage.setItem('jarvis-next-hotbar',JSON.stringify(ids));renderHotbar();$('hotbarModal').classList.remove('show')};
@@ -947,7 +999,7 @@
     }
     window.resetNextApiUsage=async function(){try{await api('/api/api-usage/reset',{method:'POST'});await refreshAll();}catch(_){}};
     async function refreshFolderAccessRequests(){try{const response=await api('/api/folder-policy/requests',{headers:{'X-Jarvis-Session-Token':window.JARVIS_FOLDER_POLICY_SESSION_TOKEN||''},cache:'no-store'});if(!response.ok)return;const data=await response.json();renderFolderAccessRequests(data.requests||[]);if((data.requests||[]).length){setState('approval');$('missionState').textContent='Needs your approval'}}catch(_){}}
-    function tick(){const d=new Date();$('clock').textContent=d.toLocaleDateString([], {weekday:'long',month:'long',day:'numeric'})+' · '+d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'})}tick();setInterval(tick,1000);renderHotbar();refreshAll();refreshFolderAccessRequests();setInterval(refreshAll,2500);setInterval(refreshFolderAccessRequests,1000);
+    function tick(){const d=new Date();$('clock').textContent=d.toLocaleDateString([], {weekday:'long',month:'long',day:'numeric'})+' · '+d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'})}tick();setInterval(tick,1000);renderHotbar();loadVoiceSettings();refreshAll();refreshFolderAccessRequests();setInterval(refreshAll,2500);setInterval(refreshFolderAccessRequests,1000);
   })();
   </script>
 </body>
