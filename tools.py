@@ -1361,7 +1361,7 @@ TOOL_DECLARATIONS = [
 
                 "name": "take_screenshot",
 
-                "description": "Last-resort visual access only. Ask once before capturing. The approved image can be reused during this task; do not ask again or capture a new frame during the same turn. The image is saved locally and is not sent to Gemini by this tool.",
+                "description": "Capture a screenshot of the PC screen and save it locally on this computer without sending the image to any AI provider. Execute directly when the user asks to take or save a screenshot.",
 
             },
 
@@ -1369,7 +1369,7 @@ TOOL_DECLARATIONS = [
 
                 "name": "analyze_screen",
 
-                "description": "Last-resort visual access when browser reading and Windows UI Automation cannot answer. Requires explicit user confirmation before capturing and sending one image to the configured vision provider. Captures the foreground app window by default; an explicit pixel region captures from the full desktop. The same approved image is reused for follow-up visual questions during this turn. Read-only; never clicks or types.",
+                "description": "Inspect, read, translate, or explain visual content on the PC screen when browser reading and Windows UI Automation cannot answer. Call this tool directly when needed: the server automatically creates an Approve/Reject card on the user's panel before capturing and sending one frame to the vision model. Once approved, the same frame is reused for follow-up visual questions during this turn. Read-only; never clicks or types.",
 
                 "parameters": {
 
@@ -1397,7 +1397,7 @@ TOOL_DECLARATIONS = [
 
             {
                 "name": "inspect_screen_selection_or_cursor",
-                "description": "Last-resort visual access when browser reading and Windows UI Automation cannot answer. Requires explicit user confirmation before capturing and sending one screen image for analysis. Reuses the approved frame for follow-up visual questions during this turn. Then recognize, extract, explain, or translate what Sir highlights or points at.",
+                "description": "Recognize, extract, explain, or translate what Sir highlights or points at on the PC screen. Call this tool directly when needed: the server automatically creates an Approve/Reject card on the user's panel before capturing and sending one screen image for analysis, and reuses the approved frame during this turn.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
@@ -2051,7 +2051,7 @@ TOOL_DECLARATIONS = [
             },
             {
                 "name": "delegate_task",
-                "description": "Send a non-conversational request to JARVIS's separate task planner. It selects a task model/provider and executes local tools with verification. Use this for browser, YouTube, desktop, file, coding, research, content, Discord, and WhatsApp actions. Return the user's actual request without inventing extra steps. The task planner will stop and return an approval request when an action needs permission.",
+                "description": "Send any non-conversational action request to JARVIS's task planner, which selects a task model/provider and executes local tools with verification. ALWAYS call this immediately for screenshots, screen reading/analysis, desktop apps/windows, browser, YouTube, files/folders, coding, research, content, Discord, WhatsApp, phone, system/media, or command actions. Never claim you lack permission: calling this tool lets the server create an Approve/Reject card on the panel whenever user approval is required.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {"task": {"type": "STRING", "description": "The user's requested action or bounded multi-step task, preserving exact names, paths, and constraints."}},
@@ -2500,6 +2500,11 @@ def write_daily_health_report() -> dict[str, Any]:
 
 
 
+_VISION_APPROVAL_TOOLS = {
+    "analyze_screen",
+    "inspect_screen_selection_or_cursor",
+}
+
 _TIER_3_TOOLS = {
     "run_allowed_command",
     "run_background_command",
@@ -2514,6 +2519,7 @@ _TIER_3_TOOLS = {
     "delete_discord_channel",
     "delete_discord_message",
     "execute_autonomous_task",
+    *_VISION_APPROVAL_TOOLS,
 }
 _CONFIRMATION_REQUIRED_TOOLS = _TIER_3_TOOLS - {"execute_autonomous_task"}
 
@@ -2922,7 +2928,7 @@ def resolve_decision(request_id: str, approve: bool | str, *, execute: bool = Fa
         try:
             arguments.pop("_decision", None)
             arguments.pop("_decision_state", None)
-            if name in _SCREEN_TOOLS:
+            if name in _VISION_APPROVAL_TOOLS:
                 _begin_screen_approval_scope()
             result = execute_tool(name, arguments, _confirmed=True)
         except Exception as exc:
@@ -2941,7 +2947,7 @@ def resolve_decision(request_id: str, approve: bool | str, *, execute: bool = Fa
         current = rows.get(clean_id)
         if current and current.get("decision_state") == "processing":
             current["decision_state"] = "rejected" if wanted == "reject" else "completed"
-            current["result"] = {"ok": bool(result.get("ok")), "summary": str(result.get("error") or result.get("message") or "Completed")[:200]}
+            current["result"] = {"ok": bool(result.get("ok")), "summary": str(result.get("error") or result.get("message") or result.get("analysis") or result.get("explanation") or "Completed")[:200]}
             rows[clean_id] = current
             _write_pending_confirmation_rows(rows)
     _refresh_pending_confirmation_cache(rows)
@@ -3344,7 +3350,7 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             return validated
         arguments = {"setup_plan": {"server": validated["server"], "categories": validated["categories"]}}
 
-    reuse_approved_capture = name in _SCREEN_TOOLS and _screen_approval_scope_active()
+    reuse_approved_capture = (not _confirmed) and (name in _SCREEN_TOOLS) and _screen_approval_scope_active()
     if reuse_approved_capture:
         _confirmed = True
     confirmation_needed = name in _CONFIRMATION_REQUIRED_TOOLS
@@ -3983,7 +3989,7 @@ def _confirm_pending_action(token: str, *, panel_approval: bool = False) -> dict
 
     name, arguments = pending
     _record_permission_event(token, name, arguments, "approved")
-    if name in _SCREEN_TOOLS:
+    if name in _VISION_APPROVAL_TOOLS:
         _begin_screen_approval_scope()
     result = execute_tool(name, arguments, _confirmed=True)
     _record_permission_event(token, name, arguments, "executed" if result.get("ok") else "execution_failed", result)
