@@ -106,6 +106,7 @@ _PRIVATE_TOOLS = {
     "send_discord_message", "check_discord_messages", "list_discord_channels",
     "get_discord_server_overview", "list_discord_voice_channels", "search_discord_messages",
     "delete_discord_message", "create_discord_channel", "create_discord_category",
+    "edit_discord_channel", "create_discord_thread", "manage_discord_message", "create_discord_poll",
     "configure_discord_server", "delete_discord_channel", "create_discord_role", "assign_discord_role",
     "remember_fact", "recall_memory", "list_memories", "delete_memory",
 }

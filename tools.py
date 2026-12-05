@@ -2608,6 +2608,7 @@ _READ_ONLY_BLOCKED_TOOLS = {
     "send_whatsapp_message", "save_contact", "send_phone_notification", "schedule_phone_call", "set_android_alarm",
 
     "connect_phone", "pair_phone", "setup_phone_usb_wireless", "phone_tap", "phone_type", "discord_control", "send_discord_message", "speak_discord_voice_channel",
+    "create_discord_channel", "edit_discord_channel", "create_discord_thread", "manage_discord_message", "create_discord_poll", "create_discord_category", "configure_discord_server", "create_discord_role", "assign_discord_role",
 
     "universal_input", "activate_desktop_control", "activate_open_desktop_window", "run_allowed_command", "run_background_command", "manage_file", "manage_file_batch", "launch_application", "launch_discovered_app",
 
@@ -3953,9 +3954,9 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             str(arguments.get("type", "text")),
             str(arguments.get("topic", "")),
             str(arguments.get("category", "")),
-            int(arguments["position"]) if arguments.get("position") is not None else None,
+            int(arguments["position"]) if arguments.get("position") not in (None, "") else None,
             bool(arguments.get("read_only", False)),
-            int(arguments.get("slowmode_seconds", 0)),
+            int(arguments.get("slowmode_seconds") or 0),
             str(arguments.get("server_name", "")),
         ),
         "edit_discord_channel": lambda: __import__("modules.discord.admin", fromlist=["edit_discord_channel"]).edit_discord_channel(
@@ -3963,9 +3964,9 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             str(arguments.get("new_name", "")),
             str(arguments.get("topic", "")),
             str(arguments.get("category_name", "")),
-            int(arguments["position"]) if arguments.get("position") is not None else None,
+            int(arguments["position"]) if arguments.get("position") not in (None, "") else None,
             bool(arguments["read_only"]) if arguments.get("read_only") is not None else None,
-            int(arguments["slowmode_seconds"]) if arguments.get("slowmode_seconds") is not None else None,
+            int(arguments["slowmode_seconds"]) if arguments.get("slowmode_seconds") not in (None, "") else None,
             str(arguments.get("server_name", "")),
         ),
         "create_discord_thread": lambda: __import__("modules.discord.admin", fromlist=["create_discord_thread"]).create_discord_thread(
@@ -3973,14 +3974,14 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             str(arguments.get("thread_name", "")),
             str(arguments.get("initial_message", "")),
             str(arguments.get("message_id", "")),
-            int(arguments.get("auto_archive_minutes", 1440)),
+            int(arguments.get("auto_archive_minutes") or 1440),
         ),
         "manage_discord_message": lambda: discord_service.manage_discord_message(
             str(arguments.get("target_channel", "")),
             str(arguments.get("message_id", "")),
             str(arguments.get("action", "")),
             str(arguments.get("new_content", "")),
-            str(arguments.get("emoji", "✅")),
+            str(arguments.get("emoji") or "✅"),
             str(arguments.get("embed_title", "")),
             str(arguments.get("embed_description", "")),
             str(arguments.get("embed_color", "")),
@@ -3989,7 +3990,7 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             str(arguments.get("target", "")),
             str(arguments.get("question", "")),
             arguments.get("answers", []) if isinstance(arguments.get("answers"), list) else [],
-            int(arguments.get("duration_hours", 24)),
+            int(arguments.get("duration_hours") or 24),
             bool(arguments.get("allow_multiselect", False)),
         ),
         "create_discord_category": lambda: __import__("modules.discord.admin", fromlist=["create_discord_category"]).create_discord_category(
