@@ -17,15 +17,23 @@ import discord
 import discord_service
 
 
-def _get_target_guild() -> tuple[Any | None, str | None]:
+def _get_target_guild(server_name: str = "") -> tuple[Any | None, str | None]:
     client = discord_service._CLIENT
     if not client or not client.is_ready():
         return None, "Discord bot is offline or initializing."
+    requested_name = server_name.strip().casefold()
+    if requested_name:
+        for guild in client.guilds:
+            if requested_name in guild.name.casefold() or guild.name.casefold() in requested_name:
+                return guild, None
+        return None, f"Requested Discord server '{server_name.strip()}' was not found."
+
     default_name = os.getenv("DISCORD_DEFAULT_GUILD", "khass smiya").strip().casefold()
-    for g in client.guilds:
-        if default_name in g.name.casefold() or g.name.casefold() in default_name:
-            return g, None
-    # Strictly do NOT fallback to guilds[0] to avoid accidentally altering the wrong server
+    for guild in client.guilds:
+        if default_name and (default_name in guild.name.casefold() or guild.name.casefold() in default_name):
+            return guild, None
+    if "DISCORD_DEFAULT_GUILD" not in os.environ and len(client.guilds) == 1:
+        return client.guilds[0], None
     return None, f"Configured Discord server '{default_name}' was not found. Action halted to prevent modifying the wrong server."
 
 
@@ -34,6 +42,10 @@ def create_discord_channel(
     channel_type: str = "text",
     topic: str = "",
     category_name: str = "",
+    position: int | None = None,
+    read_only: bool = False,
+    slowmode_seconds: int = 0,
+    server_name: str = "",
 ) -> dict[str, Any]:
     """Create a new text or voice channel in the Discord server."""
     client = discord_service._CLIENT
@@ -41,11 +53,13 @@ def create_discord_channel(
     if not client or not client.is_ready() or not loop:
         return {"ok": False, "error": "Discord bot is offline or initializing."}
 
-    guild, err = _get_target_guild()
+    guild, err = _get_target_guild(server_name)
     if not guild or err:
         return {"ok": False, "error": err or "No accessible Discord server found."}
 
     clean_type = channel_type.strip().lower()
+    if read_only and clean_type != "text":
+        return {"ok": False, "error": "Read-only permissions can only be used when creating a text channel."}
     clean_name = re.sub(r"\s+", "-", name.strip().lower()) if clean_type == "text" else name.strip()
 
     async def _create() -> dict[str, Any]:
@@ -58,13 +72,43 @@ def create_discord_channel(
                         break
 
             if clean_type == "category":
-                new_chan = await guild.create_category(name=clean_name)
+                create_options: dict[str, Any] = {"name": clean_name}
+                if position is not None:
+                    create_options["position"] = max(0, int(position))
+                new_chan = await guild.create_category(**create_options)
                 type_label = "category"
             elif clean_type == "voice":
-                new_chan = await guild.create_voice_channel(name=clean_name, category=category)
+                create_options = {"name": clean_name, "category": category}
+                if position is not None:
+                    create_options["position"] = max(0, int(position))
+                new_chan = await guild.create_voice_channel(**create_options)
                 type_label = "voice channel"
             else:
-                new_chan = await guild.create_text_channel(name=clean_name, category=category, topic=topic or None)
+                create_options = {
+                    "name": clean_name,
+                    "category": category,
+                    "topic": topic or None,
+                    "slowmode_delay": max(0, min(21600, int(slowmode_seconds))),
+                }
+                if position is not None:
+                    create_options["position"] = max(0, int(position))
+                if read_only:
+                    overwrites = {
+                        guild.default_role: discord.PermissionOverwrite(
+                            view_channel=True,
+                            send_messages=False,
+                            add_reactions=True,
+                        ),
+                    }
+                    if guild.me is not None:
+                        overwrites[guild.me] = discord.PermissionOverwrite(
+                            view_channel=True,
+                            send_messages=True,
+                            embed_links=True,
+                            manage_messages=True,
+                        )
+                    create_options["overwrites"] = overwrites
+                new_chan = await guild.create_text_channel(**create_options)
                 type_label = "text channel"
 
             # Rebuild index
@@ -82,6 +126,187 @@ def create_discord_channel(
             return {"ok": False, "error": "Bot lacks 'Manage Channels' permission in this server."}
         except Exception as exc:
             return {"ok": False, "error": f"Failed to create channel: {exc}"}
+
+    future = asyncio.run_coroutine_threadsafe(_create(), loop)
+    try:
+        return future.result(timeout=15.0)
+    except Exception as exc:
+        return {"ok": False, "error": f"Operation timed out: {exc}"}
+
+
+def _find_guild_channel(guild: Any, channel_name_or_id: str) -> tuple[Any | None, str | None]:
+    target = channel_name_or_id.strip()
+    if not target:
+        return None, "Provide a channel name or ID."
+    channels = list(guild.channels)
+    if target.isdigit():
+        match = next((channel for channel in channels if str(channel.id) == target), None)
+        return (match, None) if match else (None, f"Channel ID '{target}' was not found in {guild.name}.")
+    matches = [channel for channel in channels if target.casefold() in channel.name.casefold()]
+    if len(matches) == 1:
+        return matches[0], None
+    if len(matches) > 1:
+        return None, f"Channel name '{target}' is ambiguous in {guild.name}."
+    return None, f"Channel '{target}' was not found in {guild.name}."
+
+
+def edit_discord_channel(
+    channel_name_or_id: str,
+    new_name: str = "",
+    topic: str = "",
+    category_name: str = "",
+    position: int | None = None,
+    read_only: bool | None = None,
+    slowmode_seconds: int | None = None,
+    server_name: str = "",
+) -> dict[str, Any]:
+    """Edit a text channel's metadata, placement, visibility, or slowmode."""
+    client = discord_service._CLIENT
+    loop = discord_service._LOOP
+    if not client or not client.is_ready() or not loop:
+        return {"ok": False, "error": "Discord bot is offline or initializing."}
+    guild, err = _get_target_guild(server_name)
+    if not guild or err:
+        return {"ok": False, "error": err or "No accessible Discord server found."}
+    channel, err = _find_guild_channel(guild, channel_name_or_id)
+    if not channel or err:
+        return {"ok": False, "error": err or "Channel not found."}
+    if isinstance(channel, discord.CategoryChannel):
+        return {"ok": False, "error": "Category metadata cannot be edited with this tool."}
+    if read_only is not None and not isinstance(channel, discord.TextChannel):
+        return {"ok": False, "error": "Read-only permissions can only be changed on a text channel."}
+    if slowmode_seconds is not None and not isinstance(channel, discord.TextChannel):
+        return {"ok": False, "error": "Slowmode can only be changed on a text channel."}
+
+    async def _edit() -> dict[str, Any]:
+        try:
+            options: dict[str, Any] = {}
+            if new_name.strip():
+                options["name"] = new_name.strip()
+            if topic and isinstance(channel, discord.TextChannel):
+                options["topic"] = topic
+            if position is not None:
+                options["position"] = max(0, int(position))
+            if category_name.strip():
+                categories = [
+                    item for item in guild.categories
+                    if category_name.strip().casefold() in item.name.casefold()
+                ]
+                if len(categories) != 1:
+                    return {"ok": False, "error": f"Category '{category_name.strip()}' was not found uniquely in {guild.name}."}
+                options["category"] = categories[0]
+            if slowmode_seconds is not None:
+                options["slowmode_delay"] = max(0, min(21600, int(slowmode_seconds)))
+            if options:
+                await channel.edit(**options)
+            if read_only is not None:
+                default_overwrite = channel.overwrites_for(guild.default_role)
+                bot_overwrite = channel.overwrites_for(guild.me) if guild.me is not None else None
+                if read_only:
+                    default_overwrite.view_channel = True
+                    default_overwrite.send_messages = False
+                    default_overwrite.add_reactions = True
+                    await channel.set_permissions(guild.default_role, overwrite=default_overwrite)
+                    if guild.me is not None:
+                        bot_overwrite.view_channel = True
+                        bot_overwrite.send_messages = True
+                        bot_overwrite.embed_links = True
+                        bot_overwrite.manage_messages = True
+                        await channel.set_permissions(guild.me, overwrite=bot_overwrite)
+                else:
+                    for overwrite in (default_overwrite, bot_overwrite):
+                        if overwrite is not None:
+                            overwrite.view_channel = None
+                            overwrite.send_messages = None
+                            if overwrite is default_overwrite:
+                                overwrite.add_reactions = None
+                            else:
+                                overwrite.embed_links = None
+                                overwrite.manage_messages = None
+                    await channel.set_permissions(
+                        guild.default_role,
+                        overwrite=default_overwrite if default_overwrite.is_empty() is False else None,
+                    )
+                    if guild.me is not None:
+                        await channel.set_permissions(
+                            guild.me,
+                            overwrite=bot_overwrite if bot_overwrite.is_empty() is False else None,
+                        )
+            discord_service._rebuild_channel_index(client)
+            return {"ok": True, "channel_id": str(channel.id), "name": channel.name, "server": guild.name}
+        except discord.Forbidden:
+            return {"ok": False, "error": "Bot lacks 'Manage Channels' permission in this server."}
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to edit channel: {exc}"}
+
+    future = asyncio.run_coroutine_threadsafe(_edit(), loop)
+    try:
+        return future.result(timeout=15.0)
+    except Exception as exc:
+        return {"ok": False, "error": f"Operation timed out: {exc}"}
+
+
+def create_discord_thread(
+    channel_name_or_id: str,
+    thread_name: str,
+    initial_message: str = "",
+    message_id: str = "",
+    auto_archive_minutes: int = 1440,
+) -> dict[str, Any]:
+    """Create a thread from a channel, optionally anchored to an existing message."""
+    client = discord_service._CLIENT
+    loop = discord_service._LOOP
+    if not client or not client.is_ready() or not loop:
+        return {"ok": False, "error": "Discord bot is offline or initializing."}
+    guild, err = _get_target_guild()
+    if not guild or err:
+        return {"ok": False, "error": err or "No accessible Discord server found."}
+    channel, err = _find_guild_channel(guild, channel_name_or_id)
+    if not channel or err:
+        return {"ok": False, "error": err or "Channel not found."}
+    if not isinstance(channel, (discord.TextChannel, discord.ForumChannel)):
+        return {"ok": False, "error": "Threads can only be created in a text or forum channel."}
+    if not thread_name.strip():
+        return {"ok": False, "error": "Thread name cannot be empty."}
+    try:
+        archive_minutes = int(auto_archive_minutes)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "Auto-archive duration must be 60, 1440, 4320, or 10080 minutes."}
+    allowed_archive_minutes = (60, 1440, 4320, 10080)
+    if archive_minutes not in allowed_archive_minutes:
+        return {"ok": False, "error": "Auto-archive duration must be 60, 1440, 4320, or 10080 minutes."}
+    if isinstance(channel, discord.ForumChannel) and message_id.strip():
+        return {"ok": False, "error": "Forum threads cannot be anchored to an existing channel message."}
+    if isinstance(channel, discord.ForumChannel) and not initial_message.strip():
+        return {"ok": False, "error": "A forum thread requires an initial message."}
+
+    async def _create() -> dict[str, Any]:
+        try:
+            if isinstance(channel, discord.ForumChannel):
+                created = await channel.create_thread(
+                    name=thread_name.strip(),
+                    content=initial_message,
+                    auto_archive_duration=archive_minutes,
+                )
+                thread = created.thread
+            elif message_id.strip():
+                anchor = await channel.fetch_message(int(message_id.strip()))
+                thread = await anchor.create_thread(
+                    name=thread_name.strip(),
+                    auto_archive_duration=archive_minutes,
+                )
+            else:
+                thread = await channel.create_thread(
+                    name=thread_name.strip(),
+                    auto_archive_duration=archive_minutes,
+                )
+            if initial_message.strip() and not isinstance(channel, discord.ForumChannel):
+                await thread.send(initial_message)
+            return {"ok": True, "thread_id": str(thread.id), "name": thread.name, "server": guild.name}
+        except discord.Forbidden:
+            return {"ok": False, "error": "Bot lacks permission to create or send in threads in this channel."}
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to create thread: {exc}"}
 
     future = asyncio.run_coroutine_threadsafe(_create(), loop)
     try:

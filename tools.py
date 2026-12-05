@@ -657,13 +657,24 @@ TOOL_DECLARATIONS = [
                     "properties": {
 
                         "target": {"type": "STRING", "description": "Discord channel or user target, e.g. 'annonces', 'Salle de réunion', or 'khass smiya/annonces'. Default server is khass smiya."},
-
-                        "message": {"type": "STRING", "description": "The message text to send to Discord."},
+                        "message": {"type": "STRING", "description": "Optional message text; may be omitted when sending an embed."},
                         "attachment_path": {"type": "STRING", "description": "Optional exact local path to one image/file to attach."},
+                        "embed_title": {"type": "STRING", "description": "Optional embed title."},
+                        "embed_description": {"type": "STRING", "description": "Optional embed description."},
+                        "embed_color": {"type": "STRING", "description": "Optional six-digit hex embed color, such as #54dcff."},
+                        "embed_fields": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
+                            "name": {"type": "STRING"},
+                            "value": {"type": "STRING"},
+                            "inline": {"type": "BOOLEAN"},
+                        }}, "description": "Optional list of embed fields with name, value, and inline."},
+                        "embed_footer": {"type": "STRING", "description": "Optional embed footer text."},
+                        "embed_image_url": {"type": "STRING", "description": "Optional image URL for the embed."},
+                        "embed_thumbnail_url": {"type": "STRING", "description": "Optional thumbnail URL for the embed."},
+                        "pin": {"type": "BOOLEAN", "description": "Pin the sent message when the target is a guild channel."},
 
                     },
 
-                    "required": ["message"],
+                    "required": [],
 
                 },
 
@@ -1936,10 +1947,80 @@ TOOL_DECLARATIONS = [
                         "name": {"type": "STRING", "description": "Name of the new channel or category."},
                         "type": {"type": "STRING", "description": "Channel type: 'text', 'voice', or 'category'. Default is 'text'."},
                         "topic": {"type": "STRING", "description": "Optional channel topic description (for text channels)."},
-                        "category": {"type": "STRING", "description": "Optional category name to place channel under (for text/voice channels)."}
+                        "category": {"type": "STRING", "description": "Optional category name to place channel under (for text/voice channels)."},
+                        "position": {"type": "INTEGER", "description": "Optional channel position; zero is the first position."},
+                        "read_only": {"type": "BOOLEAN", "description": "Create a text channel where the default role can read/react but only the bot can send."},
+                        "slowmode_seconds": {"type": "INTEGER", "description": "Text-channel slowmode in seconds, clamped to 0..21600."},
+                        "server_name": {"type": "STRING", "description": "Optional explicit server name; otherwise use the configured/default server."}
                     },
                     "required": ["name"]
                 }
+            },
+            {
+                "name": "edit_discord_channel",
+                "description": "Edit a Discord channel's name, topic, category, position, read-only permissions, or slowmode.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "channel_name_or_id": {"type": "STRING"},
+                        "new_name": {"type": "STRING"},
+                        "topic": {"type": "STRING"},
+                        "category_name": {"type": "STRING"},
+                        "position": {"type": "INTEGER"},
+                        "read_only": {"type": "BOOLEAN"},
+                        "slowmode_seconds": {"type": "INTEGER"},
+                        "server_name": {"type": "STRING"},
+                    },
+                    "required": ["channel_name_or_id"],
+                },
+            },
+            {
+                "name": "create_discord_thread",
+                "description": "Create a thread in a Discord text or forum channel, optionally anchored to a message.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "channel_name_or_id": {"type": "STRING"},
+                        "thread_name": {"type": "STRING"},
+                        "initial_message": {"type": "STRING"},
+                        "message_id": {"type": "STRING"},
+                        "auto_archive_minutes": {"type": "INTEGER"},
+                    },
+                    "required": ["channel_name_or_id", "thread_name"],
+                },
+            },
+            {
+                "name": "manage_discord_message",
+                "description": "Pin, unpin, react to, or edit a specific Discord message.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "target_channel": {"type": "STRING"},
+                        "message_id": {"type": "STRING"},
+                        "action": {"type": "STRING", "enum": ["pin", "unpin", "react", "edit"]},
+                        "new_content": {"type": "STRING"},
+                        "emoji": {"type": "STRING"},
+                        "embed_title": {"type": "STRING"},
+                        "embed_description": {"type": "STRING"},
+                        "embed_color": {"type": "STRING"},
+                    },
+                    "required": ["target_channel", "message_id", "action"],
+                },
+            },
+            {
+                "name": "create_discord_poll",
+                "description": "Post a native Discord poll with 2 to 10 answers.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "target": {"type": "STRING"},
+                        "question": {"type": "STRING"},
+                        "answers": {"type": "ARRAY", "items": {"type": "STRING"}},
+                        "duration_hours": {"type": "INTEGER"},
+                        "allow_multiselect": {"type": "BOOLEAN"},
+                    },
+                    "required": ["target", "question", "answers"],
+                },
             },
             {
                 "name": "create_discord_category",
@@ -2511,7 +2592,6 @@ _TIER_3_TOOLS = {
     "apply_code_edit",
     "send_whatsapp_message",
     "send_whatsapp_voice_note",
-    "send_discord_message",
     "send_phone_chat_message",
     "send_phone_chat_attachment",
     "send_phone_notification",
@@ -3519,6 +3599,14 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             str(arguments.get("message", "")),
 
             str(arguments.get("attachment_path", "")),
+            str(arguments.get("embed_title", "")),
+            str(arguments.get("embed_description", "")),
+            str(arguments.get("embed_color", "")),
+            arguments.get("embed_fields") if isinstance(arguments.get("embed_fields"), list) else None,
+            str(arguments.get("embed_footer", "")),
+            str(arguments.get("embed_image_url", "")),
+            str(arguments.get("embed_thumbnail_url", "")),
+            bool(arguments.get("pin", False)),
 
         ),
         "speak_discord_voice_channel": lambda: discord_service.speak_in_voice_channel(
@@ -3865,6 +3953,44 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             str(arguments.get("type", "text")),
             str(arguments.get("topic", "")),
             str(arguments.get("category", "")),
+            int(arguments["position"]) if arguments.get("position") is not None else None,
+            bool(arguments.get("read_only", False)),
+            int(arguments.get("slowmode_seconds", 0)),
+            str(arguments.get("server_name", "")),
+        ),
+        "edit_discord_channel": lambda: __import__("modules.discord.admin", fromlist=["edit_discord_channel"]).edit_discord_channel(
+            str(arguments.get("channel_name_or_id", "")),
+            str(arguments.get("new_name", "")),
+            str(arguments.get("topic", "")),
+            str(arguments.get("category_name", "")),
+            int(arguments["position"]) if arguments.get("position") is not None else None,
+            bool(arguments["read_only"]) if arguments.get("read_only") is not None else None,
+            int(arguments["slowmode_seconds"]) if arguments.get("slowmode_seconds") is not None else None,
+            str(arguments.get("server_name", "")),
+        ),
+        "create_discord_thread": lambda: __import__("modules.discord.admin", fromlist=["create_discord_thread"]).create_discord_thread(
+            str(arguments.get("channel_name_or_id", "")),
+            str(arguments.get("thread_name", "")),
+            str(arguments.get("initial_message", "")),
+            str(arguments.get("message_id", "")),
+            int(arguments.get("auto_archive_minutes", 1440)),
+        ),
+        "manage_discord_message": lambda: discord_service.manage_discord_message(
+            str(arguments.get("target_channel", "")),
+            str(arguments.get("message_id", "")),
+            str(arguments.get("action", "")),
+            str(arguments.get("new_content", "")),
+            str(arguments.get("emoji", "✅")),
+            str(arguments.get("embed_title", "")),
+            str(arguments.get("embed_description", "")),
+            str(arguments.get("embed_color", "")),
+        ),
+        "create_discord_poll": lambda: discord_service.create_discord_poll(
+            str(arguments.get("target", "")),
+            str(arguments.get("question", "")),
+            arguments.get("answers", []) if isinstance(arguments.get("answers"), list) else [],
+            int(arguments.get("duration_hours", 24)),
+            bool(arguments.get("allow_multiselect", False)),
         ),
         "create_discord_category": lambda: __import__("modules.discord.admin", fromlist=["create_discord_category"]).create_discord_category(
             str(arguments.get("name", "")),

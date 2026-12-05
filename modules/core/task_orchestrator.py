@@ -285,12 +285,15 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
         groups.append({"inspect_project_structure", "read_project_file", "link_university_workspace", "diagnose_project", "prepare_project_change", "apply_code_edit", "search_project_code", "read_text_file", "search_files", "list_files"})
     if any(word in value for word in (
         "discord", "whatsapp", "message", "email", "voice channel", "voice channels", "guild", "server channel", "channels", "room", "rooms", "delete channel", "remove channel",
+        "embed", "poll", "pin", "thread", "rules",
         "ديسكورد", "واتساب", "رسالة", "رسائل", "تذكير", "سيرفر", "قناة", "قنوات", "القنوات", "القناة", "روم", "رومات", "غرفة", "غرف", "صوتية", "احذف", "حذف", "امسح", "مسح",
+        "تصويت", "استطلاع", "تثبيت", "قوانين",
     )):
         groups.append({name for name in (
             "send_discord_message", "check_discord_messages", "get_discord_status", "list_discord_channels",
             "get_discord_server_overview", "list_discord_voice_channels", "search_discord_messages", "delete_discord_message",
-            "create_discord_channel", "create_discord_category", "configure_discord_server", "delete_discord_channel", "create_discord_role", "assign_discord_role",
+            "create_discord_channel", "edit_discord_channel", "create_discord_thread", "manage_discord_message", "create_discord_poll",
+            "create_discord_category", "configure_discord_server", "delete_discord_channel", "create_discord_role", "assign_discord_role",
             "speak_discord_voice_channel", "start_discord_live_voice", "stop_discord_live_voice",
             "check_whatsapp_notifications", "read_whatsapp_chat", "send_whatsapp_message", "open_whatsapp_chat",
             "send_phone_chat_message", "schedule_voice_reminder", "list_voice_reminders", "cancel_voice_reminder",

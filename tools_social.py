@@ -377,11 +377,35 @@ def send_whatsapp_message(
 # DISCORD INTEGRATION (LAZY LOADED)
 # ============================================================
 
-def send_discord_message(target: str, message: str, attachment_path: str = "") -> dict[str, Any]:
+def send_discord_message(
+    target: str,
+    message: str = "",
+    attachment_path: str = "",
+    embed_title: str = "",
+    embed_description: str = "",
+    embed_color: str = "",
+    embed_fields: list[dict[str, Any]] | None = None,
+    embed_footer: str = "",
+    embed_image_url: str = "",
+    embed_thumbnail_url: str = "",
+    pin: bool = False,
+) -> dict[str, Any]:
     """Send a message to Discord channel or user."""
     try:
         import discord_service
-        return discord_service.send_discord_message(target=target, message=message, attachment_path=attachment_path)
+        return discord_service.send_discord_message(
+            target=target,
+            message=message,
+            attachment_path=attachment_path,
+            embed_title=embed_title,
+            embed_description=embed_description,
+            embed_color=embed_color,
+            embed_fields=embed_fields,
+            embed_footer=embed_footer,
+            embed_image_url=embed_image_url,
+            embed_thumbnail_url=embed_thumbnail_url,
+            pin=pin,
+        )
     except Exception as exc:
         return {"ok": False, "error": f"Discord service unavailable: {exc}"}
 

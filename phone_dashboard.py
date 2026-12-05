@@ -438,7 +438,8 @@ PHONE_ALLOWED_TOOL_NAMES = {
     # Discord Admin & Voice Reminders
     "schedule_voice_reminder", "list_voice_reminders", "cancel_voice_reminder",
     "local_timer_reminder",
-    "create_discord_channel", "create_discord_category", "configure_discord_server", "delete_discord_channel", "delete_discord_message", "create_discord_role", "assign_discord_role",
+    "create_discord_channel", "edit_discord_channel", "create_discord_thread", "manage_discord_message", "create_discord_poll",
+    "create_discord_category", "configure_discord_server", "delete_discord_channel", "delete_discord_message", "create_discord_role", "assign_discord_role",
 
     # Workspace & University Portal
     "link_university_workspace", "inspect_project_structure", "read_project_file", "search_project_code",

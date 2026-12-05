@@ -17,6 +17,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import discord
 import requests
@@ -866,41 +867,129 @@ def delete_discord_message(channel_id: str, message_id: str) -> dict[str, Any]:
     return {"ok": False, "error": f"Discord message deletion failed (HTTP {response.status_code})."}
 
 
-def _send_discord_message_rest(target_id: str, message: str, attachment: Path | None, token: str) -> dict[str, Any]:
+def _discord_embed_data(
+    title: str = "",
+    description: str = "",
+    color: str = "",
+    fields: list[dict[str, Any]] | None = None,
+    footer: str = "",
+    image_url: str = "",
+    thumbnail_url: str = "",
+) -> dict[str, Any] | None:
+    if not any((title, description, fields, footer, image_url, thumbnail_url)):
+        return None
+    clean_color = str(color or "").strip().lstrip("#")
+    if not re.fullmatch(r"[0-9a-fA-F]{6}", clean_color):
+        clean_color = "54dcff"
+    embed: dict[str, Any] = {"color": int(clean_color, 16)}
+    if title:
+        embed["title"] = title
+    if description:
+        embed["description"] = description
+    if fields:
+        embed["fields"] = [
+            {
+                "name": str(field.get("name", "")),
+                "value": str(field.get("value", "")),
+                "inline": bool(field.get("inline", False)),
+            }
+            for field in fields
+            if isinstance(field, dict)
+        ]
+    if footer:
+        embed["footer"] = {"text": footer}
+    if image_url:
+        embed["image"] = {"url": image_url}
+    if thumbnail_url:
+        embed["thumbnail"] = {"url": thumbnail_url}
+    return embed
+
+
+def _send_discord_message_rest(
+    target_id: str,
+    message: str,
+    attachment: Path | None,
+    token: str,
+    embed_title: str = "",
+    embed_description: str = "",
+    embed_color: str = "",
+    embed_fields: list[dict[str, Any]] | None = None,
+    embed_footer: str = "",
+    embed_image_url: str = "",
+    embed_thumbnail_url: str = "",
+    pin: bool = False,
+) -> dict[str, Any]:
     """Fallback REST API sender when the live Discord Gateway client is running in another process."""
     url = f"https://discord.com/api/v10/channels/{target_id}/messages"
     headers = {"Authorization": f"Bot {token}"}
+    payload: dict[str, Any] = {"content": message or ""}
+    embed_data = _discord_embed_data(
+        embed_title, embed_description, embed_color, embed_fields,
+        embed_footer, embed_image_url, embed_thumbnail_url,
+    )
+    if embed_data:
+        payload["embeds"] = [embed_data]
     try:
         if attachment and attachment.is_file():
             with open(attachment, "rb") as f:
                 files = {"file": (attachment.name, f)}
-                data = {"content": message} if message else {}
+                data = {"payload_json": json.dumps(payload)}
                 resp = requests.post(url, headers=headers, data=data, files=files, timeout=20)
         else:
-            resp = requests.post(url, headers=headers, json={"content": message or ""}, timeout=15)
+            resp = requests.post(url, headers=headers, json=payload, timeout=15)
 
         if resp.status_code in (200, 201):
             res_data = resp.json()
-            return {
+            result = {
                 "ok": True,
                 "message_id": res_data.get("id", ""),
                 "target": target_id,
                 "attachment": attachment.name if attachment else None,
                 "message": f"Sent to Discord channel {target_id}.",
             }
+            result["pinned"] = False
+            if pin and res_data.get("guild_id") and res_data.get("id"):
+                try:
+                    pin_response = requests.put(
+                        f"https://discord.com/api/v10/channels/{target_id}/pins/{res_data['id']}",
+                        headers=headers,
+                        timeout=15,
+                    )
+                    result["pinned"] = pin_response.status_code in (200, 204)
+                    if not result["pinned"]:
+                        result["pin_error"] = f"Discord could not pin the message (HTTP {pin_response.status_code})."
+                except requests.RequestException as exc:
+                    result["pin_error"] = f"Message sent, but pinning failed: {type(exc).__name__}."
+            return result
         if resp.status_code == 404:
             # Target might be a user ID; attempt to open a DM channel
             dm_resp = requests.post("https://discord.com/api/v10/users/@me/channels", headers=headers, json={"recipient_id": target_id}, timeout=10)
             if dm_resp.status_code in (200, 201):
                 dm_id = dm_resp.json().get("id")
                 if dm_id and dm_id != target_id:
-                    return _send_discord_message_rest(dm_id, message, attachment, token)
+                    return _send_discord_message_rest(
+                        dm_id, message, attachment, token, embed_title, embed_description,
+                        embed_color, embed_fields, embed_footer, embed_image_url,
+                        embed_thumbnail_url, False,
+                    )
         return {"ok": False, "error": f"Discord API error {resp.status_code}: {resp.text}"}
     except Exception as exc:
         return {"ok": False, "error": f"Failed to send Discord message via REST: {exc}"}
 
 
-def send_discord_message(target: str, message: str, attachment_path: str = "") -> dict[str, Any]:
+def send_discord_message(
+    target: str,
+    message: str = "",
+    attachment_path: str = "",
+    embed_title: str = "",
+    embed_description: str = "",
+    embed_color: str = "",
+    embed_fields: list[dict[str, Any]] | None = None,
+    embed_footer: str = "",
+    embed_image_url: str = "",
+    embed_thumbnail_url: str = "",
+    pin: bool = False,
+) -> dict[str, Any]:
     """Send text and/or one file to a Discord channel or user.
 
     ``target`` accepts a numeric ID, ``Server/#channel``, ``Server/channel``,
@@ -944,10 +1033,20 @@ def send_discord_message(target: str, message: str, attachment_path: str = "") -
             "ok": False,
             "error": "No target channel ID or user ID specified, and no default configured.",
         }
+    embed_data = _discord_embed_data(
+        embed_title, embed_description, embed_color, embed_fields,
+        embed_footer, embed_image_url, embed_thumbnail_url,
+    )
+    if not message and not attachment and not embed_data:
+        return {"ok": False, "error": "Provide message text, an attachment, or at least one embed field."}
 
     # If the live Discord client is not ready in this process, use the direct REST API
     if not _CLIENT or not _CLIENT.is_ready() or not _LOOP:
-        return _send_discord_message_rest(target_id, message, attachment, token)
+        return _send_discord_message_rest(
+            target_id, message, attachment, token, embed_title, embed_description,
+            embed_color, embed_fields, embed_footer, embed_image_url,
+            embed_thumbnail_url, pin,
+        )
 
     async def _send() -> dict[str, Any]:
         try:
@@ -963,20 +1062,31 @@ def send_discord_message(target: str, message: str, attachment_path: str = "") -
 
                 if channel:
                     file_obj = discord.File(str(attachment), filename=attachment.name) if attachment else None
-                    sent = await channel.send(content=message or None, file=file_obj)
-                    return {"ok": True, "message_id": str(sent.id), "target": str(channel),
-                            "attachment": attachment.name if attachment else None,
-                            "message": f"Sent to Discord channel {channel}."}
+                    live_embed = None
+                    if embed_data:
+                        live_embed = discord.Embed.from_dict(embed_data)
+                    sent = await channel.send(content=message or None, file=file_obj, embed=live_embed)
+                    result = {"ok": True, "message_id": str(sent.id), "target": str(channel),
+                              "attachment": attachment.name if attachment else None,
+                              "message": f"Sent to Discord channel {channel}.", "pinned": False}
+                    if pin and getattr(channel, "guild", None):
+                        try:
+                            await sent.pin()
+                            result["pinned"] = True
+                        except Exception as exc:
+                            result["pin_error"] = f"Message sent, but pinning failed: {exc}"
+                    return result
 
                 # Try user fetch for DM
                 try:
                     user = await _CLIENT.fetch_user(numeric_id)
                     if user:
                         file_obj = discord.File(str(attachment), filename=attachment.name) if attachment else None
-                        sent = await user.send(content=message or None, file=file_obj)
+                        live_embed = discord.Embed.from_dict(embed_data) if embed_data else None
+                        sent = await user.send(content=message or None, file=file_obj, embed=live_embed)
                         return {"ok": True, "message_id": str(sent.id), "target": str(user),
                                 "attachment": attachment.name if attachment else None,
-                                "message": f"Sent Discord DM to {user}."}
+                                "message": f"Sent Discord DM to {user}.", "pinned": False}
                 except Exception:
                     pass
 
@@ -991,6 +1101,162 @@ def send_discord_message(target: str, message: str, attachment_path: str = "") -
         return future.result(timeout=10.0)
     except Exception as exc:
         return {"ok": False, "error": f"Timed out sending Discord message: {exc}"}
+
+
+def _resolve_message_target(target: str) -> tuple[str | None, str | None]:
+    target_id = str(target or "").strip()
+    if target_id.isdigit():
+        return target_id, None
+    resolved, error = _resolve_readable_target(target_id)
+    if error:
+        return None, error
+    if resolved:
+        return resolved, None
+    return None, f"Could not resolve Discord channel '{target_id}'. Use a channel name or numeric ID."
+
+
+def manage_discord_message(
+    target_channel: str,
+    message_id: str,
+    action: str,
+    new_content: str = "",
+    emoji: str = "✅",
+    embed_title: str = "",
+    embed_description: str = "",
+    embed_color: str = "",
+) -> dict[str, Any]:
+    """Pin, unpin, react to, or edit one Discord message."""
+    clean_action = str(action or "").strip().casefold()
+    if clean_action not in {"pin", "unpin", "react", "edit"}:
+        return {"ok": False, "error": "Action must be one of: pin, unpin, react, edit."}
+    channel_id, error = _resolve_message_target(target_channel)
+    if error or not channel_id:
+        return {"ok": False, "error": error or "Discord channel is required."}
+    clean_message_id = str(message_id or "").strip()
+    if not clean_message_id.isdigit():
+        return {"ok": False, "error": "A numeric Discord message ID is required."}
+    token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
+    if not token:
+        return {"ok": False, "error": "DISCORD_BOT_TOKEN is not configured."}
+
+    global _CLIENT, _LOOP
+    if _CLIENT and _CLIENT.is_ready() and _LOOP:
+        async def _manage_live() -> dict[str, Any]:
+            try:
+                channel = _CLIENT.get_channel(int(channel_id)) or await _CLIENT.fetch_channel(int(channel_id))
+                message_obj = await channel.fetch_message(int(clean_message_id))
+                if clean_action == "pin":
+                    await message_obj.pin()
+                elif clean_action == "unpin":
+                    await message_obj.unpin()
+                elif clean_action == "react":
+                    await message_obj.add_reaction(emoji)
+                else:
+                    options: dict[str, Any] = {}
+                    if new_content:
+                        options["content"] = new_content
+                    if embed_title or embed_description:
+                        embed_data = _discord_embed_data(embed_title, embed_description, embed_color)
+                        options["embed"] = discord.Embed.from_dict(embed_data)
+                    if not options:
+                        return {"ok": False, "error": "Provide new content or embed text to edit the message."}
+                    await message_obj.edit(**options)
+                return {"ok": True, "message_id": clean_message_id, "action": clean_action}
+            except discord.Forbidden:
+                return {"ok": False, "error": f"Discord denied the message {clean_action} action."}
+            except Exception as exc:
+                return {"ok": False, "error": f"Failed to {clean_action} Discord message: {exc}"}
+
+        future = asyncio.run_coroutine_threadsafe(_manage_live(), _LOOP)
+        try:
+            return future.result(timeout=15.0)
+        except Exception as exc:
+            return {"ok": False, "error": f"Discord message action timed out: {exc}"}
+
+    url = f"https://discord.com/api/v10/channels/{channel_id}"
+    headers = {"Authorization": f"Bot {token}"}
+    try:
+        if clean_action in {"pin", "unpin"}:
+            response = requests.request(
+                "PUT" if clean_action == "pin" else "DELETE",
+                f"{url}/pins/{clean_message_id}",
+                headers=headers,
+                timeout=15,
+            )
+        elif clean_action == "react":
+            encoded_emoji = quote(emoji, safe="")
+            response = requests.put(
+                f"{url}/messages/{clean_message_id}/reactions/{encoded_emoji}/@me",
+                headers=headers,
+                timeout=15,
+            )
+        else:
+            payload: dict[str, Any] = {}
+            if new_content:
+                payload["content"] = new_content
+            if embed_title or embed_description:
+                embed_data = _discord_embed_data(embed_title, embed_description, embed_color)
+                payload["embeds"] = [embed_data]
+            if not payload:
+                return {"ok": False, "error": "Provide new content or embed text to edit the message."}
+            response = requests.patch(
+                f"{url}/messages/{clean_message_id}",
+                headers=headers,
+                json=payload,
+                timeout=15,
+            )
+        if response.status_code in (200, 201, 204):
+            return {"ok": True, "message_id": clean_message_id, "action": clean_action}
+        return {"ok": False, "error": f"Discord message {clean_action} failed (HTTP {response.status_code}): {response.text}"}
+    except requests.RequestException as exc:
+        return {"ok": False, "error": f"Discord message {clean_action} request failed: {type(exc).__name__}."}
+
+
+def create_discord_poll(
+    target: str,
+    question: str,
+    answers: list[str],
+    duration_hours: int = 24,
+    allow_multiselect: bool = False,
+) -> dict[str, Any]:
+    """Create a native Discord poll using the Discord API v10."""
+    clean_question = str(question or "").strip()
+    clean_answers = [str(answer).strip() for answer in answers if str(answer).strip()]
+    if not clean_question:
+        return {"ok": False, "error": "Poll question cannot be empty."}
+    if not 2 <= len(clean_answers) <= 10:
+        return {"ok": False, "error": "A Discord poll must have between 2 and 10 non-empty answers."}
+    channel_id, error = _resolve_message_target(target)
+    if error or not channel_id:
+        return {"ok": False, "error": error or "Discord channel is required."}
+    token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
+    if not token:
+        return {"ok": False, "error": "DISCORD_BOT_TOKEN is not configured."}
+    try:
+        hours = max(1, min(168, int(duration_hours)))
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "Poll duration must be between 1 and 168 hours."}
+    payload = {
+        "poll": {
+            "question": {"text": clean_question},
+            "answers": [{"poll_media": {"text": answer}} for answer in clean_answers],
+            "duration": hours,
+            "allow_multiselect": bool(allow_multiselect),
+            "layout_type": 1,
+        }
+    }
+    try:
+        response = requests.post(
+            f"https://discord.com/api/v10/channels/{channel_id}/messages",
+            headers={"Authorization": f"Bot {token}"},
+            json=payload,
+            timeout=15,
+        )
+        if response.status_code in (200, 201):
+            return {"ok": True, "message_id": str(response.json().get("id", "")), "question": clean_question}
+        return {"ok": False, "error": f"Discord poll creation failed (HTTP {response.status_code}): {response.text}"}
+    except requests.RequestException as exc:
+        return {"ok": False, "error": f"Discord poll request failed: {type(exc).__name__}."}
 
 
 def speak_in_voice_channel(channel_name: str, message: str, voice: str = "en-GB-RyanNeural") -> dict[str, Any]:
