@@ -85,7 +85,12 @@ from sfx import SoundFX
 from tools import VOICE_TOOL_DECLARATIONS, clear_screen_approval_scope, execute_tool, list_pending_confirmations, register_user_transcript, write_daily_health_report
 from mcp_bridge import MCPBridge
 from context_store import initialise as initialise_context, recent_context, record_event, remember_defaults
-from conversation_history import begin_turn as begin_conversation_turn, begin_event_turn, finish_turn as finish_conversation_turn
+from conversation_history import (
+    begin_turn as begin_conversation_turn,
+    begin_event_turn,
+    finish_turn as finish_conversation_turn,
+    mark_turn_tool_active,
+)
 from task_controller import TaskController, RETRYABLE_TOOLS, verify_result
 from agent_core import TaskLedger
 
@@ -125,6 +130,7 @@ ACTIVE_CONVERSATION_ID: int | None = None
 ACTIVE_LIVE_TASK_AWAITING_APPROVAL = False
 ACTIVE_LIVE_TASK_FINAL_STATE: str | None = None
 ACTIVE_LIVE_RESPONSE_TEXT = ""
+_ACTIVE_TOOL_CALL_COUNT = 0
 _MAIN_MUTEX = None
 
 
@@ -586,8 +592,17 @@ async def discord_voice_queue_worker() -> None:
         await asyncio.sleep(0.5)
 
 
-async def handle_tool_call(session: object, tool_call: object, sound_fx: SoundFX, mcp_bridge: MCPBridge | None = None) -> None:
-    global PHONE_INBOX_PENDING, ACTIVE_LIVE_TASK_AWAITING_APPROVAL, ACTIVE_LIVE_TASK_FINAL_STATE
+async def handle_tool_call(
+    session: object,
+    tool_call: object,
+    sound_fx: SoundFX,
+    mcp_bridge: MCPBridge | None = None,
+    audio: AudioManager | None = None,
+) -> None:
+    global PHONE_INBOX_PENDING, ACTIVE_LIVE_TASK_AWAITING_APPROVAL, ACTIVE_LIVE_TASK_FINAL_STATE, _ACTIVE_TOOL_CALL_COUNT
+    _ACTIVE_TOOL_CALL_COUNT += 1
+    bound_turn_id = ACTIVE_CONVERSATION_ID
+    mark_turn_tool_active(bound_turn_id, True)
     responses = []
     sound_fx.play("tool_start")
     thinking_stop = asyncio.Event()
@@ -596,7 +611,8 @@ async def handle_tool_call(session: object, tool_call: object, sound_fx: SoundFX
         """Keep a long-running turn audibly alive without interrupting speech."""
         await asyncio.sleep(1.0)
         while not thinking_stop.is_set():
-            sound_fx.play("thinking")
+            if not (audio and audio.is_playing):
+                sound_fx.play("thinking")
             try:
                 await asyncio.wait_for(thinking_stop.wait(), timeout=2.4)
             except asyncio.TimeoutError:
@@ -723,24 +739,27 @@ async def handle_tool_call(session: object, tool_call: object, sound_fx: SoundFX
                 all_ok = False
                 print(f"[tool error] {call.name}: {tool_err}")
                 responses.append(types.FunctionResponse(name=call.name, response={"output": {"ok": False, "error": str(tool_err)}}, id=call.id))
+
+        if not all_ok and ACTIVE_LIVE_TASK_ID and not ACTIVE_LIVE_TASK_AWAITING_APPROVAL:
+            ACTIVE_LIVE_TASK_FINAL_STATE = "failed"
+            LIVE_LEDGER.update(ACTIVE_LIVE_TASK_ID, "failed", "At least one requested tool step failed; JARVIS must report the failure instead of claiming completion.")
+
+        if all_ok:
+            sound_fx.play("complete")
+        else:
+            sound_fx.play("error")
+
+        if responses:
+            try:
+                await session.send_tool_response(function_responses=responses)
+            except Exception as send_err:
+                print(f"[tool send error] {send_err}")
     finally:
         thinking_stop.set()
-        await feedback_task
-
-    if not all_ok and ACTIVE_LIVE_TASK_ID and not ACTIVE_LIVE_TASK_AWAITING_APPROVAL:
-        ACTIVE_LIVE_TASK_FINAL_STATE = "failed"
-        LIVE_LEDGER.update(ACTIVE_LIVE_TASK_ID, "failed", "At least one requested tool step failed; JARVIS must report the failure instead of claiming completion.")
-
-    if all_ok:
-        sound_fx.play("complete")
-    else:
-        sound_fx.play("error")
-
-    if responses:
-        try:
-            await session.send_tool_response(function_responses=responses)
-        except Exception as send_err:
-            print(f"[tool send error] {send_err}")
+        with contextlib.suppress(asyncio.CancelledError):
+            await feedback_task
+        mark_turn_tool_active(bound_turn_id, False)
+        _ACTIVE_TOOL_CALL_COUNT = max(0, _ACTIVE_TOOL_CALL_COUNT - 1)
 
 
 def _pending_voice_confirmation_task_id(transcript: str) -> str | None:
@@ -772,106 +791,120 @@ def _pending_voice_confirmation_task_id(transcript: str) -> str | None:
 
 
 async def receive_responses(session: object, audio: AudioManager, state: LiveSessionState, sound_fx: SoundFX, mcp_bridge: MCPBridge | None = None, model: str = "") -> None:
-    global ACTIVE_LIVE_TASK_ID, ACTIVE_LIVE_TASK_REQUEST, ACTIVE_CONVERSATION_ID, ACTIVE_LIVE_TASK_AWAITING_APPROVAL, ACTIVE_LIVE_TASK_FINAL_STATE, ACTIVE_LIVE_RESPONSE_TEXT
-    while True:
-        received_audio = False
-        utterance_ended_at: float | None = None
-        async for response in session.receive():
-            update = response.session_resumption_update
-            if update and update.resumable and update.new_handle:
-                state.resume_handle = update.new_handle
-                print("[live] session-resumption handle updated")
-            if response.tool_call:
-                await handle_tool_call(session, response.tool_call, sound_fx, mcp_bridge)
-            content = response.server_content
-            if not content:
-                continue
-            if content.interrupted:
-                print("[live] user interrupted Jarvis; clearing playback")
-                audio.clear_playback()
-                received_audio = False
-                _set_runtime_state("listening", model)
-            if content.input_transcription and content.input_transcription.text:
-                _set_runtime_state("working", model)
-                transcript = content.input_transcription.text
-                if ACTIVE_CONVERSATION_ID is not None:
-                    finish_conversation_turn(ACTIVE_CONVERSATION_ID, ACTIVE_LIVE_RESPONSE_TEXT, "interrupted")
-                ACTIVE_CONVERSATION_ID = begin_conversation_turn(transcript, "voice", "user")
-                ACTIVE_LIVE_TASK_REQUEST = transcript
-                register_user_transcript(transcript)
-                record_event("user_turn", transcript, None)
-                confirmation_target = _pending_voice_confirmation_task_id(transcript)
-                if confirmation_target:
-                    ACTIVE_LIVE_TASK_ID = confirmation_target
-                    ACTIVE_LIVE_TASK_AWAITING_APPROVAL = True
-                    ACTIVE_LIVE_TASK_FINAL_STATE = None
-                    ACTIVE_LIVE_RESPONSE_TEXT = ""
-                    LIVE_LEDGER.event(confirmation_target, "Voice approval received; JARVIS is confirming the pending action.", metadata={"source": "voice_confirmation"})
-                else:
-                    TASK_CONTROLLER.begin(transcript)
-                    ACTIVE_LIVE_TASK_ID = LIVE_LEDGER.create(transcript, channel="voice").id
-                    ACTIVE_LIVE_TASK_AWAITING_APPROVAL = False
-                    ACTIVE_LIVE_TASK_FINAL_STATE = None
-                    ACTIVE_LIVE_RESPONSE_TEXT = ""
-                    LIVE_LEDGER.update(ACTIVE_LIVE_TASK_ID, "running", "Voice request received; Gemini cloud task started.")
-                utterance_ended_at = time.monotonic()
-            interim_transcript = getattr(content, "interim_input_transcription", None)
-            if interim_transcript and getattr(interim_transcript, "text", None):
-                print(f"[heard] {interim_transcript.text}")
-            if content.input_transcription and content.input_transcription.text:
-                print(f"[heard-final] {content.input_transcription.text}")
-                if os.getenv("JARVIS_DEBUG_AUDIO", "0").strip() == "1":
-                    from modules.core.debug_audio import get_debug_audio_recorder
-                    get_debug_audio_recorder().record_transcript(content.input_transcription.text)
-            if content.output_transcription and content.output_transcription.text:
-                txt = content.output_transcription.text.strip()
-                if not txt.startswith("**"):
-                    print(f"Jarvis: {txt}")
-                if ACTIVE_CONVERSATION_ID is not None:
-                    ACTIVE_LIVE_RESPONSE_TEXT = _merge_transcript_chunk(ACTIVE_LIVE_RESPONSE_TEXT, txt)
-                    from conversation_history import save_partial_response
-                    save_partial_response(ACTIVE_CONVERSATION_ID, ACTIVE_LIVE_RESPONSE_TEXT)
-                if ACTIVE_LIVE_TASK_ID:
-                    LIVE_LEDGER.event(ACTIVE_LIVE_TASK_ID, f"Jarvis is responding: {txt[:400]}")
-            if content.model_turn:
-                for part in content.model_turn.parts or []:
-                    if part.inline_data and part.inline_data.data:
-                        audio.mark_model_audio_received()
-                        if not received_audio:
-                            _set_runtime_state("speaking", model)
-                            latency = ""
-                            if utterance_ended_at is not None:
-                                latency = f" ({(time.monotonic() - utterance_ended_at) * 1000:.0f} ms after transcript)"
-                            print(f"[live] receiving Jarvis audio response{latency}")
-                            received_audio = True
-                        audio.play(part.inline_data.data)
-                    elif part.text and not part.text.strip().startswith("**"):
-                        print(f"Jarvis: {part.text}")
-            if content.turn_complete:
-                received_audio = False
-                utterance_ended_at = None
-                _set_runtime_state("listening", model)
-                if not ACTIVE_LIVE_TASK_AWAITING_APPROVAL:
-                    clear_screen_approval_scope()
-                conversation_status = "completed"
-                if ACTIVE_LIVE_TASK_ID:
-                    LIVE_LEDGER.set_assistant_response(ACTIVE_LIVE_TASK_ID, ACTIVE_LIVE_RESPONSE_TEXT)
-                    if ACTIVE_LIVE_TASK_AWAITING_APPROVAL:
-                        LIVE_LEDGER.update(ACTIVE_LIVE_TASK_ID, "awaiting_confirmation", "JARVIS is waiting for your decision. The protected action has not been run.")
-                        conversation_status = "awaiting_confirmation"
-                    elif ACTIVE_LIVE_TASK_FINAL_STATE == "failed":
-                        LIVE_LEDGER.update(ACTIVE_LIVE_TASK_ID, "failed", "JARVIS could not complete this task. See the task details for the error.")
-                        conversation_status = "failed"
+    global ACTIVE_LIVE_TASK_ID, ACTIVE_LIVE_TASK_REQUEST, ACTIVE_CONVERSATION_ID, ACTIVE_LIVE_TASK_AWAITING_APPROVAL, ACTIVE_LIVE_TASK_FINAL_STATE, ACTIVE_LIVE_RESPONSE_TEXT, _ACTIVE_TOOL_CALL_COUNT
+    background_tool_tasks: set[asyncio.Task[None]] = set()
+    try:
+        while True:
+            received_audio = False
+            utterance_ended_at: float | None = None
+            async for response in session.receive():
+                update = response.session_resumption_update
+                if update and update.resumable and update.new_handle:
+                    state.resume_handle = update.new_handle
+                    print("[live] session-resumption handle updated")
+                if response.tool_call:
+                    tool_task = asyncio.create_task(
+                        handle_tool_call(session, response.tool_call, sound_fx, mcp_bridge, audio=audio),
+                        name="live-tool-call",
+                    )
+                    background_tool_tasks.add(tool_task)
+                    tool_task.add_done_callback(background_tool_tasks.discard)
+                content = response.server_content
+                if not content:
+                    continue
+                if content.interrupted:
+                    print("[live] user interrupted Jarvis; clearing playback")
+                    audio.clear_playback()
+                    received_audio = False
+                    _set_runtime_state("working" if _ACTIVE_TOOL_CALL_COUNT > 0 else "listening", model)
+                if content.input_transcription and content.input_transcription.text:
+                    _set_runtime_state("working", model)
+                    transcript = content.input_transcription.text
+                    if ACTIVE_CONVERSATION_ID is not None:
+                        finish_conversation_turn(ACTIVE_CONVERSATION_ID, ACTIVE_LIVE_RESPONSE_TEXT, "interrupted")
+                    ACTIVE_CONVERSATION_ID = begin_conversation_turn(transcript, "voice", "user")
+                    ACTIVE_LIVE_TASK_REQUEST = transcript
+                    register_user_transcript(transcript)
+                    record_event("user_turn", transcript, None)
+                    confirmation_target = _pending_voice_confirmation_task_id(transcript)
+                    if confirmation_target:
+                        ACTIVE_LIVE_TASK_ID = confirmation_target
+                        ACTIVE_LIVE_TASK_AWAITING_APPROVAL = True
+                        ACTIVE_LIVE_TASK_FINAL_STATE = None
+                        ACTIVE_LIVE_RESPONSE_TEXT = ""
+                        LIVE_LEDGER.event(confirmation_target, "Voice approval received; JARVIS is confirming the pending action.", metadata={"source": "voice_confirmation"})
                     else:
-                        LIVE_LEDGER.update(ACTIVE_LIVE_TASK_ID, "completed", "Jarvis finished the turn and delivered the response.")
-                        conversation_status = "completed"
-                    ACTIVE_LIVE_TASK_ID = None
-                    ACTIVE_LIVE_TASK_REQUEST = ""
-                    ACTIVE_LIVE_TASK_FINAL_STATE = None
-                if ACTIVE_CONVERSATION_ID is not None:
-                    finish_conversation_turn(ACTIVE_CONVERSATION_ID, ACTIVE_LIVE_RESPONSE_TEXT, conversation_status)
-                    ACTIVE_CONVERSATION_ID = None
-                    ACTIVE_LIVE_RESPONSE_TEXT = ""
+                        TASK_CONTROLLER.begin(transcript)
+                        ACTIVE_LIVE_TASK_ID = LIVE_LEDGER.create(transcript, channel="voice").id
+                        ACTIVE_LIVE_TASK_AWAITING_APPROVAL = False
+                        ACTIVE_LIVE_TASK_FINAL_STATE = None
+                        ACTIVE_LIVE_RESPONSE_TEXT = ""
+                        LIVE_LEDGER.update(ACTIVE_LIVE_TASK_ID, "running", "Voice request received; Gemini cloud task started.")
+                    utterance_ended_at = time.monotonic()
+                interim_transcript = getattr(content, "interim_input_transcription", None)
+                if interim_transcript and getattr(interim_transcript, "text", None):
+                    print(f"[heard] {interim_transcript.text}")
+                if content.input_transcription and content.input_transcription.text:
+                    print(f"[heard-final] {content.input_transcription.text}")
+                    if os.getenv("JARVIS_DEBUG_AUDIO", "0").strip() == "1":
+                        from modules.core.debug_audio import get_debug_audio_recorder
+                        get_debug_audio_recorder().record_transcript(content.input_transcription.text)
+                if content.output_transcription and content.output_transcription.text:
+                    txt = content.output_transcription.text.strip()
+                    if not txt.startswith("**"):
+                        print(f"Jarvis: {txt}")
+                    if ACTIVE_CONVERSATION_ID is not None:
+                        ACTIVE_LIVE_RESPONSE_TEXT = _merge_transcript_chunk(ACTIVE_LIVE_RESPONSE_TEXT, txt)
+                        from conversation_history import save_partial_response
+                        save_partial_response(ACTIVE_CONVERSATION_ID, ACTIVE_LIVE_RESPONSE_TEXT)
+                    if ACTIVE_LIVE_TASK_ID:
+                        LIVE_LEDGER.event(ACTIVE_LIVE_TASK_ID, f"Jarvis is responding: {txt[:400]}")
+                if content.model_turn:
+                    for part in content.model_turn.parts or []:
+                        if part.inline_data and part.inline_data.data:
+                            audio.mark_model_audio_received()
+                            if not received_audio:
+                                _set_runtime_state("speaking", model)
+                                latency = ""
+                                if utterance_ended_at is not None:
+                                    latency = f" ({(time.monotonic() - utterance_ended_at) * 1000:.0f} ms after transcript)"
+                                print(f"[live] receiving Jarvis audio response{latency}")
+                                received_audio = True
+                            audio.play(part.inline_data.data)
+                        elif part.text and not part.text.strip().startswith("**"):
+                            print(f"Jarvis: {part.text}")
+                if content.turn_complete:
+                    received_audio = False
+                    utterance_ended_at = None
+                    if _ACTIVE_TOOL_CALL_COUNT > 0:
+                        _set_runtime_state("working", model)
+                        continue
+                    _set_runtime_state("listening", model)
+                    if not ACTIVE_LIVE_TASK_AWAITING_APPROVAL:
+                        clear_screen_approval_scope()
+                    conversation_status = "completed"
+                    if ACTIVE_LIVE_TASK_ID:
+                        LIVE_LEDGER.set_assistant_response(ACTIVE_LIVE_TASK_ID, ACTIVE_LIVE_RESPONSE_TEXT)
+                        if ACTIVE_LIVE_TASK_AWAITING_APPROVAL:
+                            LIVE_LEDGER.update(ACTIVE_LIVE_TASK_ID, "awaiting_confirmation", "JARVIS is waiting for your decision. The protected action has not been run.")
+                            conversation_status = "awaiting_confirmation"
+                        elif ACTIVE_LIVE_TASK_FINAL_STATE == "failed":
+                            LIVE_LEDGER.update(ACTIVE_LIVE_TASK_ID, "failed", "JARVIS could not complete this task. See the task details for the error.")
+                            conversation_status = "failed"
+                        else:
+                            LIVE_LEDGER.update(ACTIVE_LIVE_TASK_ID, "completed", "Jarvis finished the turn and delivered the response.")
+                            conversation_status = "completed"
+                        ACTIVE_LIVE_TASK_ID = None
+                        ACTIVE_LIVE_TASK_REQUEST = ""
+                        ACTIVE_LIVE_TASK_FINAL_STATE = None
+                    if ACTIVE_CONVERSATION_ID is not None:
+                        finish_conversation_turn(ACTIVE_CONVERSATION_ID, ACTIVE_LIVE_RESPONSE_TEXT, conversation_status)
+                        ACTIVE_CONVERSATION_ID = None
+                        ACTIVE_LIVE_RESPONSE_TEXT = ""
+    finally:
+        for pending_tool_task in list(background_tool_tasks):
+            pending_tool_task.cancel()
+        _ACTIVE_TOOL_CALL_COUNT = 0
 
 
 async def report_audio_diagnostics(audio: AudioManager) -> None:
@@ -950,6 +983,7 @@ async def watch_proactive_events(session: object, audio: AudioManager) -> None:
             or user_utterance_active
             or ACTIVE_CONVERSATION_ID is not None
             or ACTIVE_LIVE_TASK_ID is not None
+            or _ACTIVE_TOOL_CALL_COUNT > 0
         )
 
     while True:

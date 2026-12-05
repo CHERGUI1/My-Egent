@@ -13,6 +13,9 @@ DB_PATH = Path(os.environ.get("JARVIS_WORK_DIR") or Path(__file__).resolve().par
 _LOCK = threading.RLock()
 _REAPER_GUARD = threading.Lock()
 _REAPER_STARTED = False
+_ACTIVE_TOOL_TURNS: dict[int, float] = {}
+_POST_TOOL_GRACE_UNTIL: dict[int, float] = {}
+_MAX_ACTIVE_TOOL_SECONDS = 600.0
 
 
 def _connect() -> sqlite3.Connection:
@@ -67,22 +70,61 @@ def save_partial_response(turn_id: int, assistant_text: str) -> None:
 def finish_turn(turn_id: int, assistant_text: str, status: str = "completed") -> None:
     allowed = {"completed", "failed", "awaiting_confirmation", "interrupted"}
     final_status = status if status in allowed else "completed"
+    clean_id = int(turn_id)
     with _LOCK, _connect() as conn:
+        _ACTIVE_TOOL_TURNS.pop(clean_id, None)
+        _POST_TOOL_GRACE_UNTIL.pop(clean_id, None)
         conn.execute(
             "UPDATE conversation_turns SET assistant_text=?, status=?, updated_at=? WHERE id=? AND status='in_progress'",
-            (str(assistant_text or "")[:40_000], final_status, time.time(), int(turn_id)),
+            (str(assistant_text or "")[:40_000], final_status, time.time(), clean_id),
         )
+
+
+def mark_turn_tool_active(
+    turn_id: int | None,
+    active: bool,
+    *,
+    now: float | None = None,
+    post_tool_grace_seconds: int = 60,
+) -> None:
+    """Protect an in-progress turn from the 60s reaper while a long tool runs."""
+    if turn_id is None:
+        return
+    clean_id = int(turn_id)
+    ts = time.time() if now is None else float(now)
+    with _LOCK:
+        if active:
+            _ACTIVE_TOOL_TURNS[clean_id] = ts
+            _POST_TOOL_GRACE_UNTIL.pop(clean_id, None)
+        else:
+            _ACTIVE_TOOL_TURNS.pop(clean_id, None)
+            _POST_TOOL_GRACE_UNTIL[clean_id] = ts + max(5, int(post_tool_grace_seconds))
 
 
 def reap_stale_turns(now: float | None = None, timeout_seconds: int = 60) -> int:
     """Close turns that have remained open past the response timeout."""
-    cutoff = (time.time() if now is None else float(now)) - max(1, int(timeout_seconds))
+    ts = time.time() if now is None else float(now)
+    cutoff = ts - max(1, int(timeout_seconds))
     failure = "JARVIS response was not completed within 60 seconds."
     with _LOCK, _connect() as conn:
-        cursor = conn.execute(
-            "UPDATE conversation_turns SET assistant_text=CASE WHEN assistant_text='' THEN ? ELSE assistant_text || char(10) || char(10) || ? END, status='failed', updated_at=? WHERE status='in_progress' AND created_at<=?",
-            (failure, failure, time.time(), cutoff),
-        )
+        expired_active = [tid for tid, started in _ACTIVE_TOOL_TURNS.items() if (ts - started) > _MAX_ACTIVE_TOOL_SECONDS]
+        for tid in expired_active:
+            _ACTIVE_TOOL_TURNS.pop(tid, None)
+        expired_grace = [tid for tid, until in _POST_TOOL_GRACE_UNTIL.items() if until <= ts]
+        for tid in expired_grace:
+            _POST_TOOL_GRACE_UNTIL.pop(tid, None)
+        protected_ids = sorted(set(_ACTIVE_TOOL_TURNS.keys()) | set(_POST_TOOL_GRACE_UNTIL.keys()))
+        if protected_ids:
+            placeholders = ",".join("?" for _ in protected_ids)
+            cursor = conn.execute(
+                f"UPDATE conversation_turns SET assistant_text=CASE WHEN assistant_text='' THEN ? ELSE assistant_text || char(10) || char(10) || ? END, status='failed', updated_at=? WHERE status='in_progress' AND created_at<=? AND id NOT IN ({placeholders})",
+                (failure, failure, ts, cutoff, *protected_ids),
+            )
+        else:
+            cursor = conn.execute(
+                "UPDATE conversation_turns SET assistant_text=CASE WHEN assistant_text='' THEN ? ELSE assistant_text || char(10) || char(10) || ? END, status='failed', updated_at=? WHERE status='in_progress' AND created_at<=?",
+                (failure, failure, ts, cutoff),
+            )
         return max(cursor.rowcount, 0)
 
 
