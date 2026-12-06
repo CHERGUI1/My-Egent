@@ -1950,9 +1950,56 @@ TOOL_DECLARATIONS = [
                     "properties": {
                         "minutes": {"type": "NUMBER", "description": "Minutes from now; may be fractional, greater than 0 and at most 10080 (7 days)."},
                         "message": {"type": "STRING", "description": "The reminder to speak or alert."},
+                        "priority": {"type": "STRING", "enum": ["auto", "high", "normal"], "description": "auto classifies important reminders; high repeats until acknowledged."},
                     },
                     "required": ["minutes", "message"],
                 },
+            },
+            {
+                "name": "acknowledge_reminder",
+                "description": "Mark a local reminder done or snooze it. Use this immediately when the user confirms completion or asks to delay an active reminder.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "reminder_query": {"type": "STRING", "description": "Reminder id or a distinctive part of its message; empty selects the latest active reminder."},
+                        "action": {"type": "STRING", "enum": ["done", "snooze"], "description": "Complete the reminder or snooze it."},
+                        "snooze_minutes": {"type": "NUMBER", "description": "Snooze duration in minutes, minimum 1."},
+                    },
+                    "required": [],
+                },
+            },
+            {
+                "name": "save_commitment",
+                "description": "Save only concrete exams/deadlines or unfinished multi-session user projects. NEVER save casual questions or passing mentions.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "title": {"type": "STRING", "description": "A concrete deadline, exam, or continuing project the user intends to finish."},
+                        "category": {"type": "STRING", "description": "Commitment category, such as project, exam, or deadline."},
+                        "due_text": {"type": "STRING", "description": "User-provided due date or timing, if known."},
+                        "related_path": {"type": "STRING", "description": "Related local project path, if explicitly provided."},
+                        "next_step": {"type": "STRING", "description": "Concrete next action, if known."},
+                    },
+                    "required": ["title"],
+                },
+            },
+            {
+                "name": "update_commitment",
+                "description": "Update or complete a saved commitment by id or distinctive title query.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "query": {"type": "STRING", "description": "Commitment id or a distinctive part of its title."},
+                        "status": {"type": "STRING", "enum": ["open", "done", "deleted"], "description": "New commitment status."},
+                        "next_step": {"type": "STRING", "description": "Updated next step, if any."},
+                    },
+                    "required": ["query"],
+                },
+            },
+            {
+                "name": "get_companion_briefing",
+                "description": "Return local awaiting reminders, open commitments, and the latest resume checkpoint for today's briefing or resuming prior work.",
+                "parameters": {"type": "OBJECT", "properties": {}},
             },
             {
                 "name": "schedule_voice_reminder",
@@ -2435,7 +2482,7 @@ TOOL_DECLARATIONS += [
     }
 ]
 
-_VOICE_TOOL_NAMES = {"execute_autonomous_task", "local_timer_reminder", "delegate_task", "remember_fact", "recall_memory", "list_memories", "delete_memory",
+_VOICE_TOOL_NAMES = {"execute_autonomous_task", "local_timer_reminder", "acknowledge_reminder", "save_commitment", "update_commitment", "get_companion_briefing", "delegate_task", "remember_fact", "recall_memory", "list_memories", "delete_memory",
                      "save_routine", "list_routines", "run_routine", "delete_routine",
                      "track_interest", "list_interests", "check_interest_radar", "untrack_interest",
                      "render_neon_video", "render_neon_preview", "render_athar_video"}
@@ -4012,7 +4059,38 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
         "local_timer_reminder": lambda: __import__("modules.core.local_reminder", fromlist=["schedule_local_reminder"]).schedule_local_reminder(
             float(arguments.get("minutes", 0)),
             str(arguments.get("message", "")),
+            str(arguments.get("priority", "auto")),
         ),
+        "acknowledge_reminder": lambda: __import__(
+            "modules.core.local_reminder",
+            fromlist=["acknowledge_local_reminder"],
+        ).acknowledge_local_reminder(
+            str(arguments.get("reminder_query", "")),
+            str(arguments.get("action", "done")),
+            float(arguments.get("snooze_minutes", 10)),
+        ),
+        "save_commitment": lambda: __import__(
+            "modules.core.companion_notebook",
+            fromlist=["save_commitment"],
+        ).save_commitment(
+            str(arguments.get("title", "")),
+            str(arguments.get("category", "project")),
+            str(arguments.get("due_text", "")),
+            str(arguments.get("related_path", "")),
+            str(arguments.get("next_step", "")),
+        ),
+        "update_commitment": lambda: __import__(
+            "modules.core.companion_notebook",
+            fromlist=["update_commitment"],
+        ).update_commitment(
+            str(arguments.get("query", "")),
+            str(arguments.get("status", "done")),
+            str(arguments.get("next_step", "")),
+        ),
+        "get_companion_briefing": lambda: __import__(
+            "modules.core.companion_notebook",
+            fromlist=["build_companion_briefing"],
+        ).build_companion_briefing(),
         "execute_autonomous_task": lambda: (
             _verify_and_execute_task(arguments)
             if _confirmed

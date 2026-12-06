@@ -91,6 +91,7 @@ def _load_settings() -> dict[str, Any]:
             value.setdefault("permission_mode", "normal")
             value.setdefault("input_mode", os.getenv("JARVIS_INPUT_MODE", "both"))
             value.setdefault("ptt_key", os.getenv("JARVIS_PTT_KEY", "capslock"))
+            value.setdefault("proactive_mode", "balanced")
             return value
     except (OSError, ValueError, InvalidToken, json.JSONDecodeError):
         pass
@@ -100,6 +101,7 @@ def _load_settings() -> dict[str, Any]:
         "permission_mode": "normal",
         "input_mode": os.getenv("JARVIS_INPUT_MODE", "both"),
         "ptt_key": os.getenv("JARVIS_PTT_KEY", "capslock"),
+        "proactive_mode": "balanced",
         "updated_at": int(time.time()),
     }
 

@@ -60,6 +60,7 @@ SAFE_READ_ONLY_TOOLS = {
     "search_files",
     "read_text_file",
     "read_pdf_document",
+    "get_companion_briefing",
     "diagnose_project",
     "inspect_project_structure",
     "read_project_file",

@@ -108,6 +108,7 @@ _PRIVATE_TOOLS = {
     "delete_discord_message", "create_discord_channel", "create_discord_category",
     "edit_discord_channel", "create_discord_thread", "manage_discord_message", "create_discord_poll",
     "configure_discord_server", "delete_discord_channel", "create_discord_role", "assign_discord_role",
+    "acknowledge_reminder", "save_commitment", "update_commitment", "get_companion_briefing",
     "remember_fact", "recall_memory", "list_memories", "delete_memory",
 }
 

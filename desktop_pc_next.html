@@ -155,6 +155,7 @@
             <div class="eyebrow" style="margin-bottom:6px">Active timers</div>
             <div id="overviewTimers" style="display:grid;gap:6px;font-size:12px;color:var(--muted)">No active timers.</div>
           </div>
+          <div id="overviewCompanion" style="margin-top:12px;border-top:1px solid var(--line);padding-top:10px"></div>
           <form id="quickOverviewForm" style="display:flex;gap:8px;margin-top:12px;">
             <input id="quickOverviewInput" type="text" placeholder="Quick command to JARVIS…" style="flex:1;background:#08121d;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12px;" />
             <button class="primary" id="quickOverviewSend" type="submit" style="padding:8px 12px;font-size:12px;">Send</button>
@@ -953,7 +954,33 @@
       $('engineAtharCard').classList.add('active');
       $('engineNeonCard').classList.remove('active');
     };
-    function renderOverviewTimers(timers=[]){const root=$('overviewTimers');if(!root)return;if(!timers.length){root.innerHTML='<span style="color:var(--muted)">No active timers.</span>';return}root.innerHTML=timers.map(t=>{const mins=Math.floor((Number(t.remaining_seconds)||0)/60),secs=(Number(t.remaining_seconds)||0)%60;const rem=mins>0?`${mins}m ${secs}s`:`${secs}s`;return `<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 8px;background:rgba(255,255,255,0.02);border:1px solid var(--line);border-radius:6px;"><span style="color:var(--text)">⏱ ${esc(t.message||'Reminder')}</span><small style="color:#38bdf8">${esc(t.due_hhmm||'')} · ${rem}</small></div>`}).join('')}
+    function renderOverviewTimers(timers=[]){
+      const root=$('overviewTimers');if(root){if(!timers.length){root.innerHTML='<span style="color:var(--muted)">No active timers.</span>'}else{root.innerHTML=timers.map(t=>{const mins=Math.floor((Number(t.remaining_seconds)||0)/60),secs=(Number(t.remaining_seconds)||0)%60,rem=mins>0?`${mins}m ${secs}s`:`${secs}s`,waiting=t.state==='awaiting_confirmation';return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 8px;background:rgba(255,255,255,0.02);border:1px solid var(--line);border-radius:6px;"><span style="color:var(--text)">⏱ ${esc(t.message||'Reminder')} ${waiting?'<small style="color:#fbbf24">Waiting confirmation</small>':''}</span><span style="display:flex;align-items:center;gap:6px"><small style="color:#38bdf8">${esc(t.due_hhmm||'')} · ${rem}</small><button class="quiet" type="button" data-reminder-action="done" data-reminder-id="${esc(t.reminder_id||'')}" style="padding:3px 7px;font-size:10px">✓ تم</button><button class="quiet" type="button" data-reminder-action="snooze" data-reminder-id="${esc(t.reminder_id||'')}" style="padding:3px 7px;font-size:10px">+10m</button></span></div>`}).join('')}}
+      renderCompanion(overview.companion||{});
+    }
+    function renderCompanion(companion={}){
+      const root=$('overviewCompanion');if(!root)return;
+      const commitments=Array.isArray(companion.commitments)?companion.commitments:[];
+      const checkpoints=Array.isArray(companion.checkpoints)?companion.checkpoints:[];
+      const checkpoint=checkpoints[0],mode=companion.proactive_mode==='quiet'?'quiet':'balanced';
+      root.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><div><div class="eyebrow">Companion Notebook &amp; Focus Mode</div><b style="font-size:12px">Open commitments</b></div><button class="quiet" type="button" data-focus-mode="${mode==='quiet'?'balanced':'quiet'}" style="padding:5px 8px;font-size:10px">${mode==='quiet'?'Switch to Balanced Focus':'Switch to Quiet Focus'}</button></div>${commitments.length?`<div style="display:grid;gap:5px;margin-top:8px">${commitments.slice(0,5).map(item=>`<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:5px 7px;border:1px solid var(--line);border-radius:6px"><span style="min-width:0"><b>${esc(item.title||'Commitment')}</b>${item.due_text?` · ${esc(item.due_text)}`:''}${item.next_step?`<small style="display:block;color:var(--muted)">${esc(item.next_step)}</small>`:''}</span><span style="display:flex;gap:4px"><button class="quiet" type="button" data-commitment-action="done" data-commitment-id="${esc(String(item.id||''))}" style="padding:3px 6px">✓</button><button class="quiet" type="button" data-commitment-action="delete" data-commitment-id="${esc(String(item.id||''))}" style="padding:3px 6px">✕</button></span></div>`).join('')}</div>`:'<small style="display:block;color:var(--muted);margin-top:7px">No open commitments.</small>'}${checkpoint?`<div style="margin-top:8px;padding:7px;border-left:2px solid #38bdf8;background:rgba(56,189,248,.06)"><div class="eyebrow">Resume · ${esc(checkpoint.domain||'checkpoint')}</div><b style="font-size:11px">${esc(checkpoint.title||'Last session')}</b><small style="display:block;color:var(--muted)">${esc(checkpoint.detail||checkpoint.next_step||checkpoint.path||'')}</small></div>`:''}`;
+    }
+    const companionRoot=$('overviewCompanion');
+    const overviewActionHandler=async event=>{
+      const button=event.target instanceof Element?event.target.closest('button'):null;if(!button)return;
+      const reminderAction=button.dataset.reminderAction,reminderId=button.dataset.reminderId;
+      const commitmentAction=button.dataset.commitmentAction,commitmentId=button.dataset.commitmentId;
+      const focusMode=button.dataset.focusMode;
+      let endpoint,body;
+      if(reminderAction){endpoint='/api/reminders/action';body={reminder_id:reminderId,action:reminderAction,snooze_minutes:10}}
+      else if(commitmentAction){endpoint='/api/companion/commitment';body={action:commitmentAction,id_or_query:commitmentId}}
+      else if(focusMode){endpoint='/api/companion/mode';body={mode:focusMode}}
+      else return;
+      button.disabled=true;
+      try{const response=await api(endpoint,{method:'POST',body:JSON.stringify(body)}),data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'Could not update companion settings.');await refreshAll()}
+      catch(error){showMessage(error.message,true);button.disabled=false}
+    };
+    for(const root of [$('overviewTimers'),companionRoot])if(root)root.addEventListener('click',overviewActionHandler);
     const quickForm=$('quickOverviewForm');if(quickForm){quickForm.onsubmit=async event=>{event.preventDefault();const input=$('quickOverviewInput'),btn=$('quickOverviewSend');const text=String(input?.value||'').trim();if(!text)return;btn.disabled=true;try{const id=crypto.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random().toString(36).slice(2);const res=await api('/api/chat',{method:'POST',body:JSON.stringify({text,channel:'desktop',workspace_id:'general',client_request_id:id})});const data=await res.json();if(!res.ok)throw new Error(data.error||data.reply||'Request failed');input.value='';showMessage(data.reply||'Sent to JARVIS.');await refreshAll()}catch(err){showMessage(err.message,true)}finally{btn.disabled=false}}}
     function renderNextApiUsage(usage={},quotaHealth=[]){
       const providers=usage.providers||{};

@@ -707,6 +707,17 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     timers = list_local_reminders()
                 except Exception:
                     timers = []
+                companion = {"commitments": [], "checkpoints": [], "proactive_mode": "balanced"}
+                try:
+                    from modules.core.companion_notebook import get_latest_checkpoints, list_commitments
+                    from proactive_engine import get_proactive_mode
+                    companion = {
+                        "commitments": list_commitments("open", 10),
+                        "checkpoints": get_latest_checkpoints(5),
+                        "proactive_mode": get_proactive_mode(),
+                    }
+                except Exception as exc:
+                    print(f"[dashboard] companion overview failed: {type(exc).__name__}: {exc}")
 
                 status = get_system_status()
                 self._respond(HTTPStatus.OK, {
@@ -734,6 +745,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     "api_usage": api_usage,
                     "quota_health": quota_health,
                     "timers": timers,
+                    "companion": companion,
                 })
                 return
 
@@ -765,6 +777,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     "tools": _JARVIS_SETTINGS.get("tools", DEFAULT_TOOL_STATE),
                     "input_mode": in_mode,
                     "ptt_key": pk,
+                    "proactive_mode": _JARVIS_SETTINGS.get("proactive_mode", "balanced"),
                     "ptt_enabled": in_mode in {"ptt", "both"},
                     "available_profiles": sorted(list(PROFILE_NAMES)),
                     "available_permission_modes": sorted(list(PERMISSION_MODES)),
@@ -1624,6 +1637,55 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
             clean_path = self.path.partition("?")[0]
 
+            if clean_path in {
+                "/api/reminders/action",
+                "/api/companion/commitment",
+                "/api/companion/mode",
+            }:
+                if not self._authorized():
+                    return
+                body = self._body()
+                if body is None:
+                    return
+                if clean_path == "/api/reminders/action":
+                    action = str(body.get("action", "")).strip().lower()
+                    if action not in {"done", "snooze"}:
+                        self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Choose done or snooze."})
+                        return
+                    from modules.core.local_reminder import acknowledge_local_reminder
+                    result = acknowledge_local_reminder(
+                        str(body.get("reminder_id", "")),
+                        action,
+                        body.get("snooze_minutes", 10),
+                    )
+                elif clean_path == "/api/companion/commitment":
+                    action = str(body.get("action", "")).strip().lower()
+                    from modules.core.companion_notebook import save_commitment, update_commitment
+                    if action == "add":
+                        result = save_commitment(
+                            str(body.get("title", "")),
+                            str(body.get("category", "project")),
+                            str(body.get("due_text", "")),
+                            str(body.get("related_path", "")),
+                            str(body.get("next_step", "")),
+                        )
+                    elif action in {"done", "delete"}:
+                        result = update_commitment(
+                            str(body.get("id_or_query", body.get("query", ""))),
+                            "done" if action == "done" else "deleted",
+                            str(body.get("next_step", "")),
+                        )
+                    else:
+                        self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Choose add, done, or delete."})
+                        return
+                else:
+                    from proactive_engine import set_proactive_mode
+                    result = set_proactive_mode(str(body.get("mode", "")))
+                    if result.get("ok"):
+                        _JARVIS_SETTINGS["proactive_mode"] = result["proactive_mode"]
+                self._respond(HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST, result)
+                return
+
             if clean_path in {"/api/key-pool/add", "/api/key-pool/remove", "/api/key-pool/test"}:
                 if not self._folder_policy_panel_authorized(require_origin=True):
                     self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "API key pools can only be changed from the local panel session."})
@@ -2284,12 +2346,18 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Unknown permission mode."})
                     return
 
+                    proactive_mode = str(body.get("proactive_mode", _JARVIS_SETTINGS.get("proactive_mode", "balanced"))).strip().lower()
+                    if proactive_mode not in {"balanced", "quiet"}:
+                        self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Unknown proactive mode."})
+                        return
+
                 if not isinstance(tools, dict):
                     self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid tool settings."})
                     return
 
                 _JARVIS_SETTINGS["profile"] = profile
                 _JARVIS_SETTINGS["permission_mode"] = permission_mode
+                _JARVIS_SETTINGS["proactive_mode"] = proactive_mode
                 perm_env = "high_security" if permission_mode == "read_only" else ("advanced" if permission_mode == "advanced" else "normal")
                 os.environ["JARVIS_PERMISSION_PROFILE"] = perm_env
                 _update_env_file("JARVIS_PERMISSION_PROFILE", perm_env)
@@ -2324,6 +2392,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     "tools": _JARVIS_SETTINGS["tools"],
                     "input_mode": _JARVIS_SETTINGS.get("input_mode", "both"),
                     "ptt_key": _JARVIS_SETTINGS.get("ptt_key", "capslock"),
+                    "proactive_mode": _JARVIS_SETTINGS.get("proactive_mode", "balanced"),
                     "ptt_enabled": _JARVIS_SETTINGS.get("input_mode", "both") in {"ptt", "both"},
                     "encrypted": True,
                 })

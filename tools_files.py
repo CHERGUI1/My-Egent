@@ -637,6 +637,23 @@ def _pdf_page_text(reader: Any, page_number: int) -> str:
     return reader.pages[page_number - 1].extract_text() or ""
 
 
+def _save_pdf_resume_checkpoint(file_path: Path, clean_mode: str, selected_pages: list[int] | None = None) -> None:
+    try:
+        from modules.core.companion_notebook import save_checkpoint
+
+        detail = f"pages {selected_pages}" if clean_mode == "pages" else "overview"
+        result = save_checkpoint(
+            "study_pdf",
+            title=file_path.name,
+            path=str(file_path),
+            detail=detail,
+        )
+        if not result.get("ok"):
+            print("[pdf-reader] Could not save study checkpoint.")
+    except Exception as exc:
+        print(f"[pdf-reader] Checkpoint save failed: {type(exc).__name__}.")
+
+
 def _pdf_outline(reader: Any, limit: int = 40) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
 
@@ -828,6 +845,7 @@ def read_pdf_document(
                 value = getattr(metadata, name, None) if metadata else None
                 if value:
                     document_metadata[name] = str(value)
+            _save_pdf_resume_checkpoint(file_path, "overview")
             return {
                 "ok": True,
                 "path": str(file_path),
@@ -933,6 +951,8 @@ def read_pdf_document(
             notes.append("Returned page text was capped at 24,000 characters.")
         if notes:
             result["note"] = " ".join(notes)
+        if result["ok"]:
+            _save_pdf_resume_checkpoint(file_path, "pages", selected_pages)
         return result
     finally:
         close = getattr(reader, "close", None)

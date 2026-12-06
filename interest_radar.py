@@ -227,7 +227,20 @@ class InterestRadar:
 
 _radar_instance: InterestRadar | None = None
 _radar_thread: threading.Thread | None = None
+_unread_briefing_headlines: list[dict[str, Any]] = []
 SCAN_INTERVAL_SECONDS = int(os.getenv("JARVIS_RADAR_INTERVAL", "1800"))  # Default 30 min
+
+
+def get_unread_interest_headlines(limit: int = 1) -> list[dict[str, Any]]:
+    """Return and consume recent discoveries for a local companion briefing."""
+    try:
+        count = max(0, min(1, int(limit)))
+    except (TypeError, ValueError):
+        count = 1
+    with _LOCK:
+        headlines = _unread_briefing_headlines[:count]
+        del _unread_briefing_headlines[:count]
+    return [dict(item) for item in headlines]
 
 
 def get_radar() -> InterestRadar:
@@ -246,6 +259,9 @@ def _radar_loop() -> None:
         try:
             discoveries = radar.scan_for_updates()
             if discoveries:
+                with _LOCK:
+                    _unread_briefing_headlines.extend(discoveries)
+                    del _unread_briefing_headlines[:-10]
                 from proactive_engine import _fire
                 # Group by topic
                 for item in discoveries[:2]:  # at most 2 hot alerts per cycle

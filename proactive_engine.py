@@ -13,13 +13,14 @@ The user can disable proactive mode entirely via JARVIS_PROACTIVE=0 in .env.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 import threading
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 # ------------------------------------------------------------------ CONFIG
 
@@ -34,6 +35,154 @@ _suggestion_queue: asyncio.Queue[str] | None = None       # injected by main.py
 _suggestion_loop: asyncio.AbstractEventLoop | None = None
 _lock = threading.Lock()
 _active_app_cache: str = ""                               # last known active app
+_session_started_at = time.monotonic()
+_last_break_nudge_at: float | None = None
+_state_lock = threading.Lock()
+_GAME_TITLES = (
+    "valorant", "counter-strike", "cs2", "league of legends", "fortnite",
+    "gta", "apex", "overwatch", "cyberpunk",
+)
+
+
+def _work_dir() -> Path:
+    root = Path(__file__).resolve().parent
+    return Path(os.environ.get("JARVIS_WORK_DIR") or root / "work").expanduser().resolve()
+
+
+def is_fullscreen_game_active(app_title: str | None = None) -> bool:
+    title = str(app_title if app_title is not None else get_active_app_name()).strip().casefold()
+    return any(game in title for game in _GAME_TITLES)
+
+
+def timer_followup_announcement(reminder_text: str, proactive_mode: str, game_active: bool) -> str:
+    if game_active:
+        return (
+            f"System Event: Reminder follow-up: '{reminder_text}'. "
+            "Speak ONLY a crisp 4–6 word alert in the user's language, under 3 seconds. "
+            "No greeting, explanation, question, or extra chatter."
+        )
+    if proactive_mode == "quiet":
+        return (
+            f"System Event: Reminder follow-up: '{reminder_text}'. "
+            "Speak no more than six words, with no greeting or extra chatter."
+        )
+    return (
+        f"System Event: Reminder follow-up: '{reminder_text}'. "
+        "Speak in at most two short sentences, under 8 seconds total. "
+        "Ask Sir to say 'تم / صليت' when finished or 'أجّل 10 دقائق' to snooze."
+    )
+
+
+def get_proactive_mode() -> str:
+    try:
+        from dashboard.settings import _load_settings
+
+        mode = str(_load_settings().get("proactive_mode", "balanced")).strip().lower()
+        return mode if mode in {"balanced", "quiet"} else "balanced"
+    except (ImportError, OSError, TypeError, ValueError):
+        return "balanced"
+
+
+def set_proactive_mode(mode: str) -> dict[str, Any]:
+    clean_mode = str(mode or "").strip().lower()
+    if clean_mode not in {"balanced", "quiet"}:
+        return {"ok": False, "error": "mode must be balanced or quiet."}
+    try:
+        from dashboard.settings import _load_settings, _save_settings
+
+        settings = _load_settings()
+        settings["proactive_mode"] = clean_mode
+        _save_settings(settings)
+        return {"ok": True, "proactive_mode": clean_mode}
+    except (ImportError, OSError, TypeError, ValueError) as exc:
+        return {"ok": False, "error": f"Could not save proactive mode ({type(exc).__name__})."}
+
+
+def _read_proactive_state() -> dict[str, Any]:
+    path = _work_dir() / "proactive-state.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _write_proactive_state(value: dict[str, Any]) -> None:
+    path = _work_dir() / "proactive-state.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
+
+
+def maybe_enqueue_startup_briefing() -> dict[str, Any]:
+    if get_proactive_mode() != "balanced":
+        return {"ok": True, "queued": False, "reason": "quiet_mode"}
+    if is_fullscreen_game_active():
+        return {"ok": True, "queued": False, "reason": "game_active"}
+    try:
+        from modules.core.companion_notebook import build_companion_briefing
+
+        briefing = build_companion_briefing()
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        return {"ok": False, "queued": False, "error": f"Could not build briefing ({type(exc).__name__})."}
+    if not briefing.get("awaiting_reminders") and not briefing.get("open_commitments"):
+        return {"ok": True, "queued": False, "reason": "nothing_pending"}
+    now = time.time()
+    with _state_lock:
+        state = _read_proactive_state()
+        try:
+            last_briefing_at = float(state.get("last_briefing_at", 0) or 0)
+        except (TypeError, ValueError):
+            last_briefing_at = 0
+        if now - last_briefing_at < 6 * 60 * 60:
+            return {"ok": True, "queued": False, "reason": "throttled"}
+        details = [
+            f"Reminder awaiting confirmation: {item.get('message', '')}"
+            for item in briefing.get("awaiting_reminders", [])[:2]
+        ]
+        details.extend(
+            f"Open commitment: {item.get('title', '')}"
+            + (f"; due {item['due_text']}" if item.get("due_text") else "")
+            + (f"; next step {item['next_step']}" if item.get("next_step") else "")
+            for item in briefing.get("open_commitments", [])[:3]
+        )
+        if briefing.get("interest_radar"):
+            headline = briefing["interest_radar"].get("title", "")
+            if headline:
+                details.append(f"Interest update: {headline}")
+        message = f"[SMART_BRIEFING] {briefing.get('summary', '')}. {'; '.join(details)}"
+        previous_value = state.get("last_briefing_at")
+        state["last_briefing_at"] = now
+        try:
+            _write_proactive_state(state)
+        except OSError as exc:
+            return {"ok": False, "queued": False, "error": f"Could not persist briefing time ({type(exc).__name__})."}
+        if not enqueue_suggestion(message):
+            if previous_value is None:
+                state.pop("last_briefing_at", None)
+            else:
+                state["last_briefing_at"] = previous_value
+            try:
+                _write_proactive_state(state)
+            except OSError as exc:
+                print(f"[proactive] Could not roll back briefing time: {type(exc).__name__}")
+            return {"ok": False, "queued": False, "error": "Suggestion queue is unavailable."}
+    return {"ok": True, "queued": True, "briefing": briefing}
+
+
+def _check_session_break() -> bool:
+    global _last_break_nudge_at
+    if get_proactive_mode() != "balanced" or is_fullscreen_game_active():
+        return False
+    now = time.monotonic()
+    previous = _last_break_nudge_at if _last_break_nudge_at is not None else _session_started_at
+    if now - previous < 2 * 60 * 60:
+        return False
+    if not enqueue_suggestion("[BREAK_NUDGE] You have been working for two hours; consider taking a short break."):
+        return False
+    _last_break_nudge_at = now
+    return True
 
 # ------------------------------------------------------------------ QUEUE INTERFACE
 
@@ -155,6 +304,8 @@ def _watcher_loop() -> None:
                 _check_app_context(app)
             _check_time_context()
             _check_routine_triggers()
+            maybe_enqueue_startup_briefing()
+            _check_session_break()
 
         except Exception as exc:
             print(f"[proactive] watcher error: {exc}")
