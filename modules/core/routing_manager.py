@@ -466,6 +466,36 @@ class QuotaManager:
             routes.extend(provider_routes[:max_routes_per_provider])
         return routes
 
+    def plan_openrouter_emergency_routes(
+        self,
+        classification: TaskClassification,
+        *,
+        openrouter_keys: list[str] | None = None,
+        max_routes: int = 6,
+    ) -> list[PlannedRoute]:
+        """Plan healthy OpenRouter routes for a user-approved emergency fallback."""
+        keys = get_openrouter_api_keys() if openrouter_keys is None else openrouter_keys
+        if not keys or max_routes <= 0:
+            return []
+        routes: list[PlannedRoute] = []
+        now = time.time()
+        for model in self._models_for_provider("OpenRouter", classification.tier):
+            for key_index in self._ordered_key_indices("OpenRouter", len(keys), "task"):
+                if self.is_available("OpenRouter", model, key_index, now=now):
+                    routes.append(
+                        PlannedRoute(
+                            provider="OpenRouter",
+                            model=model,
+                            key=keys[key_index],
+                            key_index=key_index,
+                            tier=classification.tier,
+                            reason=f"{classification.reason}->OpenRouter:{model}:k{key_index}:approved_emergency",
+                        )
+                    )
+                    if len(routes) >= max_routes:
+                        return routes
+        return routes
+
     def log_route_event(
         self,
         *,

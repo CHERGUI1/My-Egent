@@ -28,6 +28,11 @@ from model_activity import set_active_model
 
 MAX_TOOL_STEPS = max(1, min(int(os.getenv("JARVIS_TASK_MAX_STEPS", "8")), 16))
 MAX_ROUTE_ATTEMPTS_PER_PROVIDER = 6
+OPENROUTER_EMERGENCY_EXCLUDED_TOOLS = {
+    "execute_autonomous_task",
+    "approve_openrouter_fallback",
+    "approve_openrouter_vision",
+}
 DESKTOP_ACTION_TOOLS = {"universal_input", "activate_desktop_control", "activate_open_desktop_window"}
 DESKTOP_OBSERVATION_TOOLS = {"inspect_desktop_controls", "analyze_screen"}
 DESKTOP_LAUNCH_TOOLS = {"launch_application", "launch_discovered_app"}
@@ -356,7 +361,11 @@ def _routes(task: str, allowed: set[str] | None = None) -> list[Route]:
     return [Route(p.provider, p.model, p.key, p.key_index) for p in planned]
 
 
-def _openrouter_tools(declarations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _openrouter_tools(
+    declarations: list[dict[str, Any]],
+    *,
+    allow_emergency_tools: bool = False,
+) -> list[dict[str, Any]]:
     from modules.core.routing_manager import OPENROUTER_ROUTINE_TOOLS
 
     def normalize_schema(value: Any) -> Any:
@@ -375,7 +384,11 @@ def _openrouter_tools(declarations: list[dict[str, Any]]) -> list[dict[str, Any]
     safe_declarations = [
         declaration
         for declaration in declarations
-        if declaration.get("name") in OPENROUTER_ROUTINE_TOOLS
+        if (
+            declaration.get("name") not in OPENROUTER_EMERGENCY_EXCLUDED_TOOLS
+            if allow_emergency_tools
+            else declaration.get("name") in OPENROUTER_ROUTINE_TOOLS
+        )
     ]
 
     return [
@@ -437,8 +450,21 @@ def _execute_local_tool(name: str, arguments: dict[str, Any], allowed: set[str],
         return {"ok": False, "error": f"Local tool {name} failed: {type(exc).__name__}: {str(exc)[:300]}"}
 
 
-def _run_gemini(route: Route, task: str, context: str, declarations: list[dict[str, Any]], allowed: set[str]) -> dict[str, Any]:
+def _run_gemini(
+    route: Route,
+    task: str,
+    context: str,
+    declarations: list[dict[str, Any]],
+    allowed: set[str],
+    fallback_routes: list[Route] | None = None,
+    qm: Any = None,
+    classification: Any = None,
+    route_state: list[Route] | None = None,
+    mutation_state: list[bool] | None = None,
+) -> dict[str, Any]:
     client = genai.Client(api_key=route.key)
+    if route_state is not None:
+        route_state[:] = [route]
     tool_spec = [{"function_declarations": declarations}]
     config = types.GenerateContentConfig(
         system_instruction=_system_prompt(task, context, allowed),
@@ -459,28 +485,65 @@ def _run_gemini(route: Route, task: str, context: str, declarations: list[dict[s
     desktop_window_inspected = False
 
     for step in range(MAX_TOOL_STEPS + 1):
-        try:
-            response = client.models.generate_content(model=route.model, contents=history, config=config)
+        while True:
             try:
-                from api_usage_tracker import record_api_call
-                record_api_call("Gemini", route.model, success=True)
-            except Exception:
-                pass
-        except Exception as exc:
-            rate_limited = _is_rate_limit(exc)
-            try:
-                from api_usage_tracker import record_api_call
-                record_api_call("Gemini", route.model, success=False, is_rate_limit=rate_limited, error=str(exc))
-            except Exception:
-                pass
-            if executed and has_mutated_state:
-                return {
-                    "ok": False,
-                    "partial": True,
-                    "error": f"{route.provider} failed after {executed} tool step(s) with mutating action(s). No other provider was started to avoid repeating actions. {type(exc).__name__}: {str(exc)[:300]}",
-                    "steps": executed,
-                }
-            raise
+                response = client.models.generate_content(model=route.model, contents=history, config=config)
+                try:
+                    from api_usage_tracker import record_api_call
+                    record_api_call("Gemini", route.model, success=True)
+                except Exception:
+                    pass
+                break
+            except Exception as exc:
+                rate_limited = _is_rate_limit(exc)
+                try:
+                    from api_usage_tracker import record_api_call
+                    record_api_call("Gemini", route.model, success=False, is_rate_limit=rate_limited, error=str(exc))
+                except Exception:
+                    pass
+                next_route = None
+                if rate_limited and fallback_routes:
+                    if qm is not None and classification is not None:
+                        status_code = getattr(exc, "status_code", None)
+                        error_kind = qm.record_failure(
+                            route.provider,
+                            route.model,
+                            route.key_index,
+                            str(exc),
+                            status_code=status_code,
+                        )
+                        qm.log_route_event(
+                            purpose="task",
+                            classification=classification,
+                            provider=route.provider,
+                            model=route.model,
+                            key_index=route.key_index,
+                            outcome=f"error:{error_kind.value}",
+                            reason=classification.reason,
+                        )
+                    while fallback_routes:
+                        candidate = fallback_routes.pop(0)
+                        if qm is None or qm.is_available(
+                            candidate.provider, candidate.model, candidate.key_index
+                        ):
+                            next_route = candidate
+                            break
+                    if next_route is not None:
+                        route = next_route
+                        if route_state is not None:
+                            route_state[:] = [route]
+                        client = genai.Client(api_key=route.key)
+                        set_active_model(route.provider, route.model, "task planner", "working")
+                        _progress(f"Gemini route rate-limited; continuing this task with {route.model}.")
+                        continue
+                if executed and has_mutated_state:
+                    return {
+                        "ok": False,
+                        "partial": True,
+                        "error": f"{route.provider} failed after {executed} tool step(s) with mutating action(s). No other provider was started to avoid repeating actions. {type(exc).__name__}: {str(exc)[:300]}",
+                        "steps": executed,
+                    }
+                raise
         calls = response.function_calls or []
         if not calls:
             answer = (response.text or "").strip()
@@ -521,6 +584,8 @@ def _run_gemini(route: Route, task: str, context: str, declarations: list[dict[s
             executed += 1
             if name not in SAFE_READ_ONLY_TOOLS:
                 has_mutated_state = True
+                if mutation_state is not None:
+                    mutation_state[:] = [True]
                 if last_result.get("ok") and not last_result.get("confirmation_required") and not last_result.get("awaiting_approval"):
                     successful_mutation = True
             step_results.append((name, last_result))
@@ -555,8 +620,16 @@ def _run_gemini(route: Route, task: str, context: str, declarations: list[dict[s
     return {"ok": False, "error": "The planner did not finish within the allowed step limit.", "steps": executed}
 
 
-def _run_openrouter(route: Route, task: str, context: str, declarations: list[dict[str, Any]], allowed: set[str]) -> dict[str, Any]:
-    tools = _openrouter_tools(declarations)
+def _run_openrouter(
+    route: Route,
+    task: str,
+    context: str,
+    declarations: list[dict[str, Any]],
+    allowed: set[str],
+    *,
+    allow_emergency_tools: bool = False,
+) -> dict[str, Any]:
+    tools = _openrouter_tools(declarations, allow_emergency_tools=allow_emergency_tools)
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": _system_prompt(task, context, allowed)},
         {"role": "user", "content": task},
@@ -710,7 +783,7 @@ def _run_openrouter(route: Route, task: str, context: str, declarations: list[di
     return {"ok": False, "error": "The planner did not finish within the allowed step limit.", "steps": executed}
 
 
-def run_task(task: str) -> dict[str, Any]:
+def run_task(task: str, *, allow_approved_openrouter: bool = False) -> dict[str, Any]:
     """Select a provider/model route, run a bounded tool loop, and fail over safely."""
     request = " ".join(str(task or "").split())[:6_000]
     if not request:
@@ -733,36 +806,99 @@ def run_task(task: str) -> dict[str, Any]:
             set_active_model("Local", "Discord channel index", "voice-channel lookup", "completed")
             return {**result, "provider": "Local", "model": "Discord channel index", "steps": 1}
         set_active_model("Local", "Discord channel index", "voice-channel lookup", "failed")
-    from modules.core.routing_manager import OPENROUTER_ROUTINE_TOOLS, classify_task, get_quota_manager
+    from modules.core.routing_manager import (
+        ErrorKind,
+        OPENROUTER_ROUTINE_TOOLS,
+        classify_task,
+        get_quota_manager,
+    )
 
     declarations, allowed = _selected_tool_declarations(request)
     classification = classify_task(request, selected_tools=allowed)
     qm = get_quota_manager()
-    planned = qm.plan_routes(
-        classification,
-        purpose="task",
-        max_routes_per_provider=MAX_ROUTE_ATTEMPTS_PER_PROVIDER,
-    )
+    emergency_allowed = allowed - OPENROUTER_EMERGENCY_EXCLUDED_TOOLS
+    if allow_approved_openrouter:
+        planned = qm.plan_openrouter_emergency_routes(classification)
+    else:
+        planned = qm.plan_routes(
+            classification,
+            purpose="task",
+            max_routes_per_provider=MAX_ROUTE_ATTEMPTS_PER_PROVIDER,
+        )
     routes = [Route(p.provider, p.model, p.key, p.key_index) for p in planned]
     if not routes:
+        if not allow_approved_openrouter and get_api_keys() and get_openrouter_api_keys():
+            from tools import execute_tool
+            return execute_tool(
+                "approve_openrouter_fallback",
+                {
+                    "task": request,
+                    "reason": "All Gemini API keys are currently rate-limited or unavailable.",
+                },
+            )
         set_active_model("Router", "unavailable", "task planner", "failed")
         return {"ok": False, "error": "No task model is available. Configure Gemini keys or an OpenRouter key in Settings."}
 
     context = recent_context(limit=12)
     route_errors: list[str] = []
+    attempted_openrouter = False
+    gemini_failures_eligible = True
+    consumed_gemini_routes: set[tuple[str, str, int]] = set()
+    mutation_state = [False]
     for index, route in enumerate(routes):
+        route_identity = (route.provider, route.model, route.key_index)
+        if route.provider == "Gemini" and route_identity in consumed_gemini_routes:
+            continue
         set_active_model(route.provider, route.model, "task planner", "working")
         _progress(f"Planning with {route.provider} / {route.model} ({classification.tier.value}).")
         t0 = time.perf_counter()
+        active_route = [route]
+        fallback_candidates: list[Route] = []
+        remaining_fallbacks: list[Route] = []
         try:
             if route.provider == "OpenRouter":
-                or_decls = [d for d in declarations if d.get("name") in OPENROUTER_ROUTINE_TOOLS]
-                or_allowed = allowed & OPENROUTER_ROUTINE_TOOLS
-                result = _run_openrouter(route, request, context, or_decls, or_allowed)
+                attempted_openrouter = True
+                if allow_approved_openrouter:
+                    or_decls = [d for d in declarations if d.get("name") in emergency_allowed]
+                    result = _run_openrouter(
+                        route,
+                        request,
+                        context,
+                        or_decls,
+                        emergency_allowed,
+                        allow_emergency_tools=True,
+                    )
+                else:
+                    or_decls = [d for d in declarations if d.get("name") in OPENROUTER_ROUTINE_TOOLS]
+                    or_allowed = allowed & OPENROUTER_ROUTINE_TOOLS
+                    result = _run_openrouter(route, request, context, or_decls, or_allowed)
             else:
-                result = _run_gemini(route, request, context, declarations, allowed)
+                fallback_candidates = [
+                    candidate for candidate in routes[index + 1:]
+                    if candidate.provider == "Gemini"
+                ]
+                remaining_fallbacks = list(fallback_candidates)
+                result = _run_gemini(
+                    route,
+                    request,
+                    context,
+                    declarations,
+                    allowed,
+                    fallback_routes=remaining_fallbacks,
+                    qm=qm,
+                    classification=classification,
+                    route_state=active_route,
+                    mutation_state=mutation_state,
+                )
+                consumed_gemini_routes.update(
+                    (candidate.provider, candidate.model, candidate.key_index)
+                    for candidate in fallback_candidates
+                    if candidate not in remaining_fallbacks
+                )
+                route = active_route[0]
             latency_ms = (time.perf_counter() - t0) * 1000.0
             if result.pop("no_action", False):
+                gemini_failures_eligible = False
                 route_errors.append(f"{route.provider}/{route.model}: no compatible tool call was produced ({str(result.get('error', ''))[:180]})")
                 set_active_model(route.provider, route.model, "task planner", "failed")
                 qm.log_route_event(
@@ -794,6 +930,12 @@ def run_task(task: str) -> dict[str, Any]:
             set_active_model(route.provider, route.model, "task planner", state)
             return result
         except Exception as exc:
+            route = active_route[0]
+            consumed_gemini_routes.update(
+                (candidate.provider, candidate.model, candidate.key_index)
+                for candidate in fallback_candidates
+                if candidate not in remaining_fallbacks
+            )
             # Only fail over on a route error before a tool action. A tool may
             # already have changed local state, so replaying on another provider
             # could duplicate the action.
@@ -806,6 +948,12 @@ def run_task(task: str) -> dict[str, Any]:
                 str(exc),
                 status_code=status_code,
             )
+            if route.provider != "Gemini" or err_kind not in {
+                ErrorKind.RATE_LIMIT_DAY,
+                ErrorKind.RATE_LIMIT_MINUTE,
+                ErrorKind.MODEL_UNAVAILABLE,
+            }:
+                gemini_failures_eligible = False
             qm.log_route_event(
                 purpose="task",
                 classification=classification,
@@ -819,6 +967,27 @@ def run_task(task: str) -> dict[str, Any]:
             route_errors.append(f"{route.provider}/{route.model}: {type(exc).__name__}: {str(exc)[:260]}")
             set_active_model(route.provider, route.model, "task planner", "failed")
             _progress(f"{route.provider} / {route.model} unavailable; trying the next configured route.")
+            if mutation_state[0]:
+                return {
+                    "ok": False,
+                    "partial": True,
+                    "error": f"{route.provider} failed after a mutating action. No other provider was started to avoid repeating actions. {type(exc).__name__}: {str(exc)[:300]}",
+                }
             if index + 1 >= len(routes):
                 break
+    if (
+        not allow_approved_openrouter
+        and not attempted_openrouter
+        and gemini_failures_eligible
+        and not mutation_state[0]
+        and get_openrouter_api_keys()
+    ):
+        from tools import execute_tool
+        return execute_tool(
+            "approve_openrouter_fallback",
+            {
+                "task": request,
+                "reason": "All Gemini API keys are currently rate-limited or unavailable.",
+            },
+        )
     return {"ok": False, "error": "No configured provider/model route could plan this task. " + " | ".join(route_errors[-4:])}

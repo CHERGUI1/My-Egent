@@ -2598,6 +2598,8 @@ _TIER_3_TOOLS = {
     "speak_discord_voice_channel",
     "delete_discord_channel",
     "delete_discord_message",
+    "approve_openrouter_fallback",
+    "approve_openrouter_vision",
     "execute_autonomous_task",
     *_VISION_APPROVAL_TOOLS,
 }
@@ -2606,6 +2608,7 @@ _CONFIRMATION_REQUIRED_TOOLS = _TIER_3_TOOLS - {"execute_autonomous_task"}
 _READ_ONLY_BLOCKED_TOOLS = {
 
     "send_whatsapp_message", "save_contact", "send_phone_notification", "schedule_phone_call", "set_android_alarm",
+    "approve_openrouter_fallback", "approve_openrouter_vision",
 
     "connect_phone", "pair_phone", "setup_phone_usb_wireless", "phone_tap", "phone_type", "discord_control", "send_discord_message", "speak_discord_voice_channel",
     "create_discord_channel", "edit_discord_channel", "create_discord_thread", "manage_discord_message", "create_discord_poll", "create_discord_category", "configure_discord_server", "create_discord_role", "assign_discord_role",
@@ -3948,6 +3951,22 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
                 str(arguments.get("code", "")),
                 str(arguments.get("tag", "")),
             )
+        ),
+        "approve_openrouter_fallback": lambda: __import__(
+            "modules.core.task_orchestrator",
+            fromlist=["run_task"],
+        ).run_task(
+            str(arguments.get("task", "")),
+            allow_approved_openrouter=True,
+        ),
+        "approve_openrouter_vision": lambda: analyze_screen(
+            str(arguments.get("request", "")),
+            str(arguments.get("region", "")),
+            str(arguments.get("translate_to", "")),
+            bool(arguments.get("copy_to_clipboard", False)),
+            str(arguments.get("copy_mode", "")),
+            reuse_last_capture=True,
+            allow_openrouter=True,
         ),
         "create_discord_channel": lambda: __import__("modules.discord.admin", fromlist=["create_discord_channel"]).create_discord_channel(
             str(arguments.get("name", "")),

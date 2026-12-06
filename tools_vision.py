@@ -168,7 +168,15 @@ def take_screenshot(reuse_last_capture: bool = False, capture_source: str = "JAR
         return {"ok": False, "error": f"Screenshot could not be taken: {type(exc).__name__}: {exc}"}
 
 
-def analyze_screen(request: str, region: str = "", translate_to: str = "", copy_to_clipboard: bool = False, copy_mode: str = "", reuse_last_capture: bool = False) -> dict[str, Any]:
+def analyze_screen(
+    request: str,
+    region: str = "",
+    translate_to: str = "",
+    copy_to_clipboard: bool = False,
+    copy_mode: str = "",
+    reuse_last_capture: bool = False,
+    allow_openrouter: bool = False,
+) -> dict[str, Any]:
     """Read a visible screen detail, verify text, optionally translate it, and copy the result."""
     prompt = request.strip()
     if not prompt:
@@ -177,12 +185,13 @@ def analyze_screen(request: str, region: str = "", translate_to: str = "", copy_
         from PIL import ImageEnhance, ImageFilter
         cached = _cached_capture() if reuse_last_capture else None
         if cached:
-            image, capture_backend, _ = cached
+            image, capture_backend, capture_path = cached
         else:
             captured = capture_screen(active_window_only=not bool(region.strip()))
             image, capture_backend = captured.image, captured.backend
-            archived_path = _archive_capture(image, capture_backend, "analyze_screen")
-            _remember_capture(image, capture_backend, archived_path)
+            capture_path = _archive_capture(image, capture_backend, "analyze_screen")
+        frame_image = image.copy()
+        _remember_capture(frame_image, capture_backend, capture_path)
         crop_description = "full screen"
         if region.strip():
             values = [int(part.strip()) for part in region.split(",")]
@@ -203,7 +212,8 @@ def analyze_screen(request: str, region: str = "", translate_to: str = "", copy_
         image.save(image_buffer, format="PNG")
 
         api_keys = get_config_api_keys()
-        if not api_keys and not get_openrouter_api_keys():
+        openrouter_keys = get_openrouter_api_keys()
+        if not api_keys and not openrouter_keys:
             return {"ok": False, "error": "Configure a Gemini or OpenRouter API key for image analysis."}
 
         vision_model = MODEL_ROLE_VISION
@@ -234,20 +244,6 @@ def analyze_screen(request: str, region: str = "", translate_to: str = "", copy_
                 f"Translate the transcription to {target} only when requested; otherwise keep the original language. {output_instruction} "
                 "Do not click, type, or infer hidden information. If it is not visible or uncertain, say so clearly rather than guessing."
             )
-            router_error: Exception | None = None
-            if get_openrouter_api_keys():
-                try:
-                    from openrouter_client import analyze_image_openrouter
-                    answer, model = analyze_image_openrouter(
-                        vision_prompt,
-                        image_buffer.getvalue(),
-                        task="screen vision",
-                        exclude_models=excluded_models,
-                    )
-                    return answer, f"OpenRouter/{model}"
-                except Exception as exc:
-                    router_error = exc
-
             gemini_error: Exception | None = None
             candidate_models = [vision_model]
             for fb in ("gemini-3.1-flash-lite", "gemini-2.5-flash", "gemini-3-flash-preview"):
@@ -285,12 +281,42 @@ def analyze_screen(request: str, region: str = "", translate_to: str = "", copy_
                             record_api_call("Gemini", model_name, success=False, is_rate_limit=rate_limited, error=str(exc))
                         except Exception:
                             pass
+            if allow_openrouter and openrouter_keys:
+                try:
+                    from openrouter_client import analyze_image_openrouter
+                    answer, model = analyze_image_openrouter(
+                        vision_prompt,
+                        image_buffer.getvalue(),
+                        task="screen vision",
+                        exclude_models=excluded_models,
+                    )
+                    return answer, f"OpenRouter/{model}"
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Gemini vision failed ({type(gemini_error).__name__ if gemini_error else 'unavailable'}); "
+                        f"approved OpenRouter vision fallback failed ({type(exc).__name__}: {exc})."
+                    ) from exc
             raise RuntimeError(
-                f"OpenRouter and Gemini vision failed ({type(router_error).__name__ if router_error else 'unavailable'}, "
-                f"{type(gemini_error).__name__ if gemini_error else 'not configured'})."
-            ) from (gemini_error or router_error)
+                f"Gemini vision failed ({type(gemini_error).__name__ if gemini_error else 'not configured'})."
+            ) from gemini_error
 
-        result, first_reader = vision_read()
+        try:
+            result, first_reader = vision_read()
+        except Exception:
+            if not allow_openrouter and openrouter_keys:
+                _remember_capture(frame_image, capture_backend, capture_path)
+                from tools import execute_tool
+                return execute_tool(
+                    "approve_openrouter_vision",
+                    {
+                        "request": prompt,
+                        "region": region,
+                        "translate_to": translate_to,
+                        "copy_to_clipboard": bool(copy_to_clipboard),
+                        "copy_mode": mode,
+                    },
+                )
+            raise
         verified = False
         verification_reader = ""
         if extraction_request:
