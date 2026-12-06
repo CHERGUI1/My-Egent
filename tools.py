@@ -4057,17 +4057,17 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             str(arguments.get("channel", "")),
         ),
         "local_timer_reminder": lambda: __import__("modules.core.local_reminder", fromlist=["schedule_local_reminder"]).schedule_local_reminder(
-            float(arguments.get("minutes", 0)),
+            float(arguments.get("minutes") or 0),
             str(arguments.get("message", "")),
-            str(arguments.get("priority", "auto")),
+            str(arguments.get("priority") or "auto"),
         ),
         "acknowledge_reminder": lambda: __import__(
             "modules.core.local_reminder",
             fromlist=["acknowledge_local_reminder"],
         ).acknowledge_local_reminder(
             str(arguments.get("reminder_query", "")),
-            str(arguments.get("action", "done")),
-            float(arguments.get("snooze_minutes", 10)),
+            str(arguments.get("action") or "done"),
+            float(arguments.get("snooze_minutes") or 10),
         ),
         "save_commitment": lambda: __import__(
             "modules.core.companion_notebook",
