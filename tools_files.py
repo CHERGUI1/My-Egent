@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import datetime as dt
 import fnmatch
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any
@@ -586,6 +588,11 @@ def read_text_file(path: str) -> dict[str, Any]:
     file_path = _resolve_approved_path(path, must_be_file=True)
     if file_path is None:
         return _ungranted_result(_ungranted_target(path), "read", "read_text_file", {"path": path})
+    if file_path.suffix.casefold() == ".pdf":
+        return {
+            "ok": False,
+            "error": "This file is a PDF document. Call read_pdf_document(path=...) with mode='overview', 'search', or 'pages' instead of read_text_file.",
+        }
     if not _safe_text_file(file_path):
         return {"ok": False, "error": "File is unavailable, too large, binary, secret, or permanently protected."}
     try:
@@ -593,6 +600,344 @@ def read_text_file(path: str) -> dict[str, Any]:
         return {"ok": True, "path": str(file_path), "content": content[:20_000], "truncated": len(content) > 20_000}
     except OSError as exc:
         return {"ok": False, "error": str(exc)}
+
+
+def _accent_fold(text: str) -> str:
+    return _accent_fold_with_offsets(text)[0]
+
+
+def _accent_fold_with_offsets(text: str) -> tuple[str, list[int]]:
+    folded = []
+    offsets = []
+    for index, character in enumerate(text):
+        for decomposed in unicodedata.normalize("NFKD", character):
+            if unicodedata.combining(decomposed):
+                continue
+            for normalized in decomposed.casefold():
+                folded.append(normalized)
+                offsets.append(index)
+    return "".join(folded), offsets
+
+
+def _pdf_text_snippet(text: str, query: str, context: int = 130) -> str:
+    folded_text, offsets = _accent_fold_with_offsets(text)
+    folded_query = _accent_fold(query)
+    folded_index = folded_text.find(folded_query) if folded_query else -1
+    if folded_index < 0:
+        return text[:260]
+    index = offsets[folded_index]
+    query_end = offsets[min(folded_index + len(folded_query) - 1, len(offsets) - 1)] + 1
+    start = max(0, index - context)
+    end = min(len(text), query_end + context)
+    snippet = text[start:end]
+    return ("…" if start else "") + snippet + ("…" if end < len(text) else "")
+
+
+def _pdf_page_text(reader: Any, page_number: int) -> str:
+    return reader.pages[page_number - 1].extract_text() or ""
+
+
+def _pdf_outline(reader: Any, limit: int = 40) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+
+    def visit(items: Any) -> None:
+        if len(entries) >= limit:
+            return
+        if isinstance(items, list):
+            for item in items:
+                visit(item)
+                if len(entries) >= limit:
+                    break
+            return
+        title = str(getattr(items, "title", "") or "").strip()
+        if not title:
+            return
+        entry: dict[str, Any] = {"title": title}
+        try:
+            page_number = reader.get_destination_page_number(items)
+            if page_number is not None and page_number >= 0:
+                entry["page"] = page_number + 1
+        except Exception:
+            pass
+        entries.append(entry)
+
+    try:
+        visit(reader.outline)
+    except Exception:
+        return []
+    return entries
+
+
+def _parse_pdf_pages(value: str, page_count: int) -> tuple[list[int], bool, str | None]:
+    requested = value.strip() or ("1-2" if page_count > 1 else "1")
+    selected: list[int] = []
+    truncated = False
+    for token in re.split(r"[,;\s]+", requested):
+        if not token:
+            continue
+        match = re.fullmatch(r"(\d+)\s*-\s*(\d+)", token)
+        if match:
+            start, end = int(match.group(1)), int(match.group(2))
+            if start < 1 or end < start or end > page_count:
+                return [], False, f"Invalid page range '{token}'; pages must be within 1..{page_count}."
+            if not truncated:
+                for page_number in range(start, end + 1):
+                    if page_number not in selected:
+                        selected.append(page_number)
+                        if len(selected) > 5:
+                            truncated = True
+                            break
+        elif token.isdigit():
+            page_number = int(token)
+            if page_number < 1 or page_number > page_count:
+                return [], False, f"Invalid page number '{token}'; pages must be within 1..{page_count}."
+            if not truncated and page_number not in selected:
+                selected.append(page_number)
+                if len(selected) > 5:
+                    truncated = True
+        else:
+            return [], False, f"Invalid page selector '{token}'. Use page numbers and ranges such as '1-3,5'."
+    if not selected:
+        return [], False, "Select at least one PDF page."
+    return selected[:5], truncated, None
+
+
+def _single_pdf_page_bytes(reader: Any, page_number: int) -> bytes:
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    writer.add_page(reader.pages[page_number - 1])
+    output = io.BytesIO()
+    writer.write(output)
+    return output.getvalue()
+
+
+def _gemini_pdf_ocr(reader: Any, page_number: int, api_keys: list[str], quota_manager: Any) -> tuple[str | None, str | None]:
+    if not api_keys:
+        return None, "Gemini keys are unavailable for scanned PDF OCR."
+
+    from google import genai
+    from google.genai import types
+    from config import MODEL_ROLE_FAST_TOOLS, MODEL_ROLE_VISION
+
+    page_bytes = _single_pdf_page_bytes(reader, page_number)
+    prompt = (
+        f"Transcribe all visible text on this PDF page (original document page {page_number}). "
+        "Preserve mathematical equations in clean LaTeX using $...$ or $$...$$. "
+        "Describe diagrams concisely in the document's language. Do not invent missing or unclear content."
+    )
+    part = types.Part.from_bytes(data=page_bytes, mime_type="application/pdf")
+    last_error = ""
+    models = list(dict.fromkeys((MODEL_ROLE_VISION, MODEL_ROLE_FAST_TOOLS)))
+    for key_index, api_key in enumerate(api_keys):
+        for model in models:
+            if not quota_manager.is_available("Gemini", model, key_index):
+                continue
+            try:
+                client = genai.Client(api_key=api_key)
+                response = client.models.generate_content(
+                    model=model,
+                    contents=[prompt, part],
+                    config=types.GenerateContentConfig(max_output_tokens=4096),
+                )
+                quota_manager.record_success("Gemini", model, key_index)
+                return str(response.text or ""), None
+            except Exception as exc:
+                response = getattr(exc, "response", None)
+                status_code = getattr(response, "status_code", None)
+                if status_code is None:
+                    code = getattr(exc, "code", None)
+                    status_code = code if isinstance(code, int) else None
+                safe_error = str(exc).replace(api_key, "[REDACTED]")
+                safe_error = re.sub(r"(?:AIza|AQ\.)[^\s\"']+", "[REDACTED]", safe_error)[:240]
+                quota_manager.record_failure(
+                    "Gemini",
+                    model,
+                    key_index,
+                    safe_error,
+                    status_code=status_code,
+                )
+                last_error = type(exc).__name__
+    detail = f"Gemini vision OCR failed for all available keys ({last_error})." if last_error else (
+        "Gemini keys are unavailable for scanned PDF OCR."
+    )
+    return None, detail
+
+
+def read_pdf_document(
+    path: str,
+    mode: str = "overview",
+    pages: str = "",
+    query: str = "",
+    force_vision: bool = False,
+) -> dict[str, Any]:
+    arguments = {
+        "path": path,
+        "mode": mode,
+        "pages": pages,
+        "query": query,
+        "force_vision": bool(force_vision),
+    }
+    file_path = _resolve_approved_path(path, must_be_file=True)
+    if file_path is None:
+        return _ungranted_result(
+            _ungranted_target(path),
+            "read",
+            "read_pdf_document",
+            arguments,
+        )
+    if file_path.suffix.casefold() != ".pdf":
+        return {"ok": False, "error": "Only PDF documents can be read with read_pdf_document."}
+    if file_path.name.lower() in EXCLUDED_FILENAMES:
+        return {"ok": False, "error": "File is permanently protected."}
+    try:
+        if file_path.stat().st_size > 50 * 1024 * 1024:
+            return {"ok": False, "error": "PDF exceeds the 50 MB limit."}
+    except OSError:
+        return {"ok": False, "error": "PDF file is unavailable."}
+
+    from pypdf import PdfReader
+
+    try:
+        reader = PdfReader(str(file_path))
+    except Exception as exc:
+        return {"ok": False, "error": f"Could not read PDF document ({type(exc).__name__})."}
+    try:
+        if reader.is_encrypted:
+            try:
+                decrypted = reader.decrypt("")
+            except Exception:
+                decrypted = 0
+            if not decrypted:
+                return {"ok": False, "error": "PDF is password-protected."}
+        page_count = len(reader.pages)
+        clean_mode = mode.strip().lower() or (
+            "search" if query.strip() else "pages" if pages.strip() else "overview"
+        )
+        if clean_mode == "overview":
+            sampled_pages = [
+                _pdf_page_text(reader, page_number)
+                for page_number in range(1, min(page_count, 3) + 1)
+            ]
+            sample = "\n\n".join(sampled_pages[:2])[:600]
+            non_whitespace_lengths = [len("".join(text.split())) for text in sampled_pages]
+            average_chars = sum(non_whitespace_lengths) / len(non_whitespace_lengths) if non_whitespace_lengths else 0
+            metadata = reader.metadata
+            document_metadata = {}
+            for name in ("title", "author"):
+                value = getattr(metadata, name, None) if metadata else None
+                if value:
+                    document_metadata[name] = str(value)
+            return {
+                "ok": True,
+                "path": str(file_path),
+                "page_count": page_count,
+                "metadata": document_metadata,
+                "outline": _pdf_outline(reader),
+                "sample_preview": sample,
+                "likely_scanned": average_chars < 40,
+            }
+
+        if clean_mode == "search":
+            if not query.strip():
+                return {"ok": False, "error": "Provide a query when mode='search'."}
+            matches = []
+            scanned_pages = 0
+            for page_number in range(1, page_count + 1):
+                text = _pdf_page_text(reader, page_number)
+                if len("".join(text.split())) < 40:
+                    scanned_pages += 1
+                if query.casefold() in text.casefold() or _accent_fold(query) in _accent_fold(text):
+                    matches.append({
+                        "page": page_number,
+                        "snippet": _pdf_text_snippet(text, query),
+                    })
+            result = {
+                "ok": True,
+                "page_count": page_count,
+                "query": query,
+                "match_count": len(matches),
+                "matches": matches[:15],
+            }
+            if not matches and page_count and scanned_pages > page_count / 2:
+                result["hint"] = "This PDF appears scanned (image-only); use mode='pages' with specific page numbers to read it with Gemini Vision."
+            return result
+
+        if clean_mode != "pages":
+            return {"ok": False, "error": "Choose mode='overview', 'search', or 'pages'."}
+        selected_pages, pages_truncated, page_error = _parse_pdf_pages(pages, page_count)
+        if page_error:
+            return {"ok": False, "error": page_error}
+        local_texts = {
+            page_number: _pdf_page_text(reader, page_number)
+            for page_number in selected_pages
+        }
+        vision_pages = [
+            page_number for page_number in selected_pages
+            if force_vision or len("".join(local_texts[page_number].split())) < 40
+        ]
+        ocr_results: dict[int, str] = {}
+        ocr_errors = []
+        if vision_pages:
+            from config import get_api_keys
+            from modules.core.routing_manager import get_quota_manager
+
+            api_keys = get_api_keys()
+            quota_manager = get_quota_manager()
+            for page_number in vision_pages:
+                text, error = _gemini_pdf_ocr(reader, page_number, api_keys, quota_manager)
+                if error:
+                    ocr_errors.append(f"Page {page_number}: {error}")
+                elif text is not None:
+                    ocr_results[page_number] = text
+
+        output_pages = []
+        remaining_chars = 24_000
+        truncated_content = False
+        for page_number in selected_pages:
+            source = "vision_ocr" if page_number in ocr_results else "text"
+            content = ocr_results.get(page_number, local_texts[page_number])
+            if len(content) > remaining_chars:
+                content = content[:remaining_chars]
+                truncated_content = True
+            remaining_chars -= len(content)
+            output_pages.append({
+                "page": page_number,
+                "source": source,
+                "content": content,
+            })
+        local_text_available = any(text.strip() for text in local_texts.values())
+        if vision_pages and not ocr_results and ocr_errors and not local_text_available:
+            return {
+                "ok": False,
+                "error": ocr_errors[0].split(": ", 1)[-1],
+                "path": str(file_path),
+                "page_count": page_count,
+                "selected_pages": selected_pages,
+                "used_vision_ocr": True,
+            }
+        result = {
+            "ok": True,
+            "path": str(file_path),
+            "page_count": page_count,
+            "selected_pages": selected_pages,
+            "used_vision_ocr": bool(vision_pages),
+            "pages": output_pages,
+        }
+        notes = []
+        if pages_truncated:
+            notes.append("The request included more than 5 pages; only the first 5 unique pages were processed.")
+        if ocr_errors:
+            notes.extend(ocr_errors)
+        if truncated_content:
+            notes.append("Returned page text was capped at 24,000 characters.")
+        if notes:
+            result["note"] = " ".join(notes)
+        return result
+    finally:
+        close = getattr(reader, "close", None)
+        if callable(close):
+            close()
 
 
 def open_file(path: str) -> dict[str, Any]:

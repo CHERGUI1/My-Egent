@@ -95,7 +95,7 @@ OPENROUTER_ROUTINE_TOOLS: frozenset[str] = frozenset({
 })
 
 _PRIVATE_TOOLS = {
-    "manage_file", "manage_file_batch", "list_files", "search_files", "read_text_file", "open_file", "prepare_attachment",
+    "manage_file", "manage_file_batch", "list_files", "search_files", "read_text_file", "read_pdf_document", "open_file", "prepare_attachment",
     "check_phone_inbox", "take_screenshot", "analyze_screen", "inspect_screen_selection_or_cursor",
     "inspect_desktop_controls", "activate_desktop_control", "activate_open_desktop_window",
     "find_open_desktop_windows", "get_active_window", "universal_input",

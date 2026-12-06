@@ -426,7 +426,7 @@ PHONE_ALLOWED_TOOL_NAMES = {
 
     "launch_discovered_app", "search_steam_games", "launch_steam_game",
 
-    "open_url", "list_files", "search_files", "read_text_file",
+    "open_url", "list_files", "search_files", "read_text_file", "read_pdf_document",
 
     "open_file", "prepare_attachment", "manage_file", "check_phone_inbox",
 

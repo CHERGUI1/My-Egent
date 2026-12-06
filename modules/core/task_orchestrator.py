@@ -59,6 +59,7 @@ SAFE_READ_ONLY_TOOLS = {
     "list_files",
     "search_files",
     "read_text_file",
+    "read_pdf_document",
     "diagnose_project",
     "inspect_project_structure",
     "read_project_file",
@@ -284,8 +285,13 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
     groups: list[set[str]] = []
     if any(word in value for word in ("youtube", "video", "film", "skip ad", "advert", "browser", "chrome", "firefox", "ويب", "متصفح", "يوتيوب", "فيديو", "فيلم", "اعلان", "إعلان", "تخطي الإعلان")):
         groups.append({"browser_control", "search_web", "open_url", "get_active_window", "take_screenshot", "analyze_screen", "inspect_screen_selection_or_cursor"})
-    if any(word in value for word in ("file", "folder", "document", "photo", "image", "txt", "organize", "organise", "sort", "tidy", "clean up", "cleanup", "ملف", "مجلد", "صورة", "انقل", "نقل", "احذف", "حذف", "انسخ", "نظف", "تنظيف", "رتب", "ترتيب", "فرز")):
-        groups.append({"manage_file", "manage_file_batch", "list_files", "search_files", "read_text_file", "open_file", "prepare_attachment", "check_phone_inbox"})
+    if any(word in value for word in (
+        "file", "folder", "document", "photo", "image", "txt", "pdf", "cours", "course", "lecture",
+        "td", "tp", "examen", "exam", "exercice", "organize", "organise", "sort", "tidy", "clean up", "cleanup",
+        "ملف", "مجلد", "صورة", "انقل", "نقل", "احذف", "حذف", "انسخ", "نظف", "تنظيف", "رتب", "ترتيب",
+        "فرز", "محاضرة", "محاضرات", "درس", "تمارين", "تمرين", "امتحان", "فصل", "صفحة", "صفحات",
+    )):
+        groups.append({"manage_file", "manage_file_batch", "list_files", "search_files", "read_text_file", "read_pdf_document", "open_file", "prepare_attachment", "check_phone_inbox"})
     if any(word in value for word in ("code", "project", "website", "unishaire", "كود", "مشروع", "برمج", "موقع", "خطأ", "اصلح", "أصلح")):
         groups.append({"inspect_project_structure", "read_project_file", "link_university_workspace", "diagnose_project", "prepare_project_change", "apply_code_edit", "search_project_code", "read_text_file", "search_files", "list_files"})
     if any(word in value for word in (
@@ -422,6 +428,7 @@ RULES:
 - For a Discord request to create multiple categories with matching roles, colors, and channel permissions, call configure_discord_server once with the complete requested plan. Do not merely inspect the server or claim completion after one category. The batch tool asks for one approval, then reports each completed operation; relay a partial failure as partial, never as complete.
 - For a task that changes multiple files, or creates a folder and then moves/copies files into it, call manage_file_batch once with the complete ordered operation list and exact paths. Include every delete explicitly. The tool preflights the entire list and, if access is missing, asks for one approval before doing any operation. Do not split a requested batch into repeated manage_file calls or claim success unless every item is verified. Relay the batch tool's `message` exactly as written, including its success/total counts and failed-item list; never shorten it to "done" or "تم".
 - For a single-file mutation, use manage_file with an exact source and destination. For user-file reads, listing, and searches, use read_text_file, list_files, or search_files directly. Never use generated code or another tool path for user-file operations.
+- For `.pdf` files, use `read_pdf_document`: start with `overview` or `search` on long PDFs, then read the exact relevant 1–5 pages with `pages`; never use `read_text_file` for PDFs.
 - For Windows desktop tasks, inspect the current foreground app first. If the requested app is already open but is not foreground, use `find_open_desktop_windows` with its app name, then `activate_open_desktop_window` with the exact returned handle. Reuse existing windows; never launch a second Notepad/browser/app for a request to read or continue in an existing window. Use `universal_input` to click, press keys (such as enter), or type text directly into the active window. You can type text with newlines (e.g. action='type', text='\ndone' or text='\nتم') or press enter and then type. If text or state must be read, use `text_content` or `inspect_desktop_controls` when available, or `analyze_screen` if visual verification is needed. Use browser_control for browser pages because it returns page state after acting.
 - When the user or an open note/window asks you to write or type text into an open window (e.g. 'اكتب في سطر جديد تم' or 'write in a new line done'): read the content first (using `analyze_screen` or `text_content`), then execute `universal_input(action='type', text='\nتم')` (or the requested text with a leading newline) directly into the active window. Once `universal_input` succeeds, the action is complete—do not loop or freeze waiting for accessibility checks.
 - For disk file operations, use `manage_file` for changes, `read_text_file` for reading, and `list_files` or `search_files` for discovery. Use GUI/keyboard simulation (`universal_input`) specifically for interacting with already open foreground applications or games.

@@ -116,6 +116,7 @@ from tools_files import (
     prepare_attachment,
     prepare_project_change,
     prepare_self_update,
+    read_pdf_document,
     read_text_file,
     recall_memory,
     remember_fact,
@@ -1640,9 +1641,7 @@ TOOL_DECLARATIONS = [
             },
 
             {
-
                 "name": "read_text_file",
-
                 "description": "Read a selected small text file from an approved folder for analysis. This is read-only and blocks secret files.",
 
                 "parameters": {
@@ -1650,6 +1649,36 @@ TOOL_DECLARATIONS = [
                     "type": "OBJECT",
 
                     "properties": {"path": {"type": "STRING", "description": "Path relative to an approved folder."}},
+
+                    "required": ["path"],
+
+                },
+
+            },
+
+            {
+
+                "name": "read_pdf_document",
+
+                "description": "Read a PDF overview, search its text, or extract selected pages with Gemini Vision OCR for scanned pages.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "path": {"type": "STRING", "description": "PDF path inside an approved folder."},
+
+                        "mode": {"type": "STRING", "description": "overview, search, or pages; defaults to overview."},
+
+                        "pages": {"type": "STRING", "description": "1-based page numbers or ranges, such as 1-3,5; at most 5 pages."},
+
+                        "query": {"type": "STRING", "description": "Text to find for mode='search'."},
+
+                        "force_vision": {"type": "BOOLEAN", "description": "Use Gemini Vision OCR even when local text is available."},
+
+                    },
 
                     "required": ["path"],
 
@@ -2914,6 +2943,39 @@ def resolve_decision(request_id: str, approve: bool | str, *, execute: bool = Fa
             if saved is None:
                 return {"ok": False, "error": "This folder request is missing, expired, or already decided."}
             return {"ok": True, "status": "decision_saved", "request_id": clean_id, "decision": folder_decision}
+        if folder_request.get("tool") == "read_pdf_document":
+            claimed_request = folder_policy.claim_access_decision(clean_id)
+            if claimed_request is None:
+                return {"ok": False, "error": "This folder request is missing, expired, or already claimed."}
+            if claimed_request.get("decision") == "allow_once":
+                arguments = dict(claimed_request.get("arguments") or {})
+                arguments.pop("_folder_requested_field", None)
+                try:
+                    with folder_policy.temporary_access(
+                        str(claimed_request.get("path", "")),
+                        str(claimed_request.get("level", "read")),
+                    ):
+                        result = execute_tool("read_pdf_document", arguments)
+                except Exception as exc:
+                    result = {"ok": False, "error": f"PDF access approval execution failed ({type(exc).__name__})."}
+                terminal_state = "completed" if result.get("ok") else "failed"
+                completed_request = folder_policy.complete_access_decision(
+                    clean_id,
+                    terminal_state,
+                    result,
+                )
+                if completed_request is None:
+                    return {"ok": False, "error": "The approved PDF request could not be completed."}
+                folder_policy.queue_access_result(terminal_state, completed_request, result)
+                return {
+                    "request": completed_request,
+                    "state": terminal_state,
+                    "result": result,
+                }
+            return folder_policy.process_claimed_access_decision(claimed_request) or {
+                "ok": False,
+                "error": "The PDF folder decision could not be processed.",
+            }
         try:
             result = folder_policy.process_access_decision(clean_id)
         except AttributeError:
@@ -3889,6 +3951,14 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
         "search_files": lambda: search_files(str(arguments.get("query", "")), str(arguments.get("path", "."))),
 
         "read_text_file": lambda: read_text_file(str(arguments.get("path", ""))),
+
+        "read_pdf_document": lambda: read_pdf_document(
+            str(arguments.get("path", "")),
+            str(arguments.get("mode", "overview")),
+            str(arguments.get("pages", "")),
+            str(arguments.get("query", "")),
+            bool(arguments.get("force_vision", False)),
+        ),
 
         "open_file": lambda: open_file(str(arguments.get("path", ""))),
 
