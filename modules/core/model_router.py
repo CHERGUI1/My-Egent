@@ -7,15 +7,11 @@ Handles:
 """
 from __future__ import annotations
 
-import json
 import logging
-import os
-import re
 import threading
 import time
 from dataclasses import dataclass
 from enum import Enum
-from pathlib import Path
 from typing import Any
 
 from google import genai
@@ -25,12 +21,11 @@ from config import (
     MODEL_ROLE_LIVE_VOICE,
     MODEL_ROLE_TASK,
     MODEL_ROLE_VISION,
+    get_api_keys,
     get_setting,
 )
 
 logger = logging.getLogger("jarvis.router")
-
-EXTRA_KEYS_FILE = Path("work") / "extra_keys.json"
 
 
 class TaskCategory(str, Enum):
@@ -80,92 +75,31 @@ class ModelRouter:
             return cls._instance
 
     def _reload_keys(self) -> None:
-        """Parse raw keys from environment, secrets, and persistent extra keys file."""
-        candidates = []
-        try:
-            from config import get_api_keys
-            candidates.extend(get_api_keys())
-        except Exception:
-            pass
-
-        raw = os.getenv("GEMINI_API_KEYS", "") or os.getenv("GEMINI_API_KEY", "")
-        candidates.extend([
-            k.strip()
-            for k in re.split(r"[,;\n]+", raw)
-            if k.strip() and k.strip() != "replace_me"
-        ])
-
-        # Load persisted extra keys if present
-        if EXTRA_KEYS_FILE.exists():
-            try:
-                data = json.loads(EXTRA_KEYS_FILE.read_text(encoding="utf-8"))
-                if isinstance(data, list):
-                    candidates.extend(data)
-            except Exception:
-                pass
-
-        valid_keys = [k for k in candidates if k.startswith(("AIza", "AQ."))]
-        unique_keys = list(dict.fromkeys(valid_keys))
-
+        """Reload keys from the credential-backed configuration pool."""
+        unique_keys = get_api_keys()
         existing_map = {ks.key: ks for ks in self._keys}
         self._keys = [existing_map.get(k, KeyState(key=k)) for k in unique_keys]
         self._current_key_idx = 0
 
     def add_key(self, new_key: str) -> bool:
-        """Add a new API key at runtime and persist it across processes."""
-        clean = new_key.strip()
-        if not clean or not clean.startswith(("AIza", "AQ.")):
-            return False
-        with self._lock:
-            if any(ks.key == clean for ks in self._keys):
-                return True
-            self._keys.append(KeyState(key=clean))
+        """Add a key through the OS credential-backed key-pool manager."""
+        from modules.core.key_pool_manager import add_provider_key
 
-            # Persist to disk
-            try:
-                EXTRA_KEYS_FILE.parent.mkdir(parents=True, exist_ok=True)
-                persisted = []
-                if EXTRA_KEYS_FILE.exists():
-                    try:
-                        persisted = json.loads(EXTRA_KEYS_FILE.read_text(encoding="utf-8"))
-                        if not isinstance(persisted, list):
-                            persisted = []
-                    except Exception:
-                        persisted = []
-                if clean not in persisted:
-                    persisted.append(clean)
-                    EXTRA_KEYS_FILE.write_text(json.dumps(persisted, indent=2), encoding="utf-8")
-            except Exception as exc:
-                logger.error(f"Failed to persist extra API key: {exc}")
-            return True
+        result = add_provider_key("gemini", new_key)
+        return bool(result.get("ok"))
 
     def delete_key(self, target_key: str) -> bool:
-        """Remove a key from the pool and persisted file."""
+        """Remove a key by its raw value or a legacy masked dashboard value."""
         clean = target_key.strip()
-        with self._lock:
-            # Match either full key or masked key prefix/suffix
-            to_remove = None
-            for ks in self._keys:
-                if ks.key == clean or (clean.startswith(ks.key[:6]) and clean.endswith(ks.key[-4:])):
-                    to_remove = ks
-                    break
-            if not to_remove:
-                return False
+        from config import get_api_keys
+        from modules.core.key_pool_manager import key_id_for, remove_provider_key
 
-            self._keys.remove(to_remove)
-            if self._current_key_idx >= len(self._keys):
-                self._current_key_idx = 0
-
-            # Remove from persistence
-            try:
-                if EXTRA_KEYS_FILE.exists():
-                    data = json.loads(EXTRA_KEYS_FILE.read_text(encoding="utf-8"))
-                    if isinstance(data, list):
-                        updated = [k for k in data if k != to_remove.key]
-                        EXTRA_KEYS_FILE.write_text(json.dumps(updated, indent=2), encoding="utf-8")
-            except Exception as exc:
-                logger.error(f"Failed to remove extra key from file: {exc}")
-            return True
+        for key in get_api_keys():
+            old_mask = key[:6] + "..." + key[-4:] if len(key) > 10 else "***"
+            if clean in {key, old_mask}:
+                result = remove_provider_key("gemini", key_id_for(key))
+                return bool(result.get("ok"))
+        return False
 
     def set_model_for_task(self, task: TaskCategory, model_name: str) -> None:
         """Update active model mapping for a category."""

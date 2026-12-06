@@ -1027,6 +1027,14 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 self._respond(HTTPStatus.OK, {"ok": True, "grants": grants, "summary": summary})
                 return
 
+            if clean_path == "/api/key-pool":
+                if not self._folder_policy_panel_authorized(require_origin=False):
+                    self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "API key pools are available only in the local panel session."})
+                    return
+                from modules.core.key_pool_manager import list_key_pool_status
+                self._respond(HTTPStatus.OK, list_key_pool_status())
+                return
+
             if clean_path == "/api/folder-policy/requests":
                 if not self._folder_policy_panel_authorized(require_origin=False):
                     self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Folder requests are available only in the local panel session."})
@@ -1615,6 +1623,43 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
         def do_POST(self) -> None:  # noqa: N802
 
             clean_path = self.path.partition("?")[0]
+
+            if clean_path in {"/api/key-pool/add", "/api/key-pool/remove", "/api/key-pool/test"}:
+                if not self._folder_policy_panel_authorized(require_origin=True):
+                    self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "API key pools can only be changed from the local panel session."})
+                    return
+                body = self._body()
+                if body is None:
+                    return
+                from modules.core import key_pool_manager
+                if clean_path == "/api/key-pool/add":
+                    result = key_pool_manager.add_provider_key(
+                        str(body.get("provider", "")),
+                        str(body.get("raw_key", "")),
+                    )
+                elif clean_path == "/api/key-pool/remove":
+                    result = key_pool_manager.remove_provider_key(
+                        str(body.get("provider", "")),
+                        str(body.get("key_id", "")),
+                    )
+                else:
+                    result = key_pool_manager.test_provider_key(
+                        str(body.get("provider", "")),
+                        str(body.get("key_id", "")),
+                    )
+                if result.get("ok") and clean_path in {"/api/key-pool/add", "/api/key-pool/remove"}:
+                    if str(body.get("provider", "")).strip().lower() == "gemini":
+                        from config import get_api_keys
+                        client_pool.reload_keys(get_api_keys())
+                if clean_path == "/api/key-pool/test":
+                    self._respond(HTTPStatus.OK, result)
+                elif result.get("ok"):
+                    self._respond(HTTPStatus.OK, result)
+                elif result.get("error") == "Secure credential storage is unavailable.":
+                    self._respond(HTTPStatus.SERVICE_UNAVAILABLE, result)
+                else:
+                    self._respond(HTTPStatus.BAD_REQUEST, result)
+                return
 
             if clean_path in {"/api/folder-policy/pick", "/api/folder-policy/grants/add", "/api/folder-policy/grants/remove", "/api/folder-policy/requests/decision"}:
                 self._handle_folder_policy_post(clean_path)
@@ -2741,6 +2786,9 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 if not self._authorized():
                     self._respond(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Authorization required."})
                     return
+                if not self._folder_policy_panel_authorized(require_origin=True):
+                    self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Provider keys can only be managed from the local panel session."})
+                    return
                 body = self._body() or {}
                 provider = str(body.get("provider", "")).strip().lower()
                 if provider != "openrouter":
@@ -2751,15 +2799,15 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     if not key:
                         self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Enter an API key."})
                         return
-                    keys = [part.strip() for part in re.split(r"[,;\n]+", key) if part.strip()]
-                    if not keys or any(not item.startswith("sk-or-") for item in keys):
-                        self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "OpenRouter keys must start with sk-or-. Separate multiple keys with commas or new lines."})
+                    from modules.core.key_pool_manager import add_provider_key
+                    result = add_provider_key("openrouter", key)
+                    if not result.get("ok"):
+                        status = HTTPStatus.SERVICE_UNAVAILABLE if result.get("error") == "Secure credential storage is unavailable." else HTTPStatus.BAD_REQUEST
+                        self._respond(status, result)
                         return
-                    from secret_store import set_secret
-                    stored = set_secret("OPENROUTER_API_KEYS", ",".join(dict.fromkeys(keys)))
-                    self._respond(HTTPStatus.OK if stored else HTTPStatus.SERVICE_UNAVAILABLE, {
-                        "ok": stored,
-                        "message": (f"{len(set(keys))} OpenRouter key(s) saved to Windows Credential Manager." if stored else "Secure local storage is unavailable; add the keys to the ignored .env file as OPENROUTER_API_KEYS."),
+                    self._respond(HTTPStatus.OK, {
+                        "ok": True,
+                        "message": f"{len(result.get('openrouter', []))} OpenRouter key(s) saved to Windows Credential Manager.",
                     })
                     return
                 try:
@@ -2771,9 +2819,15 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 return
 
             if clean_path == "/api/model-router/keys":
+                if not self._folder_policy_panel_authorized(require_origin=True):
+                    self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Provider keys can only be managed from the local panel session."})
+                    return
                 from modules.core.model_router import ModelRouter
                 new_key = str(body.get("key", "")).strip()
                 ok = ModelRouter.get_instance().add_key(new_key)
+                if ok:
+                    from config import get_api_keys
+                    client_pool.reload_keys(get_api_keys())
                 self._respond(HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST, {
                     "ok": ok,
                     "message": "Key added successfully" if ok else "Invalid Gemini API key format (must start with AIza)"
@@ -2781,9 +2835,15 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 return
 
             if clean_path == "/api/model-router/keys/delete":
+                if not self._folder_policy_panel_authorized(require_origin=True):
+                    self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Provider keys can only be managed from the local panel session."})
+                    return
                 from modules.core.model_router import ModelRouter
                 del_key = str(body.get("key", "")).strip()
                 ok = ModelRouter.get_instance().delete_key(del_key)
+                if ok:
+                    from config import get_api_keys
+                    client_pool.reload_keys(get_api_keys())
                 self._respond(HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST, {
                     "ok": ok,
                     "message": "Key deleted from pool" if ok else "Key not found"

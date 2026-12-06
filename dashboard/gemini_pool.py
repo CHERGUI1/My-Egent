@@ -42,31 +42,34 @@ class ClientPool:
 
         self.cooldown_until = [0.0 for _ in api_keys]
 
+    def reload_keys(self, api_keys: list[str]) -> None:
+        """Replace the active credentials and reset per-key transient state."""
+        with self.lock:
+            self.keys = list(api_keys)
+            self.clients = [None for _ in self.keys]
+            self.failures = [0 for _ in self.keys]
+            self.cooldown_until = [0.0 for _ in self.keys]
+            self.current_idx = 0
 
 
     def _client_at(self, idx: int) -> genai.Client:
 
-        client = self.clients[idx]
-
-        if client is not None:
-
-            return client
-
-        created = genai.Client(api_key=self.keys[idx], http_options=types.HttpOptions(timeout=120_000))
-
         with self.lock:
-
+            if idx >= len(self.keys):
+                raise ValueError("Gemini key pool changed while selecting a client.")
             if self.clients[idx] is None:
-
-                self.clients[idx] = created
-
+                self.clients[idx] = genai.Client(
+                    api_key=self.keys[idx],
+                    http_options=types.HttpOptions(timeout=120_000),
+                )
             return self.clients[idx]  # type: ignore[return-value]
 
 
     def get_client(self) -> tuple[genai.Client, int]:
 
         with self.lock:
-
+            if not self.clients:
+                raise ValueError("No Gemini API keys configured.")
             now = time.monotonic()
 
             idx = next((
@@ -84,7 +87,8 @@ class ClientPool:
     def mark_success(self, idx: int) -> None:
 
         with self.lock:
-
+            if idx >= len(self.failures):
+                return
             self.failures[idx] = 0
 
             self.cooldown_until[idx] = 0.0
@@ -116,7 +120,8 @@ class ClientPool:
     def rotate_on_error(self, failed_idx: int) -> genai.Client:
 
         with self.lock:
-
+            if failed_idx >= len(self.failures):
+                raise ValueError("Gemini key pool changed while handling a failed request.")
             self.failures[failed_idx] += 1
 
             self.cooldown_until[failed_idx] = time.monotonic() + min(300.0, 15.0 * (2 ** min(self.failures[failed_idx] - 1, 4)))

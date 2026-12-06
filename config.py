@@ -34,21 +34,37 @@ def get_secret(name: str) -> str:
 
 def get_api_keys() -> list[str]:
     """Return unique, supported Gemini keys without exposing their values."""
-    raw = get_secret("GEMINI_API_KEYS") or get_secret("GEMINI_API_KEY")
+    raw = get_secret("GEMINI_API_KEYS")
+    if raw == "__EMPTY_POOL__":
+        return []
+    raw = raw or get_secret("GEMINI_API_KEY")
+    if raw == "__EMPTY_POOL__":
+        return []
     candidates = [
         key.strip()
         for key in re.split(r"[,;\n]+", raw)
         if key.strip() and key.strip() != "replace_me"
     ]
-    valid = [key for key in candidates if key.startswith(("AIza", "AQ."))]
+    valid = [
+        key for key in candidates
+        if key.startswith(("AIza", "AQ.")) and len(key) >= 16 and not any(ch.isspace() for ch in key)
+    ]
     return list(dict.fromkeys(valid))
 
 
 def get_openrouter_api_keys() -> list[str]:
     """Return unique OpenRouter keys, keeping them separate from Gemini keys."""
-    raw = get_secret("OPENROUTER_API_KEYS") or get_secret("OPENROUTER_API_KEY")
+    raw = get_secret("OPENROUTER_API_KEYS")
+    if raw == "__EMPTY_POOL__":
+        return []
+    raw = raw or get_secret("OPENROUTER_API_KEY")
+    if raw == "__EMPTY_POOL__":
+        return []
     candidates = [key.strip() for key in re.split(r"[,;\n]+", raw) if key.strip()]
-    return list(dict.fromkeys(key for key in candidates if key.startswith("sk-or-")))
+    return list(dict.fromkeys(
+        key for key in candidates
+        if key.startswith("sk-or-") and len(key) >= 16 and not any(ch.isspace() for ch in key)
+    ))
 
 
 def _model_list(value: str) -> tuple[str, ...]:

@@ -35,6 +35,16 @@ def set_secret(name: str, value: str) -> bool:
         return False
 
 
+def is_writable() -> bool:
+    """Return whether an OS-backed Credential Manager backend is available."""
+    if keyring is None:
+        return False
+    try:
+        return keyring.get_keyring().priority > 0
+    except Exception:
+        return False
+
+
 def migrate_from_environment() -> dict[str, bool]:
     """Copy supported secrets to Credential Manager without printing them."""
     result: dict[str, bool] = {}
