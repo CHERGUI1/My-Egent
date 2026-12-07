@@ -117,6 +117,22 @@ def _is_transient_model_overload(exc: Exception) -> bool:
     return any(term in msg for term in ("404", "503", "504", "not_found", "unavailable", "high demand", "overloaded", "deadline_exceeded", "deadline expired", "timed out"))
 
 
+def _is_read_only_tool(name: str) -> bool:
+    if name in SAFE_READ_ONLY_TOOLS:
+        return True
+    if name.startswith("mcp_"):
+        from mcp_bridge import MCPBridge
+
+        if MCPBridge.requires_confirmation(name):
+            return False
+        read_suffixes = (
+            "read_graph", "search_nodes", "open_nodes", "fetch",
+            "resolve-library-id", "get-library-docs",
+        )
+        return any(name.endswith("_" + suffix.replace("-", "_")) for suffix in read_suffixes)
+    return False
+
+
 @dataclass(frozen=True)
 class Route:
     provider: str
@@ -328,6 +344,13 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
     all_declarations = [
         item for item in all_declarations
         if item.get("name") not in {"delegate_task", "confirm_action", "remember_fact", "recall_memory", "list_memories", "delete_memory"}
+        and not str(item.get("name", "")).startswith("mcp_")
+    ]
+    mcp_declarations = [
+        item
+        for group in TOOL_DECLARATIONS
+        for item in group.get("function_declarations", [])
+        if str(item.get("name", "")).startswith("mcp_")
     ]
 
     value = task.casefold()
@@ -381,6 +404,15 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
         )})
     if any(word in value for word in ("script", "video script", "content", "سكربت", "سيناريو", "محتوى", "فيديو")):
         groups.append({"generate_video_script", "list_saved_scripts", "save_research_report"})
+    if any(term in value for term in ("knowledge graph", "knowledge-graph", "project relationship", "entity relationship", "graph memory")):
+        groups.append({str(item["name"]) for item in mcp_declarations if str(item["name"]).startswith("mcp_memory_")})
+    if any(term in value for term in ("documentation", "docs", "api reference", "library", "مكتبة", "توثيق")):
+        groups.append({str(item["name"]) for item in mcp_declarations if str(item["name"]).startswith("mcp_context7_")})
+    if any(term in value for term in ("mcp browser", "playwright mcp", "mcp fetch")):
+        groups.append({
+            str(item["name"]) for item in mcp_declarations
+            if str(item["name"]).startswith(("mcp_playwright_", "mcp_fetch_"))
+        })
     if any(word in value for word in (
         "open app", "launch", "volume", "fullscreen", "full screen", "notepad", "notebook", "notes app", "text editor",
         "write in", "type in", "type into", "type text", "keyboard", "desktop",
@@ -456,8 +488,9 @@ def _openrouter_tools(
     declarations: list[dict[str, Any]],
     *,
     allow_emergency_tools: bool = False,
+    allow_all_selected_tools: bool = False,
 ) -> list[dict[str, Any]]:
-    from modules.core.routing_manager import OPENROUTER_ROUTINE_TOOLS
+    from modules.core.routing_manager import OPENROUTER_ROUTINE_TOOLS, _PRIVATE_TOOLS
 
     def normalize_schema(value: Any) -> Any:
         if isinstance(value, list):
@@ -478,7 +511,12 @@ def _openrouter_tools(
         if (
             declaration.get("name") not in OPENROUTER_EMERGENCY_EXCLUDED_TOOLS
             if allow_emergency_tools
-            else declaration.get("name") in OPENROUTER_ROUTINE_TOOLS
+            else declaration.get("name") not in _PRIVATE_TOOLS
+            and not str(declaration.get("name", "")).startswith("mcp_memory_")
+            and (
+                allow_all_selected_tools
+                or declaration.get("name") in OPENROUTER_ROUTINE_TOOLS
+            )
         )
     ]
 
@@ -514,6 +552,7 @@ RULES:
 - For a task that changes multiple files, or creates a folder and then moves/copies files into it, call manage_file_batch once with the complete ordered operation list and exact paths. Include every delete explicitly. The tool preflights the entire list and, if access is missing, asks for one approval before doing any operation. Do not split a requested batch into repeated manage_file calls or claim success unless every item is verified. Relay the batch tool's `message` exactly as written, including its success/total counts and failed-item list; never shorten it to "done" or "تم".
 - For a single-file mutation, use manage_file with an exact source and destination. For user-file reads, listing, and searches, use read_text_file, list_files, or search_files directly. Never use generated code or another tool path for user-file operations.
 - For `.pdf` files, use `read_pdf_document`: start with `overview` or `search` on long PDFs, then read the exact relevant 1–5 pages with `pages`; never use `read_text_file` for PDFs.
+- When active `mcp_memory_*` Knowledge Graph tools are available, use `search_nodes` and `open_nodes` to retrieve relevant project/course relationships, and use `create_entities`, `create_relations`, or `add_observations` to record useful new facts when requested or clearly relevant.
 - For Windows desktop tasks, inspect the current foreground app first. If the requested app is already open but is not foreground, use `find_open_desktop_windows` with its app name, then `activate_open_desktop_window` with the exact returned handle. Reuse existing windows; never launch a second Notepad/browser/app for a request to read or continue in an existing window. Use `universal_input` to click, press keys (such as enter), or type text directly into the active window. You can type text with newlines (e.g. action='type', text='\ndone' or text='\nتم') or press enter and then type. If text or state must be read, use `text_content` or `inspect_desktop_controls` when available, or `analyze_screen` if visual verification is needed. Use browser_control for browser pages because it returns page state after acting.
 - When the user or an open note/window asks you to write or type text into an open window (e.g. 'اكتب في سطر جديد تم' or 'write in a new line done'): read the content first (using `analyze_screen` or `text_content`), then execute `universal_input(action='type', text='\nتم')` (or the requested text with a leading newline) directly into the active window. Once `universal_input` succeeds, the action is complete—do not loop or freeze waiting for accessibility checks.
 - For disk file operations, use `manage_file` for changes, `read_text_file` for reading, and `list_files` or `search_files` for discovery. Use GUI/keyboard simulation (`universal_input`) specifically for interacting with already open foreground applications or games.
@@ -705,7 +744,7 @@ def _run_gemini(
             _progress(f"{route.provider} / {route.model}: executing {name.replace('_', ' ')}")
             last_result = _execute_local_tool(name, arguments, allowed, task)
             executed += 1
-            if name not in SAFE_READ_ONLY_TOOLS:
+            if not _is_read_only_tool(name):
                 has_mutated_state = True
                 if mutation_state is not None:
                     mutation_state[:] = [True]
@@ -743,16 +782,25 @@ def _run_gemini(
     return _step_limit_result(step_results, executed, successful_mutation)
 
 
-def _run_openrouter(
+def _run_openai_compatible(
     route: Route,
     task: str,
     context: str,
     declarations: list[dict[str, Any]],
     allowed: set[str],
     *,
+    endpoint_url: str,
+    provider_name: str,
+    headers: dict[str, str],
+    allow_all_selected_tools: bool = False,
     allow_emergency_tools: bool = False,
+    timeout_s: float,
 ) -> dict[str, Any]:
-    tools = _openrouter_tools(declarations, allow_emergency_tools=allow_emergency_tools)
+    tools = _openrouter_tools(
+        declarations,
+        allow_emergency_tools=allow_emergency_tools,
+        allow_all_selected_tools=allow_all_selected_tools,
+    )
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": _system_prompt(task, context, allowed)},
         {"role": "user", "content": task},
@@ -772,8 +820,8 @@ def _run_openrouter(
     for step in range(MAX_TOOL_STEPS + 1):
         try:
             response = httpx.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers={"Authorization": f"Bearer {route.key}", "Content-Type": "application/json", "X-Title": "JARVIS Task Router"},
+                endpoint_url,
+                headers=headers,
                 json={
                     "model": route.model,
                     "messages": messages,
@@ -782,20 +830,20 @@ def _run_openrouter(
                     "parallel_tool_calls": False,
                     "max_tokens": 1_400,
                 },
-                timeout=45.0,
+                timeout=timeout_s,
             )
         except Exception as exc:
             rate_limited = _is_rate_limit(exc)
             try:
                 from api_usage_tracker import record_api_call
-                record_api_call("OpenRouter", route.model, success=False, is_rate_limit=rate_limited, error=str(exc))
+                record_api_call(provider_name, route.model, success=False, is_rate_limit=rate_limited, error=str(exc))
             except Exception:
                 pass
             if executed and has_mutated_state:
                 return {
                     "ok": False,
                     "partial": True,
-                    "error": f"OpenRouter failed after {executed} tool step(s) with mutating action(s). No other provider was started to avoid repeating actions. {type(exc).__name__}: {str(exc)[:300]}",
+                    "error": f"{provider_name} failed after {executed} tool step(s) with mutating action(s). No other provider was started to avoid repeating actions. {type(exc).__name__}: {str(exc)[:300]}",
                     "steps": executed,
                 }
             raise
@@ -803,22 +851,22 @@ def _run_openrouter(
             rate_limited = response.status_code == 429 or "rate" in response.text.lower()
             try:
                 from api_usage_tracker import record_api_call
-                record_api_call("OpenRouter", route.model, success=False, is_rate_limit=rate_limited, error=response.text[:200])
+                record_api_call(provider_name, route.model, success=False, is_rate_limit=rate_limited, error=response.text[:200])
             except Exception:
                 pass
             if executed and has_mutated_state:
                 return {
                     "ok": False,
                     "partial": True,
-                    "error": f"OpenRouter failed with HTTP {response.status_code} after {executed} tool step(s) with mutating action(s); no other provider was started to avoid repeating actions.",
+                    "error": f"{provider_name} failed with HTTP {response.status_code} after {executed} tool step(s) with mutating action(s); no other provider was started to avoid repeating actions.",
                     "steps": executed,
                 }
-            err = RuntimeError(f"OpenRouter returned HTTP {response.status_code}: {response.text[:400]}")
+            err = RuntimeError(f"{provider_name} returned HTTP {response.status_code}: {response.text[:400]}")
             setattr(err, "status_code", response.status_code)
             raise err
         try:
             from api_usage_tracker import record_api_call
-            record_api_call("OpenRouter", route.model, success=True)
+            record_api_call(provider_name, route.model, success=True)
         except Exception:
             pass
         choice = (response.json().get("choices") or [{}])[0]
@@ -888,7 +936,7 @@ def _run_openrouter(
             _progress(f"{route.provider} / {route.model}: executing {name.replace('_', ' ')}")
             last_result = _execute_local_tool(name, arguments, allowed, task)
             executed += 1
-            if name not in SAFE_READ_ONLY_TOOLS:
+            if not _is_read_only_tool(name):
                 has_mutated_state = True
                 if last_result.get("ok") and not last_result.get("confirmation_required") and not last_result.get("awaiting_approval"):
                     successful_mutation = True
@@ -923,6 +971,57 @@ def _run_openrouter(
         else:
             return {"ok": False, "partial": True, "verification_required": True, "steps": executed, "error": f"The {pending_desktop_verification.replace('_', ' ')} input was sent, but the task limit was reached before a fresh desktop observation verified its effect."}
     return _step_limit_result(step_results, executed, successful_mutation)
+
+
+def _run_openrouter(
+    route: Route,
+    task: str,
+    context: str,
+    declarations: list[dict[str, Any]],
+    allowed: set[str],
+    *,
+    allow_emergency_tools: bool = False,
+) -> dict[str, Any]:
+    return _run_openai_compatible(
+        route,
+        task,
+        context if allow_emergency_tools else "",
+        declarations,
+        allowed,
+        endpoint_url="https://openrouter.ai/api/v1/chat/completions",
+        provider_name="OpenRouter",
+        headers={
+            "Authorization": f"Bearer {route.key}",
+            "Content-Type": "application/json",
+            "X-Title": "JARVIS Task Router",
+        },
+        allow_emergency_tools=allow_emergency_tools,
+        timeout_s=45.0,
+    )
+
+
+def _run_groq(
+    route: Route,
+    task: str,
+    context: str,
+    declarations: list[dict[str, Any]],
+    allowed: set[str],
+) -> dict[str, Any]:
+    return _run_openai_compatible(
+        route,
+        task,
+        "",
+        declarations,
+        allowed,
+        endpoint_url="https://api.groq.com/openai/v1/chat/completions",
+        provider_name="Groq",
+        headers={
+            "Authorization": f"Bearer {route.key}",
+            "Content-Type": "application/json",
+        },
+        allow_all_selected_tools=True,
+        timeout_s=15.0,
+    )
 
 
 def run_task(task: str, *, allow_approved_openrouter: bool = False) -> dict[str, Any]:
@@ -979,7 +1078,7 @@ def run_task(task: str, *, allow_approved_openrouter: bool = False) -> dict[str,
                 },
             )
         set_active_model("Router", "unavailable", "task planner", "failed")
-        return {"ok": False, "error": "No task model is available. Configure Gemini keys or an OpenRouter key in Settings."}
+        return {"ok": False, "error": "No task model is available. Configure a Gemini, Groq, or OpenRouter key in Settings."}
 
     context = recent_context(limit=12)
     route_errors: list[str] = []
@@ -1014,6 +1113,8 @@ def run_task(task: str, *, allow_approved_openrouter: bool = False) -> dict[str,
                     or_decls = [d for d in declarations if d.get("name") in OPENROUTER_ROUTINE_TOOLS]
                     or_allowed = allowed & OPENROUTER_ROUTINE_TOOLS
                     result = _run_openrouter(route, request, context, or_decls, or_allowed)
+            elif route.provider == "Groq":
+                result = _run_groq(route, request, context, declarations, allowed)
             else:
                 fallback_candidates = [
                     candidate for candidate in routes[index + 1:]

@@ -1072,6 +1072,19 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 self._respond(HTTPStatus.OK, list_key_pool_status())
                 return
 
+            if clean_path == "/api/mcp":
+                if not self._folder_policy_panel_authorized(require_origin=False):
+                    self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "MCP configuration is available only in the local panel session."})
+                    return
+                from mcp_bridge import get_global_status
+                try:
+                    result = get_global_status()
+                except (OSError, RuntimeError, ValueError) as exc:
+                    self._respond(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                    return
+                self._respond(HTTPStatus.OK, result)
+                return
+
             if clean_path == "/api/folder-policy/requests":
                 if not self._folder_policy_panel_authorized(require_origin=False):
                     self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Folder requests are available only in the local panel session."})
@@ -1599,14 +1612,20 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 return
 
             # ── Model Router & Key Pool GET Endpoints ──
-            if clean_path == "/api/provider-keys/status" and self._authorized():
-                from config import get_openrouter_api_keys, get_secret
+            if clean_path == "/api/provider-keys/status":
+                if not self._folder_policy_panel_authorized(require_origin=False):
+                    self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Provider key status is available only in the local panel session."})
+                    return
+                from config import get_openrouter_api_keys
                 self._respond(HTTPStatus.OK, {"ok": True, "providers": {
                     "openrouter": bool(get_openrouter_api_keys()),
                 }})
                 return
 
-            if clean_path == "/api/model-router/status" and self._authorized():
+            if clean_path == "/api/model-router/status":
+                if not self._folder_policy_panel_authorized(require_origin=False):
+                    self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Provider key status is available only in the local panel session."})
+                    return
                 from modules.core.model_router import ModelRouter, DEFAULT_MODELS
                 router = ModelRouter.get_instance()
                 keys = router.get_keys_status()
@@ -1742,7 +1761,39 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 self._respond(HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST, result)
                 return
 
-            if clean_path in {"/api/key-pool/add", "/api/key-pool/remove", "/api/key-pool/test"}:
+            if clean_path in {
+                "/api/key-pool/add", "/api/key-pool/remove", "/api/key-pool/test",
+                "/api/mcp/preset", "/api/mcp/server/add", "/api/mcp/server/remove", "/api/mcp/reload",
+            }:
+                if clean_path.startswith("/api/mcp/"):
+                    if not self._folder_policy_panel_authorized(require_origin=True):
+                        self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "MCP configuration can only be changed from the local panel session."})
+                        return
+                    body = self._body()
+                    if body is None:
+                        return
+                    try:
+                        import mcp_bridge
+                        if clean_path == "/api/mcp/preset":
+                            result = mcp_bridge.set_preset_enabled(
+                                str(body.get("name", "")),
+                                bool(body.get("enabled")),
+                            )
+                        elif clean_path == "/api/mcp/server/add":
+                            result = mcp_bridge.save_custom_servers(
+                                body.get("config", body),
+                                single_name=str(body.get("name", "")),
+                            )
+                        elif clean_path == "/api/mcp/server/remove":
+                            result = mcp_bridge.remove_server(str(body.get("name", "")))
+                        else:
+                            result = {"ok": True}
+                        if result.get("ok"):
+                            result["reload"] = mcp_bridge.reload_global_bridge()
+                    except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+                        result = {"ok": False, "error": str(exc)}
+                    self._respond(HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST, result)
+                    return
                 if not self._folder_policy_panel_authorized(require_origin=True):
                     self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "API key pools can only be changed from the local panel session."})
                     return
@@ -2976,6 +3027,9 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 return
 
             if clean_path == "/api/model-router/test":
+                if not self._folder_policy_panel_authorized(require_origin=True):
+                    self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Provider tests are available only in the local panel session."})
+                    return
                 from modules.core.model_router import ModelRouter, TaskCategory
                 try:
                     out = ModelRouter.get_instance().generate_text("Reply with 'OK'", task=TaskCategory.FAST)

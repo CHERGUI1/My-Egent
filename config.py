@@ -67,6 +67,21 @@ def get_openrouter_api_keys() -> list[str]:
     ))
 
 
+def get_groq_api_keys() -> list[str]:
+    """Return unique Groq keys, keeping them separate from other providers."""
+    raw = get_secret("GROQ_API_KEYS")
+    if raw == "__EMPTY_POOL__":
+        return []
+    raw = raw or get_secret("GROQ_API_KEY")
+    if raw == "__EMPTY_POOL__":
+        return []
+    candidates = [key.strip() for key in re.split(r"[,;\n]+", raw) if key.strip()]
+    return list(dict.fromkeys(
+        key for key in candidates
+        if key.startswith("gsk_") and len(key) >= 16 and not any(ch.isspace() for ch in key)
+    ))
+
+
 def _model_list(value: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(item.strip() for item in value.split(",") if item.strip()))
 
@@ -99,6 +114,7 @@ MODEL_ROLE_TASK_FALLBACKS = _model_list(
 )
 TASK_PROVIDER_ORDER = _model_list(get_setting("JARVIS_TASK_PROVIDER_ORDER", "auto"))
 OPENROUTER_TASK_MODELS = _model_list(get_setting("OPENROUTER_TASK_MODELS", ""))
+GROQ_TASK_MODELS = _model_list(get_setting("GROQ_TASK_MODELS", ""))
 
 PHONE_MODEL = get_setting("JARVIS_PHONE_MODEL", MODEL_ROLE_FAST_TOOLS)
 PHONE_TOKEN = get_secret("JARVIS_PHONE_TOKEN") or "jarvis_local_token_8765"

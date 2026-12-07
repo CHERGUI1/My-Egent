@@ -2566,6 +2566,32 @@ VOICE_TOOL_DECLARATIONS = [{
         if declaration.get("name") in _VOICE_TOOL_NAMES
     ]
 }]
+_ACTIVE_MCP_BRIDGE: Any = None
+_ACTIVE_MCP_LOOP: Any = None
+
+
+def set_active_mcp_bridge(bridge: Any, loop: Any = None) -> None:
+    """Expose active MCP declarations to voice and delegated task planners."""
+    global _ACTIVE_MCP_BRIDGE, _ACTIVE_MCP_LOOP
+    _ACTIVE_MCP_BRIDGE = bridge
+    _ACTIVE_MCP_LOOP = loop
+    mcp_groups = bridge.declarations() if bridge is not None else []
+    TOOL_DECLARATIONS[:] = [
+        group for group in TOOL_DECLARATIONS
+        if not any(
+            str(declaration.get("name", "")).startswith("mcp_")
+            for declaration in group.get("function_declarations", [])
+        )
+    ]
+    TOOL_DECLARATIONS.extend(mcp_groups)
+    voice_declarations = [
+        declaration
+        for group in TOOL_DECLARATIONS
+        for declaration in group.get("function_declarations", [])
+        if declaration.get("name") in _VOICE_TOOL_NAMES
+        or str(declaration.get("name", "")).startswith("mcp_")
+    ]
+    VOICE_TOOL_DECLARATIONS[:] = [{"function_declarations": voice_declarations}]
 
 
 def prepare_autonomous_task(instruction: str, code: str, tag: str = "") -> dict[str, Any]:
@@ -3565,7 +3591,46 @@ def _handle_render_athar_video(arguments: dict) -> dict:
         return {"ok": False, "error": str(e)}
 
 
+def _confirm_action_with_mcp(token: str) -> dict[str, Any]:
+    if (
+        _ACTIVE_MCP_BRIDGE is not None
+        and _ACTIVE_MCP_LOOP is not None
+        and _ACTIVE_MCP_BRIDGE.has_pending_confirmation(token)
+    ):
+        import asyncio
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            future = asyncio.run_coroutine_threadsafe(
+                _ACTIVE_MCP_BRIDGE.confirm(token),
+                _ACTIVE_MCP_LOOP,
+            )
+            return future.result(timeout=60.0)
+        return {"ok": False, "error": "MCP confirmations must be dispatched from a worker thread."}
+    return _confirm_pending_action(token)
+
+
 def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = False) -> dict[str, Any]:
+
+    if name.startswith("mcp_"):
+        if _ACTIVE_MCP_BRIDGE is None:
+            return {"ok": False, "error": "No MCP server is currently active."}
+        if _ACTIVE_MCP_BRIDGE.requires_confirmation(name) and not _confirmed:
+            return _ACTIVE_MCP_BRIDGE.prepare_confirmation(name, arguments)
+        if _ACTIVE_MCP_LOOP is None:
+            return {"ok": False, "error": "The MCP event loop is not available."}
+        import asyncio
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            return {"ok": False, "error": "MCP tools must be dispatched from a worker thread, not the event-loop thread."}
+        future = asyncio.run_coroutine_threadsafe(
+            _ACTIVE_MCP_BRIDGE.call(name, arguments),
+            _ACTIVE_MCP_LOOP,
+        )
+        return future.result(timeout=60.0)
 
     if os.getenv("JARVIS_PERMISSION_PROFILE", "normal").strip().lower() == "high_security" and name in _READ_ONLY_BLOCKED_TOOLS:
 
@@ -4283,7 +4348,7 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
         "search_project_code": lambda: __import__("modules.workspace.project_assistant", fromlist=["search_project_code"]).search_project_code(
             str(arguments.get("query", "")),
         ),
-        "confirm_action": lambda: _confirm_pending_action(str(arguments.get("confirmation_token", ""))),
+        "confirm_action": lambda: _confirm_action_with_mcp(str(arguments.get("confirmation_token", ""))),
         "delegate_task": lambda: __import__("modules.core.task_orchestrator", fromlist=["run_task"]).run_task(str(arguments.get("task", ""))),
         "remember_fact": lambda: remember_fact(str(arguments.get("key", "")), arguments.get("value", ""), str(arguments.get("kind", "fact")), int(arguments.get("importance", 60))),
         "learn_correction": lambda: __import__("context_store").learn_correction(

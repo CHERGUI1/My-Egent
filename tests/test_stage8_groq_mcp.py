@@ -1,0 +1,214 @@
+from __future__ import annotations
+
+import json
+import http.client
+import threading
+from types import SimpleNamespace
+from http.server import ThreadingHTTPServer
+
+import pytest
+
+import config
+import mcp_bridge
+import modules.core.key_pool_manager as key_pool
+import modules.core.routing_manager as routing
+import modules.core.task_orchestrator as orchestrator
+
+
+def test_groq_key_pool_sentinel_and_validation(monkeypatch):
+    secrets = {
+        "GROQ_API_KEYS": "__EMPTY_POOL__",
+        "GROQ_API_KEY": "gsk_1234567890123456",
+    }
+    monkeypatch.setattr(config, "get_secret", lambda name: secrets.get(name, ""))
+    assert config.get_groq_api_keys() == []
+
+    secrets["GROQ_API_KEYS"] = "gsk_1234567890123456,invalid,gsk_abcdefghijklmnop"
+    assert config.get_groq_api_keys() == ["gsk_1234567890123456", "gsk_abcdefghijklmnop"]
+
+
+def test_groq_model_discovery_filters_and_prioritizes(monkeypatch, tmp_path):
+    monkeypatch.setattr(key_pool, "_GROQ_MODEL_CACHE", tmp_path / "groq_models_cache.json")
+    monkeypatch.setattr(
+        key_pool.httpx,
+        "get",
+        lambda *args, **kwargs: SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "data": [
+                    {"id": "whisper-large-v3"},
+                    {"id": "llama-3.1-8b-instant"},
+                    {"id": "llama-4-scout"},
+                    {"id": "qwen/qwen3-32b"},
+                    {"id": "guard-llama"},
+                ]
+            },
+        ),
+    )
+    models = key_pool.discover_groq_models("gsk_fake_key_123456", force_refresh=True)
+    assert models == ["qwen/qwen3-32b", "llama-4-scout", "llama-3.1-8b-instant"]
+    assert json.loads((tmp_path / "groq_models_cache.json").read_text())["models"] == models
+
+
+def test_groq_key_test_records_quota_and_returns_discovered_models(monkeypatch):
+    class Quota:
+        success = None
+
+        def record_success(self, provider, model, key_index):
+            self.success = (provider, model, key_index)
+
+        def record_failure(self, *args, **kwargs):
+            raise AssertionError("A successful Groq probe must not record a failure.")
+
+    raw_key = "gsk_fake_key_123456"
+    quota = Quota()
+    monkeypatch.setattr(key_pool, "get_groq_api_keys", lambda: [raw_key])
+    monkeypatch.setattr(key_pool, "_get_quota_manager", lambda: quota)
+    monkeypatch.setattr(key_pool, "discover_groq_models", lambda *_args, **_kwargs: ["qwen/qwen3-32b"])
+    monkeypatch.setattr(
+        key_pool.httpx,
+        "post",
+        lambda *args, **kwargs: SimpleNamespace(raise_for_status=lambda: None),
+    )
+    result = key_pool.test_provider_key("groq", key_pool.key_id_for(raw_key))
+    assert result["ok"] and result["discovered_models"] == ["qwen/qwen3-32b"]
+    assert quota.success == ("Groq", "qwen/qwen3-32b", 0)
+
+
+def test_groq_is_first_for_auto_but_private_routes_are_gemini_only(monkeypatch, tmp_path):
+    monkeypatch.setattr(routing, "TASK_PROVIDER_ORDER", ("auto",))
+    monkeypatch.setattr(key_pool, "_GROQ_MODEL_CACHE", tmp_path / "no-cache.json")
+    quota = routing.QuotaManager(state_file=tmp_path / "quota.json")
+    public = routing.classify_task("Write a Python algorithm to sort records.")
+    routes = quota.plan_routes(
+        public,
+        gemini_keys=["AIzaFakeGeminiKey"],
+        openrouter_keys=["sk-or-fake"],
+        groq_keys=["gsk_fake_groq_key"],
+    )
+    assert routes[0].provider == "Groq"
+
+    private = routing.classify_task("Read my local file", selected_tools={"read_text_file"})
+    assert private.privacy_sensitive
+    assert private.allow_groq is False
+    private_routes = quota.plan_routes(
+        private,
+        gemini_keys=["AIzaFakeGeminiKey"],
+        openrouter_keys=["sk-or-fake"],
+        groq_keys=["gsk_fake_groq_key"],
+    )
+    assert {route.provider for route in private_routes} == {"Gemini"}
+
+
+def test_groq_runner_uses_shared_openai_compatible_path(monkeypatch):
+    payloads = []
+
+    def fake_post(url, *, headers, json, timeout):
+        payloads.append((url, headers, json, timeout))
+        return SimpleNamespace(
+            status_code=200,
+            text="",
+            json=lambda: {"choices": [{"message": {"content": "Ready."}}]},
+        )
+
+    monkeypatch.setattr(orchestrator.httpx, "post", fake_post)
+    route = orchestrator.Route("Groq", "qwen/qwen3-32b", "gsk_fake", 0)
+    result = orchestrator._run_groq(
+        route,
+        "Summarize public API documentation.",
+        "private local context that must not be sent",
+        [{"name": "mcp_context7_get-library-docs", "parameters": {"type": "OBJECT", "properties": {}}}],
+        {"mcp_context7_get-library-docs"},
+    )
+    assert len(payloads) == 1
+    url, headers, body, timeout = payloads[0]
+    assert url == "https://api.groq.com/openai/v1/chat/completions"
+    assert headers["Authorization"] == "Bearer gsk_fake"
+    assert body["tools"][0]["function"]["name"] == "mcp_context7_get-library-docs"
+    assert "private local context" not in body["messages"][0]["content"]
+    assert timeout == 15.0
+    assert isinstance(result, dict)
+
+
+def test_mcp_server_validation_status_and_confirmation(monkeypatch, tmp_path):
+    monkeypatch.setattr(mcp_bridge, "MCP_SERVERS_FILE", tmp_path / "mcp_servers.json")
+    monkeypatch.setenv("JARVIS_MCP_SERVERS", "")
+    assert mcp_bridge.set_preset_enabled("memory", True)["ok"]
+    status = mcp_bridge.MCPBridge().get_status()
+    assert status["servers"][0]["name"] == "memory"
+    assert "env" not in status["servers"][0]
+
+    parsed = mcp_bridge.parse_mcp_server_payload(
+        {"command": "python", "args": ["-m", "example_mcp"], "env": {}},
+        single_name="custom",
+    )
+    assert parsed["custom"]["command"] == "python"
+    with pytest.raises(ValueError, match="launcher"):
+        mcp_bridge.parse_mcp_server_payload(
+            {"mcpServers": {"unsafe": {"command": "powershell", "args": [], "env": {}}}}
+        )
+
+    assert not mcp_bridge.MCPBridge.requires_confirmation("mcp_memory_create_entities")
+    assert not mcp_bridge.MCPBridge.requires_confirmation("mcp_context7_get-library-docs")
+    assert mcp_bridge.MCPBridge.requires_confirmation("mcp_playwright_browser_click")
+    assert mcp_bridge.MCPBridge.requires_confirmation("mcp_custom_write_file")
+
+
+def test_mcp_panel_routes_require_local_session_and_support_preset_toggle(monkeypatch, tmp_path):
+    import approval_endpoint
+    from dashboard.routes import make_handler
+
+    monkeypatch.setattr(mcp_bridge, "MCP_SERVERS_FILE", tmp_path / "mcp_servers.json")
+    monkeypatch.setattr(mcp_bridge, "MCP_STATUS_FILE", tmp_path / "mcp_status.json")
+    monkeypatch.setattr(mcp_bridge, "_GLOBAL_BRIDGE", None)
+    monkeypatch.setattr(mcp_bridge, "_GLOBAL_LOOP", None)
+    monkeypatch.setattr(approval_endpoint, "get_session_token", lambda: "panel-session")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler("unused", None, "", None))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        for path in ("/api/mcp", "/api/provider-keys/status", "/api/model-router/status"):
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+            connection.request("GET", path)
+            response = connection.getresponse()
+            assert response.status == 403
+            response.read()
+            connection.close()
+
+        payload = json.dumps({"name": "memory", "enabled": True})
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+        connection.request(
+            "POST",
+            "/api/mcp/preset",
+            body=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Origin": f"http://127.0.0.1:{server.server_port}",
+            },
+        )
+        response = connection.getresponse()
+        assert response.status == 403
+        response.read()
+        connection.close()
+
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+        connection.request(
+            "POST",
+            "/api/mcp/preset",
+            body=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Origin": f"http://127.0.0.1:{server.server_port}",
+                "X-Jarvis-Session-Token": "panel-session",
+            },
+        )
+        response = connection.getresponse()
+        result = json.loads(response.read())
+        assert response.status == 200
+        assert result["ok"] and result["reload"]["scheduled"]
+        connection.close()
+        assert mcp_bridge.get_global_status()["presets"][0]["enabled"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)

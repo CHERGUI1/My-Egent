@@ -17,9 +17,11 @@ from config import (
     MODEL_ROLE_FAST_TOOLS_FALLBACKS,
     MODEL_ROLE_TASK,
     MODEL_ROLE_TASK_FALLBACKS,
+    GROQ_TASK_MODELS,
     OPENROUTER_TASK_MODELS,
     TASK_PROVIDER_ORDER,
     get_api_keys,
+    get_groq_api_keys,
     get_openrouter_api_keys,
 )
 
@@ -50,6 +52,7 @@ class TaskClassification:
     privacy_sensitive: bool
     allow_openrouter: bool
     reason: str
+    allow_groq: bool = True
 
 
 @dataclass(frozen=True)
@@ -109,6 +112,7 @@ _PRIVATE_TOOLS = {
     "edit_discord_channel", "create_discord_thread", "manage_discord_message", "create_discord_poll",
     "configure_discord_server", "delete_discord_channel", "create_discord_role", "assign_discord_role",
     "acknowledge_reminder", "save_commitment", "update_commitment", "get_companion_briefing",
+    "local_timer_reminder", "schedule_voice_reminder", "list_voice_reminders", "cancel_voice_reminder",
     "play_whatsapp_voice_note", "transcribe_whatsapp_voice_note", "stop_whatsapp_voice_note",
     "delete_whatsapp_voice_note", "send_whatsapp_voice_note", "manage_whatsapp_vip",
     "get_whatsapp_group_digest", "manage_whatsapp_watched_groups", "inspect_whatsapp_study_image",
@@ -151,9 +155,14 @@ def classify_task(
         "folder", "file", ".env", ".py", ".txt", ".xlsx", ".pdf", ".pptx", ".docx",
         "شاشة", "ملف", "مجلد", "واتساب", "ديسكورد", "التنزيلات", "سطح المكتب", "مشروع", "كود",
     )
-    privacy_sensitive = bool(tools & _PRIVATE_TOOLS) or any(cue in text for cue in private_cues)
+    privacy_sensitive = (
+        bool(tools & _PRIVATE_TOOLS)
+        or any(name.startswith("mcp_memory_") for name in tools)
+        or any(cue in text for cue in private_cues)
+    )
     allow_openrouter_private = os.getenv("JARVIS_ALLOW_OPENROUTER_PRIVATE", "0").strip() == "1"
     allow_openrouter = (not privacy_sensitive) or allow_openrouter_private
+    allow_groq = not privacy_sensitive
 
     if force_tier is not None:
         return TaskClassification(
@@ -161,6 +170,7 @@ def classify_task(
             privacy_sensitive=privacy_sensitive,
             allow_openrouter=allow_openrouter,
             reason=f"forced:{force_tier.value}",
+            allow_groq=allow_groq,
         )
 
     # 2. Code / Complex tier detection
@@ -179,6 +189,7 @@ def classify_task(
             privacy_sensitive=privacy_sensitive,
             allow_openrouter=allow_openrouter,
             reason="code_or_multistep",
+            allow_groq=allow_groq,
         )
 
     # 3. Explicit Routine tier: only when tools are strictly routine OR clear routine cues exist
@@ -188,6 +199,7 @@ def classify_task(
             privacy_sensitive=privacy_sensitive,
             allow_openrouter=allow_openrouter,
             reason="routine_tools",
+            allow_groq=allow_groq,
         )
 
     if not privacy_sensitive and any(cue in text for cue in _ROUTINE_CUES) and len(text.split()) <= 24:
@@ -196,6 +208,7 @@ def classify_task(
             privacy_sensitive=privacy_sensitive,
             allow_openrouter=allow_openrouter,
             reason="routine_cues",
+            allow_groq=allow_groq,
         )
 
     # 4. Default when uncertain: GENERAL on Gemini
@@ -204,6 +217,7 @@ def classify_task(
         privacy_sensitive=privacy_sensitive,
         allow_openrouter=allow_openrouter,
         reason="default_general",
+        allow_groq=allow_groq,
     )
 
 
@@ -399,6 +413,23 @@ class QuotaManager:
                 candidates = [MODEL_ROLE_FAST_TOOLS, *MODEL_ROLE_FAST_TOOLS_FALLBACKS]
             return list(dict.fromkeys(m for m in candidates if m))
 
+        if provider == "Groq":
+            from modules.core.key_pool_manager import get_cached_groq_models
+
+            if tier == TaskTier.ROUTINE:
+                defaults = ["llama-3.1-8b-instant", "llama-3.3-70b-versatile"]
+            else:
+                defaults = [
+                    "llama-3.3-70b-versatile",
+                    "qwen/qwen3-32b",
+                    "openai/gpt-oss-120b",
+                ]
+            return list(dict.fromkeys([
+                *GROQ_TASK_MODELS,
+                *get_cached_groq_models(),
+                *defaults,
+            ]))
+
         configured = [m for m in OPENROUTER_TASK_MODELS if m]
         if tier == TaskTier.CODE:
             defaults = [
@@ -425,30 +456,50 @@ class QuotaManager:
         purpose: str = "task",
         gemini_keys: list[str] | None = None,
         openrouter_keys: list[str] | None = None,
+        groq_keys: list[str] | None = None,
         max_routes_per_provider: int = 8,
     ) -> list[PlannedRoute]:
         """Build ordered list of healthy (provider, model, key) routes."""
         g_keys = get_api_keys() if gemini_keys is None else gemini_keys
         or_keys = get_openrouter_api_keys() if openrouter_keys is None else openrouter_keys
+        gr_keys = get_groq_api_keys() if groq_keys is None else groq_keys
 
-        # Default when uncertain (GENERAL) and CODE always start on Gemini.
-        # Only ROUTINE non-private tasks may prefer OpenRouter first if configured.
+        # Sensitive requests stay on Gemini; approved OpenRouter emergency
+        # routing is handled separately by plan_openrouter_emergency_routes.
         configured_order = [
-            p.casefold() for p in TASK_PROVIDER_ORDER if p.casefold() in {"gemini", "openrouter"}
+            p.casefold() for p in TASK_PROVIDER_ORDER
+            if p.casefold() in {"gemini", "openrouter", "groq"}
         ]
-        if classification.tier == TaskTier.ROUTINE and classification.allow_openrouter and configured_order:
-            providers = list(dict.fromkeys(configured_order))
+        configured_order = list(dict.fromkeys(configured_order))
+        if classification.privacy_sensitive:
+            providers = ["gemini"]
+        elif classification.tier == TaskTier.ROUTINE and classification.allow_openrouter and configured_order:
+            providers = configured_order
+        elif configured_order:
+            providers = ["gemini", "openrouter"]
         else:
             providers = ["gemini", "openrouter"]
 
         if not classification.allow_openrouter:
             providers = [p for p in providers if p != "openrouter"]
+        groq_allowed = classification.allow_groq and not classification.privacy_sensitive
+        if not groq_allowed:
+            providers = [p for p in providers if p != "groq"]
+        elif gr_keys:
+            raw_order = [str(p).casefold() for p in TASK_PROVIDER_ORDER]
+            auto_order = not raw_order or raw_order == ["auto"]
+            gemini_position = configured_order.index("gemini") if "gemini" in configured_order else len(configured_order)
+            groq_position = configured_order.index("groq") if "groq" in configured_order else len(configured_order)
+            if auto_order or groq_position < gemini_position:
+                providers = ["groq", *[provider for provider in providers if provider != "groq"]]
+            elif "groq" not in providers:
+                providers.append("groq")
 
         routes: list[PlannedRoute] = []
         now = time.time()
         for prov_lower in providers:
-            provider = "Gemini" if prov_lower == "gemini" else "OpenRouter"
-            keys = g_keys if provider == "Gemini" else or_keys
+            provider = {"gemini": "Gemini", "openrouter": "OpenRouter", "groq": "Groq"}[prov_lower]
+            keys = {"Gemini": g_keys, "OpenRouter": or_keys, "Groq": gr_keys}[provider]
             if not keys:
                 continue
             models = self._models_for_provider(provider, classification.tier)
