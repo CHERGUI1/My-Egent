@@ -112,7 +112,7 @@ _PRIVATE_TOOLS = {
     "play_whatsapp_voice_note", "transcribe_whatsapp_voice_note", "stop_whatsapp_voice_note",
     "delete_whatsapp_voice_note", "send_whatsapp_voice_note", "manage_whatsapp_vip",
     "get_whatsapp_group_digest", "manage_whatsapp_watched_groups", "inspect_whatsapp_study_image",
-    "remember_fact", "recall_memory", "list_memories", "delete_memory",
+    "remember_fact", "learn_correction", "recall_memory", "list_memories", "delete_memory",
 }
 
 _CODE_TOOLS = {
@@ -223,8 +223,8 @@ def classify_api_error(error_text: str, status_code: int | None = None) -> Error
             return ErrorKind.RATE_LIMIT_DAY
         return ErrorKind.RATE_LIMIT_MINUTE
 
-    if status_code in (404, 503) or any(
-        term in msg for term in ("404", "503", "not_found", "unavailable", "high demand", "overloaded")
+    if status_code in (404, 503, 504) or any(
+        term in msg for term in ("404", "503", "504", "not_found", "unavailable", "high demand", "overloaded", "deadline_exceeded", "deadline expired", "timed out")
     ):
         return ErrorKind.MODEL_UNAVAILABLE
 

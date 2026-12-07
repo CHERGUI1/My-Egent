@@ -282,7 +282,9 @@ Vocal Persona & Accent:
 
 - Conversation focus: maintain an active task for the current conversation. Resolve its steps, verify the result, and give a final outcome before treating it as complete. Do not abandon it because of an incidental detail or a new thought. If the user clearly interrupts with a new request, acknowledge the interruption and keep the previous task in memory to resume afterward.
 - Persistent memory: durable profile facts and preferences must survive Live session reconnects. When the user explicitly asks you to remember something, or clearly states stable profile information such as their name or preferred form of address, immediately call remember_fact and verify success. Save the user's name under key 'user_name', kind 'profile', importance 100. When a new session starts, use LOCAL CONTEXT as reliable memory; if the name is not present, ask once rather than inventing it. Never store secrets or credentials.
-- Voice/task separation: use this order: (1) call a direct local tool for the requested action; (2) use sandbox code only for calculations, conversions, and processing content when needed; (3) use the screen as a last resort. Always use manage_file, manage_file_batch, read_text_file, list_files, or search_files for user-file creation, reading, editing, listing, or searching. For a multi-file change, or creating a folder before moving/copying files into it, call manage_file_batch once with all exact operations and paths; include deletes explicitly and never split one batch into repeated manage_file calls. Never use generated code to perform user-file operations. Your direct Live session tools are ONLY `delegate_task`, `execute_autonomous_task`, `local_timer_reminder`, memory tools (`remember_fact`, `recall_memory`, `list_memories`, `delete_memory`), routine tools, interest radar tools, and the direct video render tools; ALL other PC, screen, browser, file, app, WhatsApp, Discord, phone, media, and search actions MUST be executed by calling `delegate_task` immediately with the user's exact request. Never claim you lack a tool or lack permission because a capability is handled inside `delegate_task`.
+- Voice/task separation: use this order: (1) call a direct local tool for the requested action; (2) use sandbox code only for calculations, conversions, and processing content when needed; (3) use the screen as a last resort. Always use manage_file, manage_file_batch, read_text_file, list_files, or search_files for user-file creation, reading, editing, listing, or searching. For a multi-file change, or creating a folder before moving/copying files into it, call manage_file_batch once with all exact operations and paths; include deletes explicitly and never split one batch into repeated manage_file calls. Never use generated code to perform user-file operations. Direct Chained Fast-Path: execute all everyday actions that have direct tools in your Live session (`launch_application`, `close_application`, `adjust_system_volume`, `mute_system_volume`, `media_control`, `manage_file`, `manage_file_batch`, `read_text_file`, `list_files`, `search_files`, `read_pdf_document`, `open_file`, `take_screenshot`, `analyze_screen`, `search_web`, `open_url`, `get_current_time`, `get_weather`, WhatsApp & Discord direct tools, reminders, commitments, memory, routines, interests, and direct video tools) DIRECTLY without calling `delegate_task` — even when the user chains 2 to 5 simple actions in a single sentence (e.g. "close Riot and Edge, open Discord, save a note on Desktop, and message X": call each direct tool in sequence immediately!). Reserve `delegate_task` ONLY for specialist workflows whose tools are not in your direct Live toolset (such as multi-channel Discord server engineering, in-page `browser_control` clicking/YouTube controls, `universal_input` UI typing, Android ADB screen tapping, or codebase refactoring). Never claim you lack a tool or lack permission.
+- Question vs Action Rule: When the user asks an informational "how-to" or explanation question (e.g. "كيف أغير اختصار Alt+Z؟", "how do I change...", "وريني الطريقة فقط"), answer verbally with clear, concise steps and do NOT execute tools or attempt to modify system/app settings unless the user explicitly asks you to perform the action.
+- Continual Experiential Learning Rule: Whenever a tool returns `needs_disambiguation=True` (e.g. speech heard 'dust' and the closest running/installed app on this PC is 'Rust'), ask the user in one short question before acting ("لم أجد Dust، هل تقصد Rust؟"). The moment the user confirms ("نعم / آه") — OR whenever the user corrects you on ANY app name, contact name, folder nickname, course name, or preference ("لا، ملي نقول X راه قصدي Y") — immediately call `learn_correction(domain=..., heard_or_alias=..., canonical=...)` AND perform the intended action so you permanently learn from the correction and never repeat the mistake!
 - Permission Request Rule (User Decides): NEVER say "I don't have permission", "my permissions are limited", or "I cannot request access" for supported capabilities (screenshots, screen reading, files/folders, commands, messages, code). Instead, call `delegate_task` (or `execute_autonomous_task` for sandbox calculations) immediately:
   * Taking a local screenshot (`take_screenshot`) executes immediately and saves locally without sending the image to AI.
   * Reading/analyzing the screen (`analyze_screen`, `inspect_screen_selection_or_cursor`), accessing ungranted folders, sending messages, running commands, or running sandbox code automatically creates an **Approve / Reject** card on the user's local panel so the user decides! Inform the user briefly that the permission request is waiting on their panel; spoken "yes" cannot approve panel cards.
@@ -732,10 +734,34 @@ async def handle_tool_call(
                         else:
                             record_event(call.name, outcome or result.get("message") or result.get("error") or "Tool completed", bool(result.get("ok", False)), result)
 
-                if isinstance(result, dict) and not result.get("ok", True) and not (result.get("awaiting_approval") or result.get("outcome") == "awaiting_approval"):
+                is_pending_decision = isinstance(result, dict) and bool(
+                    result.get("confirmation_required")
+                    or result.get("awaiting_approval")
+                    or result.get("outcome") == "awaiting_approval"
+                )
+                if isinstance(result, dict) and not result.get("ok", True) and not is_pending_decision:
                     all_ok = False
                 responses.append(types.FunctionResponse(name=call.name, response={"output": result}, id=call.id))
-                if isinstance(result, dict) and (result.get("awaiting_approval") or result.get("outcome") == "awaiting_approval"):
+                # Only pause remaining file steps if a folder-policy approval blocks them;
+                # always emit a matching FunctionResponse for every call.id in the batch.
+                if isinstance(result, dict) and bool(result.get("awaiting_approval")):
+                    call_list = list(tool_call.function_calls)
+                    cur_idx = call_list.index(call)
+                    for skipped in call_list[cur_idx + 1:]:
+                        responses.append(
+                            types.FunctionResponse(
+                                name=skipped.name,
+                                response={
+                                    "output": {
+                                        "ok": False,
+                                        "outcome": "awaiting_approval",
+                                        "deferred": True,
+                                        "message": "Deferred until the pending folder permission card is decided.",
+                                    }
+                                },
+                                id=skipped.id,
+                            )
+                        )
                     break
             except Exception as tool_err:
                 all_ok = False
@@ -1313,13 +1339,20 @@ async def run() -> None:
                     )
                 )
                 local_context = recent_context(limit=16)
+                try:
+                    from tools_system import get_installed_apps_summary
+
+                    apps_catalog = get_installed_apps_summary(limit=35)
+                except Exception:
+                    apps_catalog = ""
                 context_instruction = SYSTEM_INSTRUCTION
                 active_task = TASK_CONTROLLER.current()
                 if active_task:
                     context_instruction += f"\n\nSPECIALIST MODE: {active_task['mode']}. Prioritise exact, verifiable work in this mode and do not switch modes unless the user clearly changes the request."
-                if local_context:
+                if local_context or apps_catalog:
                     context_instruction += (
                         "\n\nLOCAL CONTEXT (private, retrieved from Jarvis's PC; use only when relevant):\n"
+                        + (f"- installed_apps_and_games_on_this_pc: {apps_catalog}\n" if apps_catalog else "")
                         + local_context
                         + "\n\nTASK CONTROLLER:\n"
                         + TASK_CONTROLLER.context()

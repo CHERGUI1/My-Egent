@@ -314,38 +314,23 @@ def launch_steam_game(game_name: str) -> dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
 
-def launch_application(app_name: str) -> dict[str, Any]:
-    normalized = app_name.strip().lower()
-    if normalized in {"chrome", "google chrome", "brave", "brave browser", "browser", "web browser"}:
-        # Browser tasks must use the persistent page-aware session instead of
-        # spawning another regular-browser window on every voice turn.
-        try:
-            from modules.desktop.browser_automation import browser_action
-            return browser_action("ensure")
-        except Exception as exc:
-            return {"ok": False, "error": f"Could not open the persistent JARVIS browser: {type(exc).__name__}: {exc}"}
-    if normalized in PACKAGED_APPLICATIONS:
-        try:
-            subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{PACKAGED_APPLICATIONS[normalized]}"], shell=False)
-            return {"ok": True, "message": f"Started {normalized.title()}."}
-        except OSError as exc:
-            return {"ok": False, "error": str(exc)}
-    if normalized not in APPLICATIONS:
-        # Fallback to discovered Start Menu / Desktop shortcuts
-        discovered = launch_discovered_app(normalized)
-        if discovered.get("ok"):
-            return discovered
-        aliases = {"chrome": "google chrome", "calc": "calculator", "vscode": "visual studio code", "code": "visual studio code"}
-        if normalized in aliases:
-            discovered_alias = launch_discovered_app(aliases[normalized])
-            if discovered_alias.get("ok"):
-                return discovered_alias
-        return {"ok": False, "error": f"'{app_name}' is not an approved application.", "available": sorted({*APPLICATIONS, *PACKAGED_APPLICATIONS})}
-    executable, arguments, cwd = APPLICATIONS[normalized]
+def get_installed_apps_summary(limit: int = 35) -> str:
+    from modules.desktop.app_resolver import installed_apps_context_summary
+
+    return installed_apps_context_summary(
+        _build_application_index(),
+        _steam_games(),
+        {*APPLICATIONS, *PACKAGED_APPLICATIONS},
+        limit=limit,
+    )
+
+
+def _launch_core_app(key: str) -> dict[str, Any]:
+    executable, arguments, cwd = APPLICATIONS[key]
     if os.path.isabs(executable) and not os.path.isfile(executable):
-        return {"ok": False, "error": f"{normalized.title()} is not installed at the configured location."}
+        return {"ok": False, "error": f"{key.title()} is not installed at the configured location."}
     try:
-        if normalized == "valorant":
+        if key == "valorant":
             os.startfile(VALORANT_PROTOCOL)  # type: ignore[attr-defined]
             return {
                 "ok": True,
@@ -355,13 +340,61 @@ def launch_application(app_name: str) -> dict[str, Any]:
                 "message": "Launched Valorant via Riot Client (game window opens asynchronously; launch complete).",
             }
         process = subprocess.Popen([executable, *arguments], cwd=cwd, shell=False)
-        return {"ok": True, "launched": True, "verified": True, "message": f"Started {normalized.title()}.", "pid": process.pid}
+        return {"ok": True, "launched": True, "verified": True, "message": f"Started {key.title()}.", "pid": process.pid}
     except OSError as exc:
         return {"ok": False, "error": str(exc)}
 
 
+def launch_application(app_name: str) -> dict[str, Any]:
+    import context_store
+    from modules.desktop.app_resolver import clean_app_query, resolve_installed_app_to_launch
+
+    learned = context_store.resolve_learned_alias("app", app_name)
+    normalized = (learned or clean_app_query(app_name)).strip().lower()
+    if normalized in {"chrome", "google chrome", "brave", "brave browser", "browser", "web browser"}:
+        # Browser tasks must use the persistent page-aware session instead of
+        # spawning another regular-browser window on every voice turn.
+        try:
+            from modules.desktop.browser_automation import browser_action
+            return browser_action("ensure")
+        except Exception as exc:
+            return {"ok": False, "error": f"Could not open the persistent JARVIS browser: {type(exc).__name__}: {exc}"}
+
+    resolved = resolve_installed_app_to_launch(
+        app_name,
+        shortcuts=_build_application_index(),
+        steam_games=_steam_games(),
+        packaged_apps=PACKAGED_APPLICATIONS,
+        core_apps=APPLICATIONS,
+    )
+    if not resolved.get("ok"):
+        return resolved
+
+    kind = resolved["kind"]
+    payload = resolved["payload"]
+    canonical = resolved["canonical_app"]
+    try:
+        if kind == "core":
+            return _launch_core_app(str(payload))
+        if kind == "packaged":
+            subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{payload}"], shell=False)
+            return {"ok": True, "launched": True, "verified": True, "app": canonical, "message": f"Started {canonical}."}
+        if kind == "steam":
+            os.startfile(f"steam://rungameid/{payload}")  # type: ignore[attr-defined]
+            return {"ok": True, "launched": True, "verified": True, "app": canonical, "message": f"Launched {canonical} via Steam."}
+        if kind == "shortcut":
+            os.startfile(str(payload))  # type: ignore[attr-defined]
+            return {"ok": True, "launched": True, "verified": True, "app": canonical, "message": f"Launched {canonical}."}
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": False, "error": f"Could not launch '{canonical}'."}
+
+
 def list_available_apps() -> dict[str, Any]:
-    return {"ok": True, "applications": sorted({*APPLICATIONS, *PACKAGED_APPLICATIONS})}
+    return {
+        "ok": True,
+        "applications": sorted({*APPLICATIONS, *PACKAGED_APPLICATIONS, *_steam_games().keys()}),
+    }
 
 
 PROTECTED_PROCESSES = {
@@ -370,66 +403,26 @@ PROTECTED_PROCESSES = {
     "lsass.exe", "svchost.exe", "taskmgr.exe", "antigravity.exe",
 }
 
-APP_EXE_ALIASES: dict[str, list[str]] = {
-    "chrome": ["chrome.exe"],
-    "google chrome": ["chrome.exe"],
-    "brave": ["brave.exe"],
-    "edge": ["msedge.exe"],
-    "microsoft edge": ["msedge.exe"],
-    "firefox": ["firefox.exe"],
-    "notepad": ["notepad.exe"],
-    "calculator": ["CalculatorApp.exe", "calc.exe", "Calculator.exe"],
-    "calc": ["CalculatorApp.exe", "calc.exe", "Calculator.exe"],
-    "discord": ["Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"],
-    "roblox": ["RobloxPlayerBeta.exe", "RobloxPlayerLauncher.exe", "Windows10Universal.exe"],
-    "spotify": ["Spotify.exe"],
-    "code": ["Code.exe"],
-    "vscode": ["Code.exe"],
-    "visual studio code": ["Code.exe"],
-    "steam": ["steam.exe"],
-    "valorant": ["VALORANT.exe", "VALORANT-Win64-Shipping.exe", "RiotClientServices.exe"],
-    "whatsapp": ["WhatsApp.exe"],
-    "telegram": ["Telegram.exe"],
-}
-
 
 def close_application(app_name: str, force: bool = False) -> dict[str, Any]:
-    """Terminate or close running instances of an application by name or executable."""
-    normalized = app_name.strip().lower()
-    if not normalized:
-        return {"ok": False, "error": "Please provide an application name to close."}
+    """Dynamically resolve and close running instances of an application or game."""
+    from modules.desktop.app_resolver import resolve_running_processes_to_close
 
-    target_names: set[str] = set()
-    if normalized in APP_EXE_ALIASES:
-        target_names.update(x.lower() for x in APP_EXE_ALIASES[normalized])
-    if normalized in APPLICATIONS:
-        exe_path = APPLICATIONS[normalized][0]
-        target_names.add(os.path.basename(exe_path).lower())
-    target_names.add(normalized)
-    if not normalized.endswith(".exe"):
-        target_names.add(normalized + ".exe")
+    resolution = resolve_running_processes_to_close(app_name, PROTECTED_PROCESSES)
+    if not resolution.get("ok"):
+        return resolution
 
     closed_procs: list[dict[str, Any]] = []
-
-    for proc in psutil.process_iter(["pid", "name"]):
+    for pid, pname in resolution.get("processes", []):
+        if pname.lower() in PROTECTED_PROCESSES:
+            continue
         try:
-            pname = (proc.info["name"] or "").lower()
-            if pname in PROTECTED_PROCESSES:
-                continue
-
-            is_match = pname in target_names or any(
-                t in pname for t in target_names if len(t) > 3 and not t.endswith(".exe")
-            )
-            if not is_match:
-                continue
-
-            pid = proc.info["pid"]
             p_obj = psutil.Process(pid)
             if force:
                 p_obj.kill()
             else:
                 p_obj.terminate()
-            closed_procs.append({"pid": pid, "name": proc.info["name"]})
+            closed_procs.append({"pid": pid, "name": pname})
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
         except Exception:
@@ -438,14 +431,17 @@ def close_application(app_name: str, force: bool = False) -> dict[str, Any]:
     if not closed_procs:
         return {
             "ok": False,
-            "error": f"No running application found matching '{app_name}'.",
+            "error": f"No closeable running process remained for '{app_name}'.",
         }
 
+    canonical = resolution.get("canonical_app") or app_name
     return {
         "ok": True,
         "closed": True,
         "verified": True,
-        "message": f"Closed {len(closed_procs)} instance(s) of '{app_name}'.",
+        "app": canonical,
+        "used_learned_alias": bool(resolution.get("used_learned_alias")),
+        "message": f"Closed {len(closed_procs)} instance(s) of '{canonical}'.",
         "closed_processes": closed_procs,
     }
 

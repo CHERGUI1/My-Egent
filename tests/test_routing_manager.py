@@ -28,7 +28,7 @@ def test_ambiguous_request_defaults_to_general_on_gemini(monkeypatch, tmp_path):
     qm = QuotaManager(state_file=tmp_path / "test_unused_quota.json")
     routes = qm.plan_routes(cls, gemini_keys=["AIzaKey0", "AIzaKey1"], openrouter_keys=["sk-or-0"])
     assert routes[0].provider == "Gemini"
-    assert routes[0].model == "gemini-3.1-flash-lite"
+    assert routes[0].model == rm.MODEL_ROLE_FAST_TOOLS
     assert routes[0].key_index == 1
 
 

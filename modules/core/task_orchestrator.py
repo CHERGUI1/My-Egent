@@ -114,7 +114,7 @@ def _is_rate_limit(exc: Exception) -> bool:
 
 def _is_transient_model_overload(exc: Exception) -> bool:
     msg = str(exc).lower()
-    return any(term in msg for term in ("503", "unavailable", "high demand", "overloaded"))
+    return any(term in msg for term in ("404", "503", "504", "not_found", "unavailable", "high demand", "overloaded", "deadline_exceeded", "deadline expired", "timed out"))
 
 
 @dataclass(frozen=True)
@@ -416,6 +416,7 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
         if allowed & _PRIVATE_TOOLS:
             allowed.update({
                 "acknowledge_reminder", "save_commitment", "update_commitment", "get_companion_briefing",
+                "learn_correction",
             })
         if existing_app_window:
             # Keep the planner on the already-open app instead of spawning a blank instance.
@@ -523,6 +524,7 @@ RULES:
 - Never call confirm_action yourself. Tier 3 actions require the user's Approve button in the panel; voice cannot authorize them.
 - Do not retry the same failed mutation. If a mutation tool returns an error, report it clearly.
 - Do not use a different tool or alter a target to bypass a failed permission check.
+- When an app, contact, or folder lookup returns `needs_disambiguation=True` (for example, speech heard 'dust' and the closest app on this PC is 'Rust'), do NOT execute blindly: ask the user one short question to confirm if they meant the suggested target. Once confirmed, call `learn_correction` to save the mapping permanently and execute the confirmed target.
 - Keep the plan bounded to this task; at most {MAX_TOOL_STEPS} tool steps. Report verified results and unresolved limitations only.
 """
 
@@ -562,7 +564,7 @@ def _run_gemini(
         system_instruction=_system_prompt(task, context, allowed),
         tools=tool_spec,
         max_output_tokens=1_400,
-        http_options=types.HttpOptions(timeout=45_000),
+        http_options=types.HttpOptions(timeout=15_000),
     )
     history: list[Any] = [types.Content(role="user", parts=[types.Part(text=task)])]
     executed = 0

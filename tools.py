@@ -2266,6 +2266,20 @@ TOOL_DECLARATIONS = [
                 }
             },
             {
+                "name": "learn_correction",
+                "description": "Permanently teach JARVIS a user correction, speech-mishearing mapping, personal nickname, or behavioral preference across any domain ('app', 'contact', 'folder', 'whatsapp_group', 'discord', 'behavior', 'general'). Call this immediately whenever the user confirms a disambiguation (e.g. heard 'dust' -> meant 'Rust') or corrects a mistake ('no, when I say X I mean Y') so JARVIS never repeats the mistake.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "domain": {"type": "STRING", "description": "Category: 'app', 'contact', 'folder', 'whatsapp_group', 'discord', 'behavior', or 'general'."},
+                        "heard_or_alias": {"type": "STRING", "description": "The misheard word, shorthand, or trigger phrase (e.g. 'dust', 'فالو', 'مجلد الكلية')."},
+                        "canonical": {"type": "STRING", "description": "The true target name, path, or rule the user actually means (e.g. 'Rust', 'Valorant')."},
+                        "note": {"type": "STRING", "description": "Optional context note explaining the correction."}
+                    },
+                    "required": ["domain", "heard_or_alias", "canonical"]
+                }
+            },
+            {
                 "name": "recall_memory",
                 "description": "Search JARVIS's local long-term memory for a user profile detail, preference, or fact. Use it when asked what you remember or when relevant details are missing from the current session.",
                 "parameters": {
@@ -2518,10 +2532,32 @@ TOOL_DECLARATIONS += [
     }
 ]
 
-_VOICE_TOOL_NAMES = {"execute_autonomous_task", "local_timer_reminder", "acknowledge_reminder", "save_commitment", "update_commitment", "get_companion_briefing", "get_whatsapp_group_digest", "manage_whatsapp_watched_groups", "inspect_whatsapp_study_image", "delegate_task", "remember_fact", "recall_memory", "list_memories", "delete_memory",
-                     "save_routine", "list_routines", "run_routine", "delete_routine",
-                     "track_interest", "list_interests", "check_interest_radar", "untrack_interest",
-                     "render_neon_video", "render_neon_preview", "render_athar_video"}
+_VOICE_TOOL_NAMES = {
+    # Core execution & fallback orchestration
+    "delegate_task", "execute_autonomous_task",
+    # Direct apps, audio, media & screen
+    "launch_application", "close_application",
+    "adjust_system_volume", "mute_system_volume", "media_control",
+    "take_screenshot", "analyze_screen",
+    # Direct files, notes & PDF study
+    "manage_file", "manage_file_batch", "read_text_file",
+    "list_files", "search_files", "read_pdf_document", "open_file",
+    # Direct quick web & daily info
+    "search_web", "open_url", "get_current_time", "get_weather",
+    # Direct WhatsApp & Discord daily actions
+    "check_whatsapp_notifications", "read_whatsapp_chat", "send_whatsapp_message",
+    "send_whatsapp_voice_note", "play_whatsapp_voice_note", "transcribe_whatsapp_voice_note",
+    "stop_whatsapp_voice_note", "get_whatsapp_group_digest", "manage_whatsapp_watched_groups",
+    "inspect_whatsapp_study_image",
+    "send_discord_message", "check_discord_messages", "discord_control",
+    # Persistent reminders, commitments, memory, routines, interests & video studio
+    "local_timer_reminder", "acknowledge_reminder", "save_commitment",
+    "update_commitment", "get_companion_briefing",
+    "remember_fact", "learn_correction", "recall_memory", "list_memories", "delete_memory",
+    "save_routine", "list_routines", "run_routine", "delete_routine",
+    "track_interest", "list_interests", "check_interest_radar", "untrack_interest",
+    "render_neon_video", "render_neon_preview", "render_athar_video",
+}
 VOICE_TOOL_DECLARATIONS = [{
     "function_declarations": [
         declaration
@@ -4250,6 +4286,12 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
         "confirm_action": lambda: _confirm_pending_action(str(arguments.get("confirmation_token", ""))),
         "delegate_task": lambda: __import__("modules.core.task_orchestrator", fromlist=["run_task"]).run_task(str(arguments.get("task", ""))),
         "remember_fact": lambda: remember_fact(str(arguments.get("key", "")), arguments.get("value", ""), str(arguments.get("kind", "fact")), int(arguments.get("importance", 60))),
+        "learn_correction": lambda: __import__("context_store").learn_correction(
+            str(arguments.get("domain") or "general"),
+            str(arguments.get("heard_or_alias") or ""),
+            str(arguments.get("canonical") or ""),
+            str(arguments.get("note") or ""),
+        ),
         "recall_memory": lambda: recall_memory(str(arguments.get("query", ""))),
         "list_memories": lambda: get_stored_memories(str(arguments.get("kind", ""))),
         "delete_memory": lambda: remove_memory(str(arguments.get("key", "")), str(arguments.get("kind", "fact"))),

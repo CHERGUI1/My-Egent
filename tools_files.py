@@ -352,7 +352,12 @@ def manage_file_batch(operations: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _resolve_approved_path(value: str | None, *, must_be_file: bool = False, permission: str = "read") -> Path | None:
+    import context_store
+
     requested = (value or ".").strip()
+    learned_folder = context_store.resolve_learned_alias("folder", requested)
+    if learned_folder:
+        requested = learned_folder
     candidate = Path(os.path.expandvars(requested)).expanduser()
     known = {"desktop", "downloads", "documents", "pictures", "videos", "music"}
     if not candidate.is_absolute() and candidate.parts and candidate.parts[0].casefold() in known:

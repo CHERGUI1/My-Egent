@@ -83,8 +83,11 @@ def _normalize_phone_number(raw: str) -> str:
 
 
 def resolve_contact_phone(target: str) -> tuple[str, str | None]:
-    """Resolves contact name or phone number to (display_name, digits)."""
-    clean_target = target.strip()
+    """Resolves contact name or phone number to (display_name, digits), consulting learned aliases."""
+    import context_store
+
+    learned = context_store.resolve_learned_alias("contact", target)
+    clean_target = (learned or target).strip()
     contacts = _read_contacts()
     rec_clean = clean_target.lower()
 

@@ -275,8 +275,12 @@ def send_whatsapp_message(
     """Send a WhatsApp message via connected Android phone or Windows Desktop/Web."""
     target_phone = phone_number
     if not target_phone:
+        import context_store
+
+        learned_recipient = context_store.resolve_learned_alias("contact", recipient)
+        effective_recipient = (learned_recipient or recipient).strip()
         contacts = _read_contacts()
-        rec_clean = recipient.strip().lower()
+        rec_clean = effective_recipient.lower()
         target_phone = contacts.get(rec_clean)
         if not target_phone and rec_clean.startswith("my "):
             target_phone = contacts.get(rec_clean[3:])
