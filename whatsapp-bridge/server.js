@@ -94,7 +94,7 @@ const reconnectDelays = [5000, 15000, 45000, 120000];
 
 const chatHistory = {};
 let incomingNotifications = Array.isArray(readJson(INBOX_FILE, [])) ? readJson(INBOX_FILE, []) : [];
-let watchedGroups = Array.isArray(readJson(WATCHED_GROUPS_FILE, [])) ? read(WATCHED_GROUPS_FILE, []) : [];
+let watchedGroups = Array.isArray(readJson(WATCHED_GROUPS_FILE, [])) ? readJson(WATCHED_GROUPS_FILE, []) : [];
 let groupFeed = readJson(GROUP_FEED_FILE, {});
 let eventItems = Array.isArray(readJson(EVENTS_FILE, [])) ? readJson(EVENTS_FILE, []) : [];
 let savedHashes = readJson(HASHES_FILE, {});
@@ -166,7 +166,7 @@ async function saveStudyAttachment(message, content, groupName) {
   const image = content.imageMessage;
   if (!document && !image) return null;
   if (document) {
-    const mime = String(document.mimetype || '').toLower();
+    const mime = String(document.mimetype || '').toLowerCase();
     const filename = String(document.fileName || 'document');
     const ext = path.extname(filename).toLowerCase();
     if (!['.pdf', '.docx', '.pptx', '.xlsx', '.txt'].includes(ext)) return null;
@@ -179,13 +179,13 @@ async function saveStudyAttachment(message, content, groupName) {
   let mimetype = '';
   let originalName = '';
   if (document) {
-    mimetype = String(document.mimetype || '');
+    mimetype = String(document.mimetype || '').toLowerCase();
     originalName = String(document.fileName || 'document');
   } else {
-    mimetype = String(image.mimetype || '');
+    mimetype = String(image.mimetype || '').toLowerCase();
     originalName = 'image';
   }
-  let ext = path.extname(originalName).toLower();
+  let ext = path.extname(originalName).toLowerCase();
   if (!ext && image) {
     if (mimetype.includes('jpeg')) ext = '.jpg';
     else if (mimetype.includes('png')) ext = '.png';
@@ -471,7 +471,11 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.method === 'GET' && pathname === '/groups') {
     if (Date.now() - groupsCache.at < 45000 && groupsCache.groups.length) {
-      json(res, 200, { ok: true, groups: groupsCache.groups });
+      const merged = groupsCache.groups.map((item) => ({
+        ...item,
+        watched: Boolean(watchedGroupByJid(item.jid)),
+      }));
+      json(res, 200, { ok: true, groups: merged });
       return;
     }
     if (!connected || !sock) {
@@ -552,11 +556,11 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.method === 'GET' && pathname === '/latest-voice-note') {
     const phone = url.searchParams.get('phone') || '';
-    const name = (url.searchParams.get('name') || '').toLower();
+    const name = (url.searchParams.get('name') || '').toLowerCase();
     const latest = incomingNotifications.slice().reverse().find((row) =>
       row.hasAudio && row.audioPath && fs.existsSync(row.audioPath)
       && (!phone || row.phone.includes(phone))
-      && (!name || String(row.sender || '').toLower().includes(name))
+      && (!name || String(row.sender || '').toLowerCase().includes(name))
     );
     json(res, 200, { ok: Boolean(latest), voiceNote: latest || null });
     return;
@@ -593,11 +597,13 @@ const server = http.createServer(async (req, res) => {
         ].map((item) => path.resolve(item));
         if (!allowedRoots.some((root) => filePath.startsWith(root + path.sep))) { json(res, 403, { ok: false, error: 'Attachment is outside approved Jarvis folders.' }); return; }
         const data = fs.readFileSync(filePath);
-        const ext = path.extname(filePath).toLower();
+        const ext = path.extname(filePath).toLowerCase();
         if (['.jpg', '.jpeg', '.png', '.webp'].includes(ext)) content = { image: data, caption: String(body.caption || '') };
         else content = { document: data, fileName: path.basename(filePath), caption: String(body.caption || '') };
       } else {
         const audioPath = path.resolve(String(body.audioPath || ''));
+        const voiceRoot = path.resolve(VOICE_DIR);
+        if (!audioPath.startsWith(voiceRoot + path.sep)) { json(res, 403, { ok: false, error: 'Voice-note file must reside inside the managed voice-notes directory.' }); return; }
         if (!fs.existsSync(audioPath) || !fs.statSync(audioPath).isFile()) { json(res, 400, { ok: false, error: 'Voice-note file was not found.' }); return; }
         content = { audio: fs.readFileSync(audioPath), mimetype: 'audio/ogg; codecs=opus', ptt: true };
       }
@@ -609,13 +615,36 @@ const server = http.createServer(async (req, res) => {
     }
     return;
   }
+  if (req.method === 'POST' && pathname === '/pair') {
+    if (!connected && !currentQRDataUrl) {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      startWhatsAppBridge().catch(() => {});
+    }
+    json(res, 200, {
+      ok: true,
+      running,
+      connected,
+      hasQR: Boolean(currentQRDataUrl),
+      qrDataUrl: connected ? '' : currentQRDataUrl,
+    });
+    return;
+  }
   if (req.method === 'POST' && pathname === '/logout') {
     try {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       if (sock) await sock.logout();
+      sock = null;
       connected = false;
       fs.rmSync(AUTH_DIR, { recursive: true, force: true });
       ensureDir(AUTH_DIR);
       currentQRDataUrl = '';
+      groupsCache = { at: 0, groups: [] };
       json(res, 200, { ok: true, connected: false });
     } catch (_) {
       json(res, 500, { ok: false, error: 'Could not disconnect WhatsApp cleanly.' });

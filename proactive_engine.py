@@ -69,13 +69,17 @@ def _check_whatsapp_companion_events() -> dict[str, Any]:
             event_id = str(event.get("id", "")).strip()
             if event.get("type") == "direct_message":
                 phone = re.sub(r"[^\d]", "", str(event.get("phone", "")))
-                sender = str(event.get("sender", "")).strip() or "Kontact"
+                sender = str(event.get("sender", "")).strip() or "Contact"
                 folded_sender = sender.casefold()
-                is_vip = any(
-                    (phone and phone in re.sub(r"[^\d]", "", str(vip)))
-                    or folded_sender in str(vip).casefold()
-                    for vip in vips
-                )
+                is_vip = False
+                for vip in vips:
+                    vip_digits = re.sub(r"[^\d]", "", str(vip))
+                    vip_folded = str(vip).strip().casefold()
+                    if (phone and vip_digits and (phone in vip_digits or vip_digits in phone)) or (
+                        len(vip_folded) >= 2 and (vip_folded in folded_sender or folded_sender in vip_folded)
+                    ):
+                        is_vip = True
+                        break
                 if is_vip:
                     kind = "voice note" if event.get("hasAudio") else "text message"
                     if game_active or mode == "quiet":
@@ -84,32 +88,41 @@ def _check_whatsapp_companion_events() -> dict[str, Any]:
                         message = f"[WHATSAPP_VIP_ALERT] WhatsApp {kind} arrived from {sender}; ask if Sir wants it read or summarized."
                     if enqueue_suggestion(message):
                         processed["alerts"] += 1
-                if event_id:
+                        if event_id:
+                            ack_ids.append(event_id)
+                elif event_id:
                     ack_ids.append(event_id)
             elif event.get("type") == "self_command":
                 command = str(event.get("commandText", "")).strip()
                 folded = command.casefold()
-                prayer_or_time = any(
-                    cue in folded
-                    for cue in ("فكرني", "ذكرني", "remind", "prayer", "صلاة", "فجر", "ظهر", "عصر", "مغرب", "عشاء", "امتحان", "deadline")
-                )
-                if prayer_or_time:
+                if command:
+                    prayer_or_urgent = any(
+                        cue in folded
+                        for cue in ("prayer", "صلاة", "فجر", "ظهر", "عصر", "مغرب", "عشاء", "امتحان", "deadline")
+                    )
+                    reminder_cue = prayer_or_urgent or any(
+                        cue in folded for cue in ("فكرني", "ذكرني", "remind")
+                    )
                     try:
-                        minutes_match = re.search(r"(?:بعد\s*)?(\d+)\s*(?:دقيقة|دقائق|min|minutes?|hour|ساعة)", folded)
-                        minutes = 60
+                        minutes_match = re.search(r"(?:بعد\s*)?(\d+)\s*(?:دقيقة|دقائق|min|minutes?|hours?|ساعات?|ساعة)", folded)
                         if minutes_match:
                             value = int(minutes_match.group(1))
-                            minutes = value * 60 if "hour" in folded or "ساعة" in folded else value
-                        if minutes_match:
+                            minutes = value * 60 if any(u in minutes_match.group(0) for u in ("hour", "ساع")) else value
                             from modules.core.local_reminder import schedule_local_reminder
 
-                            schedule_local_reminder(minutes, command, priority="high" if any(
-                                cue in folded for cue in ("صلاة", "فجر", "ظهر", "عصر", "مغرب", "عشاء", "امتحان", "deadline")
-                            ) else "normal")
+                            schedule_local_reminder(
+                                minutes,
+                                command,
+                                priority="high" if prayer_or_urgent else "normal",
+                            )
                         else:
                             from modules.core.companion_notebook import save_commitment
 
-                            save_commitment(command, category="reminder", next_step="Acknowledge this reminder.")
+                            save_commitment(
+                                command,
+                                category="reminder" if reminder_cue else "whatsapp_note",
+                                next_step="Review or complete this item from WhatsApp self-chat.",
+                            )
                         processed["commands"] += 1
                     except Exception:
                         pass

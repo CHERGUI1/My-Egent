@@ -161,3 +161,49 @@ def test_private_routing_read_block_and_dashboard_controls():
     html = Path("desktop_pc_next.html").read_text(encoding="utf-8")
     assert "whatsappCompanionPanel" in html
     assert "rادار كروبات الجامعة" in html or "رادار كروبات الجامعة" in html
+
+    bridge_js = Path("whatsapp-bridge/server.js").read_text(encoding="utf-8")
+    assert ".toLower(" not in bridge_js
+    assert "Access-Control-Allow-Origin" not in bridge_js
+    assert "markOnlineOnConnect: false" in bridge_js
+
+
+def test_self_chat_commands_save_notes_and_timed_reminders(monkeypatch, tmp_path):
+    from modules.whatsapp import companion
+    from proactive_engine import _check_whatsapp_companion_events
+
+    monkeypatch.setenv("JARVIS_WORK_DIR", str(tmp_path))
+    events = [
+        {
+            "id": "self-1",
+            "type": "self_command",
+            "commandText": "فكرة حلقة جديدة في ATAR عن بر الوالدين",
+        },
+        {
+            "id": "self-2",
+            "type": "self_command",
+            "commandText": "فكرني بعد 15 دقيقة نصلي العشاء",
+        },
+    ]
+    acked = []
+    saved_commitments = []
+    scheduled_reminders = []
+
+    monkeypatch.setattr(companion, "get_events", lambda: {"ok": True, "events": events})
+    monkeypatch.setattr(companion, "ack_events", lambda ids: acked.extend(ids) or {"ok": True})
+    monkeypatch.setattr("whatsapp_manager.get_vip_contacts", lambda: [])
+    monkeypatch.setattr(
+        "modules.core.companion_notebook.save_commitment",
+        lambda title, category="general", **kw: saved_commitments.append((title, category)) or {"ok": True},
+    )
+    monkeypatch.setattr(
+        "modules.core.local_reminder.schedule_local_reminder",
+        lambda minutes, msg, priority="auto": scheduled_reminders.append((minutes, msg, priority)) or {"ok": True},
+    )
+
+    res = _check_whatsapp_companion_events()
+    assert res["commands"] == 2
+    assert saved_commitments == [("فكرة حلقة جديدة في ATAR عن بر الوالدين", "whatsapp_note")]
+    assert scheduled_reminders == [(15, "فكرني بعد 15 دقيقة نصلي العشاء", "high")]
+    assert set(acked) == {"self-1", "self-2"}
+

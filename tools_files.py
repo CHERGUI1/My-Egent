@@ -369,10 +369,10 @@ def _resolve_approved_path(value: str | None, *, must_be_file: bool = False, per
             if study_override
             else (Path.home() / "Documents" / "Jarvis_Study_Inbox").resolve()
         )
-        if permission == "read":
+        if permission == "read" and not resolved.is_relative_to(WORK_DIR):
             try:
-                resolved.relative_to(study_root)
-                if "work" in {part.lower() for part in resolved.parts}:
+                rel = resolved.relative_to(study_root)
+                if any(part.lower() in EXCLUDED_DIRECTORIES for part in rel.parts):
                     continue
                 if resolved.name.lower() in EXCLUDED_FILENAMES:
                     continue

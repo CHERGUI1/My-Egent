@@ -3742,17 +3742,17 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
 
         ),
         "get_whatsapp_group_digest": lambda: whatsapp_manager.get_whatsapp_group_digest(
-            str(arguments.get("group_name", "")),
-            int(arguments.get("hours", 24)),
+            str(arguments.get("group_name") or ""),
+            int(arguments.get("hours") or 24),
         ),
         "manage_whatsapp_watched_groups": lambda: whatsapp_manager.manage_whatsapp_watched_groups(
-            str(arguments.get("action", "list")),
-            str(arguments.get("group_name", "")),
+            str(arguments.get("action") or "list"),
+            str(arguments.get("group_name") or ""),
         ),
         "inspect_whatsapp_study_image": lambda: whatsapp_manager.inspect_whatsapp_study_image(
-            str(arguments.get("group_name", "")),
-            str(arguments.get("image_name", "")),
-            str(arguments.get("question", "")),
+            str(arguments.get("group_name") or ""),
+            str(arguments.get("image_name") or ""),
+            str(arguments.get("question") or ""),
         ),
 
         "send_discord_message": lambda: discord_service.send_discord_message(
