@@ -371,7 +371,7 @@ class QuotaManager:
                 entry.cooldown_until = t + 60.0
             elif kind == ErrorKind.MODEL_UNAVAILABLE:
                 entry.status = "cooldown_minute"
-                entry.cooldown_until = t + 30.0
+                entry.cooldown_until = t + 300.0
             else:
                 entry.status = "cooldown_minute"
                 entry.cooldown_until = t + 15.0

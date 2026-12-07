@@ -320,3 +320,60 @@ def test_web_display_request_without_opening_browser_returns_no_effect(monkeypat
 
     assert result["ok"] is False
     assert result["outcome"] == "no_effect"
+
+
+def test_close_edge_and_open_valorant_succeeds_in_two_direct_steps_without_inspection_rejection(monkeypatch):
+    task = "close Microsoft Edge and open Valorant"
+    _, allowed = orchestrator._selected_tool_declarations(task)
+    assert {"close_application", "launch_application"} <= allowed
+    # Simple open/close lifecycle requests must not inject _PRIVATE_TOOLS window-inspection clutter
+    assert "find_open_desktop_windows" not in allowed
+    assert "inspect_desktop_controls" not in allowed
+
+    called = []
+
+    def execute_tool(name, arguments):
+        called.append((name, arguments))
+        if name == "close_application":
+            return {"ok": True, "closed": True, "verified": True, "message": "Closed 1 instance(s) of 'Microsoft Edge'."}
+        if name == "launch_application":
+            return {"ok": True, "launched": True, "verified": True, "message": "Launched Valorant via Riot Client."}
+        return {"ok": False}
+
+    monkeypatch.setattr(tools, "execute_tool", execute_tool)
+    route = orchestrator.Route("Gemini", "test-model", "test-key", 0)
+    turns = iter([
+        SimpleNamespace(function_calls=[_gemini_call("close_application", {"app_name": "Microsoft Edge"})], text="", candidates=[]),
+        SimpleNamespace(function_calls=[_gemini_call("launch_application", {"app_name": "Valorant"})], text="", candidates=[]),
+        SimpleNamespace(function_calls=[], text="Closed Microsoft Edge and launched Valorant.", candidates=[]),
+    ])
+
+    class FakeClient:
+        class models:
+            @staticmethod
+            def generate_content(**kwargs):
+                return next(turns)
+
+    monkeypatch.setattr(orchestrator.genai, "Client", lambda **kwargs: FakeClient())
+    result = orchestrator._run_gemini(route, task, "", [], allowed)
+
+    assert result["ok"] is True
+    assert result["steps"] == 2
+    assert [name for name, _ in called] == ["close_application", "launch_application"]
+
+
+def test_compound_tasks_are_never_starved_of_core_or_whatsapp_stage5_tools():
+    _, whatsapp_allowed = orchestrator._selected_tool_declarations("شنو المهم فكروب الواتساب وسجل الامتحان")
+    assert {
+        "get_whatsapp_group_digest",
+        "manage_whatsapp_watched_groups",
+        "inspect_whatsapp_study_image",
+        "transcribe_whatsapp_voice_note",
+        "save_commitment",
+        "local_timer_reminder",
+        "open_url",
+    } <= whatsapp_allowed
+
+    _, app_audio_allowed = orchestrator._selected_tool_declarations("افتح Spotify ونقص الصوت")
+    assert {"launch_application", "adjust_system_volume", "media_control"} <= app_audio_allowed
+

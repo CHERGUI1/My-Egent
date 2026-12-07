@@ -83,7 +83,10 @@ MODEL_ROLE_LIVE_VOICE_FALLBACKS = _model_list(
 )
 MODEL_ROLE_FAST_TOOLS = get_setting("JARVIS_FAST_MODEL", "gemini-3.1-flash-lite")
 MODEL_ROLE_FAST_TOOLS_FALLBACKS = _model_list(
-    get_setting("JARVIS_FAST_MODEL_FALLBACKS", "gemini-3-flash-preview,gemini-3.1-flash-lite-preview,gemini-3.8-flash")
+    get_setting(
+        "JARVIS_FAST_MODEL_FALLBACKS",
+        "gemini-3-flash-preview,gemini-2.5-flash,gemini-3.1-flash-lite-preview,gemini-3.8-flash",
+    )
 )
 MODEL_ROLE_VISION = get_setting("JARVIS_VISION_MODEL", "gemini-3.1-flash-lite")
 MODEL_ROLE_PRO = get_setting("JARVIS_PRO_MODEL", "gemini-3.8-flash")
@@ -91,7 +94,7 @@ MODEL_ROLE_TASK = get_setting("JARVIS_TASK_MODEL", MODEL_ROLE_PRO)
 MODEL_ROLE_TASK_FALLBACKS = _model_list(
     get_setting(
         "JARVIS_TASK_MODEL_FALLBACKS",
-        "gemini-3-flash-preview,gemini-3.1-flash-lite,gemini-3.8-flash",
+        "gemini-3-flash-preview,gemini-2.5-flash,gemini-3.1-flash-lite,gemini-3.8-flash",
     )
 )
 TASK_PROVIDER_ORDER = _model_list(get_setting("JARVIS_TASK_PROVIDER_ORDER", "auto"))

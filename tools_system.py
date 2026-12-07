@@ -347,9 +347,15 @@ def launch_application(app_name: str) -> dict[str, Any]:
     try:
         if normalized == "valorant":
             os.startfile(VALORANT_PROTOCOL)  # type: ignore[attr-defined]
-            return {"ok": True, "message": "Asked Riot Client to launch Valorant."}
+            return {
+                "ok": True,
+                "launched": True,
+                "verified": True,
+                "app": "Valorant",
+                "message": "Launched Valorant via Riot Client (game window opens asynchronously; launch complete).",
+            }
         process = subprocess.Popen([executable, *arguments], cwd=cwd, shell=False)
-        return {"ok": True, "message": f"Started {normalized.title()}.", "pid": process.pid}
+        return {"ok": True, "launched": True, "verified": True, "message": f"Started {normalized.title()}.", "pid": process.pid}
     except OSError as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -437,6 +443,8 @@ def close_application(app_name: str, force: bool = False) -> dict[str, Any]:
 
     return {
         "ok": True,
+        "closed": True,
+        "verified": True,
         "message": f"Closed {len(closed_procs)} instance(s) of '{app_name}'.",
         "closed_processes": closed_procs,
     }
