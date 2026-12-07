@@ -209,6 +209,17 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
         def _respond(self, status: HTTPStatus, payload: dict[str, Any], *, content_type: str = "application/json") -> None:
 
+            if getattr(self, "command", "") == "POST" and not getattr(self, "_post_body_consumed", False):
+                try:
+                    rem = int(self.headers.get("Content-Length", "0"))
+                    if 0 < rem <= 65536:
+                        self.rfile.read(rem)
+                        self._post_body_consumed = True
+                    elif rem > 65536:
+                        self.close_connection = True
+                except (OSError, ValueError):
+                    self.close_connection = True
+
             data = json.dumps(payload).encode("utf-8")
 
             self.send_response(status)
@@ -217,9 +228,11 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
             self.send_header("Content-Length", str(len(data)))
 
-            self.send_header("Connection", "keep-alive")
-
-            self.send_header("Keep-Alive", "timeout=30, max=100")
+            if getattr(self, "close_connection", False):
+                self.send_header("Connection", "close")
+            else:
+                self.send_header("Connection", "keep-alive")
+                self.send_header("Keep-Alive", "timeout=30, max=100")
 
             self.send_header("Cache-Control", "no-store")
 
@@ -329,7 +342,9 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
                     raise ValueError
 
-                return json.loads(self.rfile.read(size))
+                raw = self.rfile.read(size)
+                self._post_body_consumed = True
+                return json.loads(raw)
 
             except (ValueError, json.JSONDecodeError):
 
@@ -1678,6 +1693,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
         def do_POST(self) -> None:  # noqa: N802
 
+            self._post_body_consumed = False
             clean_path = self.path.partition("?")[0]
 
             if clean_path in {

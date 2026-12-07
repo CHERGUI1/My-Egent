@@ -161,6 +161,8 @@ def main() -> None:
                 ROOT / "tools.py",
                 ROOT / "tools_vision.py",
                 ROOT / "config.py",
+                ROOT / "mcp_bridge.py",
+                ROOT / "secret_store.py",
             ))
         if not _already_running(pid_file, marker):
             process = subprocess.Popen(
