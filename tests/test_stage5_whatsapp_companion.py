@@ -16,6 +16,79 @@ def test_bridge_token_and_status_headers(monkeypatch, tmp_path):
     assert "running" in status
 
 
+def test_ensure_bridge_running_polls_until_qr(monkeypatch):
+    from modules.whatsapp import companion
+
+    states = iter([
+        {"ok": True, "running": True, "connected": False, "hasQR": False},
+        {"ok": True, "running": True, "connected": False, "hasQR": False},
+        {"ok": True, "running": True, "connected": False, "hasQR": True},
+    ])
+    requests = []
+    monkeypatch.setattr(companion, "get_bridge_status", lambda: next(states))
+    monkeypatch.setattr(companion, "_bridge_request", lambda *args, **kwargs: requests.append(args) or {"ok": True})
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+
+    status = companion.ensure_bridge_running()
+    assert status["hasQR"] is True
+    assert requests and requests[0][:2] == ("POST", "/pair")
+
+
+def test_ensure_bridge_restarts_stale_unauthorized_server(monkeypatch, tmp_path):
+    from modules.whatsapp import companion
+
+    work = tmp_path / "work"
+    work.mkdir(exist_ok=True)
+    (work / "jarvis-whatsapp.pid").write_text("1234", encoding="utf-8")
+    bridge_dir = tmp_path / "whatsapp-bridge"
+    bridge_dir.mkdir()
+    (bridge_dir / "server.js").write_text("", encoding="utf-8")
+    monkeypatch.setenv("JARVIS_WORK_DIR", str(work))
+    monkeypatch.setattr(companion, "ROOT", tmp_path)
+    monkeypatch.setattr(companion.shutil, "which", lambda _name: "node.exe")
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+
+    class StaleProcess:
+        terminated = False
+
+        def cmdline(self):
+            return ["node.exe", "server.js"]
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=None):
+            return 0
+
+    stale = StaleProcess()
+    monkeypatch.setattr("psutil.Process", lambda _pid: stale)
+    launched = []
+    monkeypatch.setattr(companion.subprocess, "Popen", lambda *args, **kwargs: launched.append(args) or type("Proc", (), {"pid": 5678})())
+    status_calls = iter([
+        {"ok": False, "running": True, "connected": False, "error": "Unauthorized"},
+        {"ok": True, "running": True, "connected": False, "hasQR": True},
+        {"ok": True, "running": True, "connected": False, "hasQR": True},
+    ])
+    monkeypatch.setattr(companion, "get_bridge_status", lambda: next(status_calls))
+
+    status = companion.ensure_bridge_running()
+    assert stale.terminated is True
+    assert launched and launched[0][0][0] == "node.exe"
+    assert (work / "jarvis-whatsapp.pid").read_text(encoding="utf-8") == "5678"
+    assert status["ok"] is True and status["hasQR"] is True
+
+
+def test_whatsapp_pairing_status_elements_are_global_and_present():
+    html = Path(__file__).resolve().parents[1].joinpath("desktop_pc_next.html").read_text(encoding="utf-8")
+    banner = html.index('<div id="errorBanner"')
+    overview = html.index('<section class="page active" id="page-overview">')
+    assert banner < overview
+    companion_panel = html.index('id="whatsappCompanionPanel"')
+    action_status = html.index('id="whatsappActionStatus"')
+    qr_wrap = html.index('id="whatsappQrWrap"')
+    assert companion_panel < action_status < qr_wrap
+
+
 def test_academic_signal_filter_is_local_zero_token():
     from modules.whatsapp.companion import filter_group_academic_signals
 

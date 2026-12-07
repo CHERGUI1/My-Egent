@@ -69,6 +69,33 @@ def _patch_pools(monkeypatch, gemini=None, openrouter=None):
     return pools, stored, quota
 
 
+def test_secret_store_lazily_loads_keyring(monkeypatch):
+    import secret_store
+
+    calls = []
+
+    class FakeKeyring:
+        @staticmethod
+        def get_keyring():
+            return SimpleNamespace(priority=1)
+
+        @staticmethod
+        def get_password(service, name):
+            return f"{service}:{name}"
+
+        @staticmethod
+        def set_password(service, name, value):
+            calls.append((service, name, value))
+
+    monkeypatch.setattr(secret_store, "keyring", None)
+    monkeypatch.setattr(secret_store.importlib, "import_module", lambda name: FakeKeyring if name == "keyring" else None)
+
+    assert secret_store.is_writable() is True
+    assert secret_store.get("TOKEN") == "Jarvis:TOKEN"
+    assert secret_store.set_secret("TOKEN", "value") is True
+    assert calls == [("Jarvis", "TOKEN", "value")]
+
+
 def test_add_remove_keys_and_status_are_masked(monkeypatch):
     pools, stored, quota = _patch_pools(monkeypatch)
     gemini_primary = "AIzaStageTwoGeminiKey001"

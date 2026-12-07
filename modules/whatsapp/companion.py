@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import unicodedata
@@ -73,17 +74,56 @@ def _bridge_request(method: str, endpoint: str, *, params: dict[str, Any] | None
 
 def ensure_bridge_running() -> dict[str, Any]:
     import time
+    import psutil
+
+    pid_file = work_dir() / "jarvis-whatsapp.pid"
+
+    def stop_stale_recorded_bridge() -> bool:
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+            process = psutil.Process(pid)
+            args = process.cmdline() or []
+            if not any(Path(arg).name.casefold() == "server.js" for arg in args):
+                return False
+            process.terminate()
+            try:
+                process.wait(timeout=4)
+            except psutil.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+            pid_file.unlink(missing_ok=True)
+            return True
+        except (OSError, ValueError, psutil.Error):
+            return False
+
+    def wait_for_pair_state() -> dict[str, Any]:
+        latest = get_bridge_status()
+        for _ in range(20):
+            if latest.get("connected") or latest.get("hasQR"):
+                break
+            time.sleep(0.25)
+            latest = get_bridge_status()
+        return latest
 
     status = get_bridge_status()
-    if status.get("running"):
+    stale_restarted = False
+    if not status.get("ok"):
+        stale_restarted = stop_stale_recorded_bridge()
+    if status.get("running") and status.get("ok"):
         if not status.get("connected") and not status.get("hasQR"):
             _bridge_request("POST", "/pair", json_body={}, timeout=5)
-            for _ in range(8):
-                time.sleep(0.25)
-                status = get_bridge_status()
-                if status.get("connected") or status.get("hasQR"):
-                    break
+            return wait_for_pair_state()
         return status
+    if status.get("running") and not stale_restarted:
+        return status
+
+    node = shutil.which("node")
+    fallback_node = Path(r"C:\Program Files\nodejs\node.exe")
+    if not node and fallback_node.is_file():
+        node = str(fallback_node)
+    if not node:
+        return {"ok": False, "running": False, "connected": False, "error": "Node.js executable was not found."}
+
     bridge_dir = ROOT / "whatsapp-bridge"
     server = bridge_dir / "server.js"
     if not server.is_file():
@@ -92,21 +132,23 @@ def ensure_bridge_running() -> dict[str, Any]:
         env = os.environ.copy()
         env["JARVIS_WHATSAPP_BRIDGE_TOKEN"] = get_or_create_bridge_token()
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        subprocess.Popen(
-            ["node", "server.js"],
+        process = subprocess.Popen(
+            [node, "server.js"],
             cwd=str(bridge_dir),
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=flags,
         )
+        pid_file.parent.mkdir(parents=True, exist_ok=True)
+        pid_file.write_text(str(process.pid), encoding="utf-8")
     except Exception as exc:
         return {"ok": False, "running": False, "connected": False, "error": f"Could not start bridge ({type(exc).__name__})."}
-    for _ in range(10):
+    for _ in range(20):
         time.sleep(0.25)
         status = get_bridge_status()
-        if status.get("running"):
-            return status
+        if status.get("running") and status.get("ok"):
+            return wait_for_pair_state()
     return get_bridge_status()
 
 

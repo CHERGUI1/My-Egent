@@ -78,8 +78,9 @@
       <button class="nav-item" type="button" data-page="video-studio">🎬 &nbsp;Video Studio</button>
     </nav>
 
+    <div id="errorBanner" class="error-banner" role="status"></div>
+
     <section class="page active" id="page-overview">
-      <div id="errorBanner" class="error-banner" role="status"></div>
       <div class="overview-grid">
         <section class="panel orb-panel">
           <div class="eyebrow">JARVIS live state</div>
@@ -281,6 +282,7 @@
           <button id="disconnectWhatsApp" class="quiet" type="button">Disconnect</button>
           <button id="refreshWhatsAppGroups" class="quiet" type="button">Refresh groups</button>
         </div>
+        <div id="whatsappActionStatus" class="meta" style="margin:6px 0;color:var(--muted)" aria-live="polite"></div>
         <div id="whatsappQrWrap" style="display:none;margin:10px 0"><img id="whatsappQrImage" alt="WhatsApp pairing QR" style="width:220px;height:220px;border:1px solid var(--line);border-radius:10px"></div>
         <div><small style="color:var(--muted)">Study inbox:</small> <code id="whatsappStudyInbox">—</code></div>
         <div style="margin-top:12px"><div class="eyebrow">رادار كروبات الجامعة — قراءة فقط</div><div id="whatsappGroupsList" style="display:grid;gap:6px;margin-top:8px">Loading…</div></div>
@@ -965,20 +967,26 @@
       } catch (e) {}
     }
 
-    let whatsappQrTimer=null;
+    let whatsappQrTimer=null,whatsappQrPolls=0;
+    function stopWhatsappQrPolling(){if(whatsappQrTimer){clearInterval(whatsappQrTimer);whatsappQrTimer=null}}
     async function loadWhatsappStatus(auto=false){
       try{
         const response=await api('/api/whatsapp/status',{cache:'no-store'}),data=await response.json();
         if(!response.ok)throw new Error(data.error||'WhatsApp status unavailable');
-        $('whatsappStatusBadge').textContent=data.connected?'Connected':(data.hasQR?'Waiting for QR scan':(data.running?'Bridge running':'Stopped'));
+        const badge=$('whatsappStatusBadge'),action=$('whatsappActionStatus');
+        if(data.connected){badge.textContent='Connected';action.textContent=[data.userPhoneMasked,data.userName].filter(Boolean).join(' · ');stopWhatsappQrPolling()}
+        else if(data.hasQR){badge.textContent='Waiting for QR scan';action.textContent='Scan the QR code with WhatsApp.'}
+        else if(data.connecting||data.running){badge.textContent='Connecting…';action.textContent='WhatsApp bridge is starting.'}
+        else{badge.textContent=data.lastError||'Stopped';action.textContent=data.lastError||'Start the bridge to request a pairing QR.';stopWhatsappQrPolling()}
         $('whatsappStudyInbox').textContent=data.study_inbox_path||'Documents\\Jarvis_Study_Inbox';
         const chips=(data.vip_contacts||[]).map(name=>`<span style="border:1px solid var(--line);border-radius:999px;padding:5px 8px;font-size:11px">${esc(name)} <button type="button" class="quiet whatsapp-vip-remove" data-contact="${esc(name)}" style="padding:2px 5px">✕</button></span>`).join('');
         $('whatsappVipChips').innerHTML=chips||'<small style="color:var(--muted)">No VIP contacts.</small>';
         const qrWrap=$('whatsappQrWrap'),qrImage=$('whatsappQrImage');
         if(data.qrDataUrl||data.qr_data_url){qrWrap.style.display='block';qrImage.src=data.qrDataUrl||data.qr_data_url}else{qrWrap.style.display='none';qrImage.removeAttribute('src')}
-        if((data.hasQR||data.qrDataUrl||data.qr_data_url)&&auto){if(!whatsappQrTimer)whatsappQrTimer=setInterval(()=>loadWhatsappStatus(true),3000)}
-        else if(whatsappQrTimer){clearInterval(whatsappQrTimer);whatsappQrTimer=null}
-      }catch(error){$('whatsappStatusBadge').textContent='Unavailable';showMessage(error.message,true)}
+        if(auto&&!data.connected&&(data.hasQR||data.connecting||data.running)&&whatsappQrPolls<24){if(!whatsappQrTimer)whatsappQrTimer=setInterval(()=>{whatsappQrPolls++;loadWhatsappStatus(true);if(whatsappQrPolls>=24)stopWhatsappQrPolling()},2500)}
+        else if(!data.connected&&whatsappQrPolls>=24)stopWhatsappQrPolling();
+        else if(!auto||(!data.hasQR&&!data.connecting&&!data.running))stopWhatsappQrPolling();
+      }catch(error){$('whatsappStatusBadge').textContent='Unavailable';$('whatsappActionStatus').textContent=error.message;stopWhatsappQrPolling();showMessage(error.message,true)}
     }
     async function loadWhatsappGroups(){
       try{
@@ -988,7 +996,7 @@
         $('whatsappGroupsList').innerHTML=groups.length?groups.map(group=>`<div style="display:flex;justify-content:space-between;align-items:center;padding:7px 8px;border:1px solid var(--line);border-radius:7px"><span>${esc(group.name||group.jid)}</span><button type="button" class="quiet whatsapp-group-toggle" data-jid="${esc(group.jid||'')}" data-name="${esc(group.name||'')}" data-watch="${group.watched?'0':'1'}">${group.watched?'مراقبة ✓':'مراقبة'}</button></div>`).join(''):'<small style="color:var(--muted)">No participating groups found.</small>';
       }catch(error){$('whatsappGroupsList').innerHTML=`<small style="color:#f87171">${esc(error.message)}</small>`}
     }
-    $('startWhatsAppPair')?.addEventListener('click',async()=>{try{const r=await api('/api/whatsapp/bridge/start',{method:'POST',body:'{}'}),d=await r.json();if(!r.ok&&!d.ok)throw new Error(d.error||'Could not start WhatsApp bridge');await loadWhatsappStatus(true)}catch(e){showMessage(e.message,true)}});
+    $('startWhatsAppPair')?.addEventListener('click',async()=>{const button=$('startWhatsAppPair');button.disabled=true;whatsappQrPolls=0;stopWhatsappQrPolling();$('whatsappStatusBadge').textContent='Connecting…';$('whatsappActionStatus').textContent='Starting local WhatsApp bridge & requesting pairing QR…';try{const r=await api('/api/whatsapp/bridge/start',{method:'POST',body:'{}'}),d=await r.json();if(!r.ok&&!d.ok)throw new Error(d.error||'Could not start WhatsApp bridge');await loadWhatsappStatus(true)}catch(e){$('whatsappActionStatus').textContent=e.message;showMessage(e.message,true)}finally{button.disabled=false}});
     $('disconnectWhatsApp')?.addEventListener('click',async()=>{try{const r=await api('/api/whatsapp/logout',{method:'POST',body:'{}'}),d=await r.json();if(!r.ok&&!d.ok)throw new Error(d.error||'Could not disconnect WhatsApp');await loadWhatsappStatus(false)}catch(e){showMessage(e.message,true)}});
     $('refreshWhatsAppGroups')?.addEventListener('click',loadWhatsappGroups);
     $('addWhatsappVip')?.addEventListener('click',async()=>{const input=$('whatsappVipInput'),contact=(input?.value||'').trim();if(!contact)return;try{const r=await api('/api/whatsapp/vip',{method:'POST',body:JSON.stringify({action:'add',contact})}),d=await r.json();if(!r.ok&&!d.ok)throw new Error(d.error||'Could not add VIP');input.value='';await loadWhatsappStatus(false)}catch(e){showMessage(e.message,true)}});

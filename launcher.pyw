@@ -148,6 +148,11 @@ def main() -> None:
                 ROOT / "agent_core.py",
                 ROOT / "tools.py",
                 ROOT / "tools_vision.py",
+                ROOT / "secret_store.py",
+                ROOT / "mcp_bridge.py",
+                ROOT / "whatsapp_manager.py",
+                ROOT / "modules" / "core" / "key_pool_manager.py",
+                ROOT / "modules" / "whatsapp" / "companion.py",
             ))
         elif script == "main.py":
             _restart_service_if_stale(pid_file, marker, (
@@ -171,6 +176,7 @@ def main() -> None:
 
     # Standalone WhatsApp Multi-Device Bridge
     whatsapp_server = ROOT / "whatsapp-bridge" / "server.js"
+    _restart_service_if_stale(WHATSAPP_PID_FILE, "server.js", (whatsapp_server,))
     if whatsapp_server.is_file() and not _already_running(WHATSAPP_PID_FILE, "server.js"):
         try:
             try:

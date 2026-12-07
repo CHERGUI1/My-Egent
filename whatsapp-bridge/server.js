@@ -83,6 +83,8 @@ function json(res, status, value) {
 let sock = null;
 let running = true;
 let connected = false;
+let connecting = false;
+let lastError = '';
 let currentQRDataUrl = '';
 let userJid = '';
 let userName = '';
@@ -275,6 +277,12 @@ function appendEvent(event) {
 }
 
 async function startWhatsAppBridge() {
+  if (connecting) return;
+  connecting = true;
+  lastError = '';
+  try {
+  try { sock?.end?.(); } catch (_) {}
+  sock = null;
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   let version = [2, 3000, 1015901307];
   try {
@@ -300,9 +308,13 @@ async function startWhatsAppBridge() {
         currentQRDataUrl = await QRCode.toDataURL(update.qr, { width: 400, margin: 2 });
       } catch (_) {
         currentQRDataUrl = '';
+      } finally {
+        connecting = false;
       }
     }
     if (update.connection === 'open') {
+      connecting = false;
+      lastError = '';
       connected = true;
       reconnectCount = 0;
       reconnectBackoffIndex = 0;
@@ -313,9 +325,11 @@ async function startWhatsAppBridge() {
       userPhoneMasked = phone ? `${phone.slice(0, 2)}••••${phone.slice(-3)}` : '';
     }
     if (update.connection === 'close') {
+      connecting = false;
       connected = false;
       currentQRDataUrl = '';
       const statusCode = update.lastDisconnect?.error?.output?.statusCode;
+      lastError = statusCode === DisconnectReason.loggedOut ? 'WhatsApp session logged out.' : 'WhatsApp disconnected; reconnecting.';
       if (statusCode === DisconnectReason.loggedOut) {
         try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch (_) {}
         reconnectTimer = null;
@@ -441,6 +455,13 @@ async function startWhatsAppBridge() {
   });
 
   sock.ev.on('messages.update', () => {});
+  } catch (_) {
+    connecting = false;
+    connected = false;
+    lastError = 'WhatsApp bridge startup failed.';
+    try { sock?.end?.(); } catch (_) {}
+    sock = null;
+  }
 }
 
 async function readJsonBody(req) {
@@ -462,6 +483,8 @@ const server = http.createServer(async (req, res) => {
       ok: true,
       running,
       connected,
+      connecting,
+      lastError,
       hasQR: Boolean(currentQRDataUrl),
       qrDataUrl: connected ? '' : currentQRDataUrl,
       userName,
@@ -621,12 +644,18 @@ const server = http.createServer(async (req, res) => {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
-      startWhatsAppBridge().catch(() => {});
+      if (!connecting) startWhatsAppBridge().catch(() => {});
+    }
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline && !connected && !currentQRDataUrl && connecting) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
     }
     json(res, 200, {
       ok: true,
       running,
       connected,
+      connecting,
+      lastError,
       hasQR: Boolean(currentQRDataUrl),
       qrDataUrl: connected ? '' : currentQRDataUrl,
     });
