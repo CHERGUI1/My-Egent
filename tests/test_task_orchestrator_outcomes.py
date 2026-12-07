@@ -254,3 +254,69 @@ def test_d_e_text_only_replies_are_not_misclassified(monkeypatch, provider, task
     assert result["ok"] is True
     assert result.get("outcome") != "no_effect"
     assert result["message"] == answer
+
+
+def test_web_article_and_images_task_exposes_open_url_and_browser_control():
+    task = "Search web for 'GTA 6 Snow Weather Showcased in Clips Online - Insider Gaming' show images and the article"
+    _, allowed = orchestrator._selected_tool_declarations(task)
+
+    assert "search_web" in allowed
+    assert "open_url" in allowed
+    assert "browser_control" in allowed
+
+
+def test_web_display_request_nudges_and_opens_url_instead_of_false_screen_claim(monkeypatch):
+    task = "Search web for 'GTA 6 Snow Weather Showcased in Clips Online - Insider Gaming' show images and the article"
+    called = []
+
+    def execute_tool(name, arguments):
+        called.append((name, arguments))
+        if name == "search_web":
+            return {"ok": True, "results": [{"url": "https://insider-gaming.com/gta-6-snow-weather/"}]}
+        if name == "open_url":
+            return {"ok": True, "message": "Opened web page in brave."}
+        return {"ok": False}
+
+    monkeypatch.setattr(tools, "execute_tool", execute_tool)
+    route = orchestrator.Route("Gemini", "test-model", "test-key", 0)
+    turns = iter([
+        SimpleNamespace(function_calls=[_gemini_call("search_web", {"query": "GTA 6 Snow Insider Gaming"})], text="", candidates=[]),
+        SimpleNamespace(function_calls=[], text="Here is the article on screen.", candidates=[]),
+        SimpleNamespace(function_calls=[_gemini_call("open_url", {"url": "https://insider-gaming.com/gta-6-snow-weather/"})], text="", candidates=[]),
+        SimpleNamespace(function_calls=[], text="Opened the article on your screen.", candidates=[]),
+    ])
+
+    class FakeClient:
+        class models:
+            @staticmethod
+            def generate_content(**kwargs):
+                return next(turns)
+
+    monkeypatch.setattr(orchestrator.genai, "Client", lambda **kwargs: FakeClient())
+    result = orchestrator._run_gemini(route, task, "", [], {"search_web", "open_url", "browser_control"})
+
+    assert result["ok"] is True
+    assert [name for name, _ in called] == ["search_web", "open_url"]
+
+
+def test_web_display_request_without_opening_browser_returns_no_effect(monkeypatch):
+    task = "اعرض لي صور أو ارتيكل عن تسريبات GTA 6"
+    monkeypatch.setattr(tools, "execute_tool", lambda name, args: {"ok": True, "results": []})
+    route = orchestrator.Route("Gemini", "test-model", "test-key", 0)
+    turns = iter([
+        SimpleNamespace(function_calls=[_gemini_call("search_web", {"query": "GTA 6 leaks"})], text="", candidates=[]),
+        SimpleNamespace(function_calls=[], text="It is in front of you.", candidates=[]),
+        SimpleNamespace(function_calls=[], text="Still claiming it is open.", candidates=[]),
+    ])
+
+    class FakeClient:
+        class models:
+            @staticmethod
+            def generate_content(**kwargs):
+                return next(turns)
+
+    monkeypatch.setattr(orchestrator.genai, "Client", lambda **kwargs: FakeClient())
+    result = orchestrator._run_gemini(route, task, "", [], {"search_web", "open_url"})
+
+    assert result["ok"] is False
+    assert result["outcome"] == "no_effect"
