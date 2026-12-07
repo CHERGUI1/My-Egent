@@ -173,10 +173,16 @@ def main() -> None:
     whatsapp_server = ROOT / "whatsapp-bridge" / "server.js"
     if whatsapp_server.is_file() and not _already_running(WHATSAPP_PID_FILE, "server.js"):
         try:
+            try:
+                from modules.whatsapp.companion import get_or_create_bridge_token
+                bg_env["JARVIS_WHATSAPP_BRIDGE_TOKEN"] = get_or_create_bridge_token()
+            except Exception:
+                pass
             log_fp = (WORK / "jarvis-whatsapp.log").open("a", encoding="utf-8")
             node_proc = subprocess.Popen(
                 ["node", "server.js"],
                 cwd=ROOT / "whatsapp-bridge",
+                env=bg_env,
                 stdout=log_fp,
                 stderr=log_fp,
                 creationflags=flags,

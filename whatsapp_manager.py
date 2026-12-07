@@ -27,12 +27,40 @@ from config import MODEL_ROLE_FAST_TOOLS, get_api_keys
 import android_manager
 
 ROOT = Path(__file__).resolve().parent
-CONTACTS_FILE = ROOT / "work" / "contacts.json"
-CACHE_DIR = ROOT / "work"
+WORK_DIR = Path(os.environ.get("JARVIS_WORK_DIR") or ROOT / "work").expanduser().resolve()
+CONTACTS_FILE = WORK_DIR / "contacts.json"
+CACHE_DIR = WORK_DIR
 CACHE_DIR.mkdir(exist_ok=True)
 NOTIFICATIONS_LOG = CACHE_DIR / "whatsapp_notifications.json"
 
 BRIDGE_URL = os.getenv("JARVIS_WHATSAPP_BRIDGE_URL", "http://127.0.0.1:8767").rstrip("/")
+
+from modules.whatsapp.companion import (
+    bridge_headers,
+    ensure_bridge_running,
+    get_bridge_status as _companion_get_bridge_status,
+    get_status as _companion_get_status,
+    get_groups,
+    get_group_feed,
+    get_events,
+    ack_events,
+    set_watched_group,
+    get_study_inbox_path,
+    filter_group_academic_signals,
+    get_whatsapp_group_digest,
+    manage_whatsapp_watched_groups,
+    inspect_whatsapp_study_image,
+    outgoing_target_is_blocked,
+    logout,
+)
+
+
+def get_status() -> dict[str, Any]:
+    return _companion_get_status()
+
+
+def get_bridge_status() -> dict[str, Any]:
+    return _companion_get_bridge_status()
 
 
 def _read_contacts() -> dict[str, str]:
@@ -77,27 +105,21 @@ def resolve_contact_phone(target: str) -> tuple[str, str | None]:
     return clean_target, None
 
 
-def get_bridge_status() -> dict[str, Any]:
-    """Checks the health and connection status of the standalone Baileys bridge."""
-    try:
-        with httpx.Client(timeout=1.5) as client:
-            resp = client.get(f"{BRIDGE_URL}/status")
-            if resp.status_code == 200:
-                return resp.json()
-    except Exception:
-        pass
-    return {"ok": False, "connected": False, "running": False}
-
-
 def send_via_bridge(phone_digits: str, message: str) -> dict[str, Any] | None:
     """Sends a message via the standalone Baileys bridge (phone independent)."""
+    if outgoing_target_is_blocked(phone_digits):
+        return {"ok": False, "error": "Sending to groups, broadcasts, or channels is permanently blocked."}
     status = get_bridge_status()
     if not status.get("connected"):
         return None
 
     try:
         with httpx.Client(timeout=10.0) as client:
-            resp = client.post(f"{BRIDGE_URL}/send", json={"to": phone_digits, "text": message})
+            resp = client.post(
+                f"{BRIDGE_URL}/send",
+                json={"to": phone_digits, "text": message},
+                headers=bridge_headers(),
+            )
             if resp.status_code == 200:
                 data = resp.json()
                 if data.get("ok"):
@@ -114,6 +136,8 @@ def send_via_bridge(phone_digits: str, message: str) -> dict[str, Any] | None:
 
 def send_file_via_bridge(phone_digits: str, file_path: str, caption: str = "") -> dict[str, Any] | None:
     """Send an approved local file through the linked WhatsApp bridge."""
+    if outgoing_target_is_blocked(phone_digits):
+        return {"ok": False, "error": "Sending to groups, broadcasts, or channels is permanently blocked."}
     path = Path(file_path).expanduser().resolve()
     if not path.is_file():
         return {"ok": False, "error": f"Attachment file was not found: {file_path}"}
@@ -122,9 +146,11 @@ def send_file_via_bridge(phone_digits: str, file_path: str, caption: str = "") -
         return {"ok": False, "error": "WhatsApp bridge is not connected; the file was not sent."}
     try:
         with httpx.Client(timeout=30.0) as client:
-            resp = client.post(f"{BRIDGE_URL}/send-file", json={
-                "to": phone_digits, "filePath": str(path), "caption": caption,
-            })
+            resp = client.post(
+                f"{BRIDGE_URL}/send-file",
+                json={"to": phone_digits, "filePath": str(path), "caption": caption},
+                headers=bridge_headers(),
+            )
             data = resp.json()
             if resp.status_code == 200 and data.get("ok"):
                 return {
@@ -176,7 +202,7 @@ def get_whatsapp_notifications() -> dict[str, Any]:
     if bridge.get("connected"):
         try:
             with httpx.Client(timeout=2.0) as client:
-                resp = client.get(f"{BRIDGE_URL}/notifications")
+                resp = client.get(f"{BRIDGE_URL}/notifications", headers=bridge_headers())
                 if resp.status_code == 200:
                     data = resp.json()
                     notifs = data.get("notifications", [])
@@ -389,7 +415,7 @@ def read_whatsapp_chat(contact_or_phone: str, max_messages: int = 15) -> dict[st
     if bridge.get("connected"):
         try:
             with httpx.Client(timeout=2.0) as client:
-                resp = client.get(f"{BRIDGE_URL}/chat?phone={phone_digits}")
+                resp = client.get(f"{BRIDGE_URL}/chat?phone={phone_digits}", headers=bridge_headers())
                 if resp.status_code == 200:
                     data = resp.json()
                     msgs = data.get("messages", [])
@@ -482,7 +508,7 @@ def get_latest_voice_note(contact: str = "") -> dict[str, Any] | None:
                 else:
                     params["name"] = contact
             with httpx.Client(timeout=2.0) as client:
-                resp = client.get(f"{BRIDGE_URL}/latest-voice-note", params=params)
+                resp = client.get(f"{BRIDGE_URL}/latest-voice-note", params=params, headers=bridge_headers())
                 if resp.status_code == 200:
                     data = resp.json()
                     if data.get("ok") and data.get("voiceNote"):
@@ -706,6 +732,7 @@ def send_voice_note(contact_or_phone: str, text: str, voice: str = "") -> dict[s
             resp = client.post(
                 f"{BRIDGE_URL}/send-voice",
                 json={"to": phone_digits, "audioPath": str(ogg_path)},
+                headers=bridge_headers(),
             )
             if resp.status_code == 200:
                 data = resp.json()

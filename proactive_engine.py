@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 import threading
 from collections import defaultdict
@@ -42,6 +43,84 @@ _GAME_TITLES = (
     "valorant", "counter-strike", "cs2", "league of legends", "fortnite",
     "gta", "apex", "overwatch", "cyberpunk",
 )
+
+
+def _check_whatsapp_companion_events() -> dict[str, Any]:
+    """Privacy-safe bridge event triage: sender only for VIP alerts."""
+    processed = {"checked": False, "alerts": 0, "commands": 0}
+    try:
+        from modules.whatsapp.companion import get_events, ack_events
+
+        response = get_events()
+        events = response.get("events", []) if isinstance(response, dict) else []
+        if not isinstance(events, list) or not events:
+            processed["checked"] = True
+            return processed
+
+        import whatsapp_manager
+
+        vips = [str(item).strip() for item in whatsapp_manager.get_vip_contacts()]
+        ack_ids: list[str] = []
+        game_active = is_fullscreen_game_active()
+        mode = get_proactive_mode()
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            event_id = str(event.get("id", "")).strip()
+            if event.get("type") == "direct_message":
+                phone = re.sub(r"[^\d]", "", str(event.get("phone", "")))
+                sender = str(event.get("sender", "")).strip() or "Kontact"
+                folded_sender = sender.casefold()
+                is_vip = any(
+                    (phone and phone in re.sub(r"[^\d]", "", str(vip)))
+                    or folded_sender in str(vip).casefold()
+                    for vip in vips
+                )
+                if is_vip:
+                    kind = "voice note" if event.get("hasAudio") else "text message"
+                    if game_active or mode == "quiet":
+                        message = f"[WHATSAPP_VIP_ALERT] VIP WhatsApp {kind} from {sender} (do NOT read content; speak <=5 words only)."
+                    else:
+                        message = f"[WHATSAPP_VIP_ALERT] WhatsApp {kind} arrived from {sender}; ask if Sir wants it read or summarized."
+                    if enqueue_suggestion(message):
+                        processed["alerts"] += 1
+                if event_id:
+                    ack_ids.append(event_id)
+            elif event.get("type") == "self_command":
+                command = str(event.get("commandText", "")).strip()
+                folded = command.casefold()
+                prayer_or_time = any(
+                    cue in folded
+                    for cue in ("فكرني", "ذكرني", "remind", "prayer", "صلاة", "فجر", "ظهر", "عصر", "مغرب", "عشاء", "امتحان", "deadline")
+                )
+                if prayer_or_time:
+                    try:
+                        minutes_match = re.search(r"(?:بعد\s*)?(\d+)\s*(?:دقيقة|دقائق|min|minutes?|hour|ساعة)", folded)
+                        minutes = 60
+                        if minutes_match:
+                            value = int(minutes_match.group(1))
+                            minutes = value * 60 if "hour" in folded or "ساعة" in folded else value
+                        if minutes_match:
+                            from modules.core.local_reminder import schedule_local_reminder
+
+                            schedule_local_reminder(minutes, command, priority="high" if any(
+                                cue in folded for cue in ("صلاة", "فجر", "ظهر", "عصر", "مغرب", "عشاء", "امتحان", "deadline")
+                            ) else "normal")
+                        else:
+                            from modules.core.companion_notebook import save_commitment
+
+                            save_commitment(command, category="reminder", next_step="Acknowledge this reminder.")
+                        processed["commands"] += 1
+                    except Exception:
+                        pass
+                if event_id:
+                    ack_ids.append(event_id)
+        if ack_ids:
+            ack_events(ack_ids)
+        processed["checked"] = True
+    except Exception:
+        processed["checked"] = True
+    return processed
 
 
 def _work_dir() -> Path:
@@ -304,6 +383,7 @@ def _watcher_loop() -> None:
                 _check_app_context(app)
             _check_time_context()
             _check_routine_triggers()
+            _check_whatsapp_companion_events()
             maybe_enqueue_startup_briefing()
             _check_session_break()
 

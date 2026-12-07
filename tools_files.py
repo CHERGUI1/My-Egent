@@ -363,6 +363,23 @@ def _resolve_approved_path(value: str | None, *, must_be_file: bool = False, per
         candidates = [DEFAULT_FILE_ROOT / candidate]
     for item in candidates:
         resolved = item.resolve()
+        study_override = str(os.environ.get("JARVIS_STUDY_INBOX_DIR", "")).strip()
+        study_root = (
+            Path(study_override).expanduser().resolve()
+            if study_override
+            else (Path.home() / "Documents" / "Jarvis_Study_Inbox").resolve()
+        )
+        if permission == "read":
+            try:
+                resolved.relative_to(study_root)
+                if "work" in {part.lower() for part in resolved.parts}:
+                    continue
+                if resolved.name.lower() in EXCLUDED_FILENAMES:
+                    continue
+                if not must_be_file or resolved.is_file():
+                    return resolved
+            except ValueError:
+                pass
         if any(part.lower() in EXCLUDED_DIRECTORIES for part in resolved.parts) or resolved.name.lower() in EXCLUDED_FILENAMES:
             continue
         authorized = folder_policy.authorize(resolved, permission)

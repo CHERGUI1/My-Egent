@@ -439,6 +439,7 @@ PHONE_ALLOWED_TOOL_NAMES = {
     "schedule_voice_reminder", "list_voice_reminders", "cancel_voice_reminder",
     "local_timer_reminder",
     "acknowledge_reminder", "save_commitment", "update_commitment", "get_companion_briefing",
+    "get_whatsapp_group_digest", "manage_whatsapp_watched_groups", "inspect_whatsapp_study_image",
     "create_discord_channel", "edit_discord_channel", "create_discord_thread", "manage_discord_message", "create_discord_poll",
     "create_discord_category", "configure_discord_server", "delete_discord_channel", "delete_discord_message", "create_discord_role", "assign_discord_role",
 

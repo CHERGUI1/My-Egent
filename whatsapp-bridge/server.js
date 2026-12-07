@@ -1,12 +1,6 @@
-/**
- * Standalone WhatsApp Multi-Device Companion Bridge for JARVIS.
- * Connects directly to WhatsApp via Baileys Multi-Device protocol.
- * Operates 24/7 independently of the user's phone battery.
- * Automatically downloads, stores, and auto-cleans voice notes.
- */
-
-const http = require('http');
+const crypto = require('crypto');
 const fs = require('fs');
+const http = require('http');
 const path = require('path');
 const pino = require('pino');
 const QRCode = require('qrcode');
@@ -19,496 +13,618 @@ const {
   downloadMediaMessage,
 } = require('@whiskeysockets/baileys');
 
-// Keep WhatsApp's local bridge separate from Jarvis's authenticated dashboard
-// (which owns port 8765). The port remains configurable for existing setups.
 const PORT = Number(process.env.JARVIS_WHATSAPP_PORT || 8767);
 const ROOT_DIR = path.resolve(__dirname, '..');
+const WORK_DIR = process.env.JARVIS_WORK_DIR
+  ? path.resolve(process.env.JARVIS_WORK_DIR)
+  : path.join(ROOT_DIR, 'work');
 const AUTH_DIR = path.resolve(__dirname, 'auth_info');
-const OUTPUTS_DIR = path.resolve(ROOT_DIR, 'outputs');
-const QR_PATH = path.resolve(OUTPUTS_DIR, 'whatsapp_qr.png');
-const DESKTOP_QR = path.resolve(process.env.USERPROFILE || 'C:\\Users\\user', 'Desktop', 'WhatsApp_Link_QR.png');
-const INBOX_LOG = path.resolve(ROOT_DIR, 'work', 'whatsapp_inbox.json');
-const VOICE_DIR = path.resolve(ROOT_DIR, 'work', 'voice_notes');
+const INBOX_FILE = path.join(WORK_DIR, 'whatsapp_inbox.json');
+const GROUP_FEED_FILE = path.join(WORK_DIR, 'whatsapp_group_feed.json');
+const WATCHED_GROUPS_FILE = path.join(WORK_DIR, 'whatsapp_watched_groups.json');
+const EVENTS_FILE = path.join(WORK_DIR, 'whatsapp_events.json');
+const HASHES_FILE = path.join(WORK_DIR, 'whatsapp_saved_hashes.json');
+const VOICE_DIR = path.join(WORK_DIR, 'voice_notes');
+const TOKEN_FILE = path.join(WORK_DIR, 'whatsapp_bridge_token.txt');
 
-// Prevent Node from exiting on unhandled promise rejections or socket drops
-process.on('uncaughtException', (err) => {
-  console.error('[bridge uncaughtException]:', err);
-});
-process.on('unhandledRejection', (reason, promise) => {
-  console.error('[bridge unhandledRejection]:', reason);
-});
-setInterval(() => {}, 60000);
+function ensureDir(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+}
 
-// Ensure required directories exist
-if (!fs.existsSync(AUTH_DIR)) fs.mkdirSync(AUTH_DIR, { recursive: true });
-if (!fs.existsSync(OUTPUTS_DIR)) fs.mkdirSync(OUTPUTS_DIR, { recursive: true });
-if (!fs.existsSync(VOICE_DIR)) fs.mkdirSync(VOICE_DIR, { recursive: true });
+ensureDir(WORK_DIR);
+ensureDir(AUTH_DIR);
+ensureDir(VOICE_DIR);
 
-let sock = null;
-let currentQR = null;
-let currentQRDataUrl = null;
-let isConnected = false;
-let userJid = null;
-let userName = null;
-
-// In-memory message store: { [jid]: [ { id, fromMe, sender, text, timestamp } ] }
-const chatHistory = {};
-const incomingNotifications = [];
-
-function cleanOldVoiceNotes() {
+function readJson(file, fallback) {
   try {
-    const files = fs.readdirSync(VOICE_DIR).map((f) => {
-      const fullPath = path.join(VOICE_DIR, f);
-      const stat = fs.statSync(fullPath);
-      return { path: fullPath, time: stat.mtimeMs };
-    });
-    files.sort((a, b) => a.time - b.time);
-    const now = Date.now();
-    const maxAge = 24 * 60 * 60 * 1000; // 24-hour retention
-
-    for (const file of files) {
-      if (now - file.time > maxAge || files.length > 25) {
-        try {
-          fs.unlinkSync(file.path);
-          files.shift();
-        } catch (_) {}
-      }
-    }
-  } catch (err) {
-    console.error('[bridge] Error during voice note auto-clean:', err.message);
+    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return value == null ? fallback : value;
+  } catch (_) {
+    return fallback;
   }
 }
 
-function loadInbox() {
+function atomicWrite(file, value) {
+  ensureDir(path.dirname(file));
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2), 'utf8');
+  fs.renameSync(tmp, file);
+}
+
+function getBridgeToken() {
+  const configured = String(process.env.JARVIS_WHATSAPP_BRIDGE_TOKEN || '').trim();
+  if (configured.length >= 32) return configured;
   try {
-    if (fs.existsSync(INBOX_LOG)) {
-      const data = JSON.parse(fs.readFileSync(INBOX_LOG, 'utf8'));
-      if (Array.isArray(data)) {
-        incomingNotifications.push(...data.slice(-50));
+    const existing = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
+    if (existing.length >= 32) return existing;
+  } catch (_) {}
+  const token = crypto.randomBytes(32).toString('hex');
+  ensureDir(path.dirname(TOKEN_FILE));
+  fs.writeFileSync(TOKEN_FILE, token, 'utf8');
+  try { fs.chmodSync(TOKEN_FILE, 0o600); } catch (_) {}
+  return token;
+}
+
+const BRIDGE_TOKEN = getBridgeToken();
+
+function authorized(req) {
+  const supplied = String(req.headers['x-jarvis-bridge-token'] || '');
+  if (!supplied) return false;
+  const a = Buffer.from(supplied);
+  const b = Buffer.from(BRIDGE_TOKEN);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function json(res, status, value) {
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(value));
+}
+
+let sock = null;
+let running = true;
+let connected = false;
+let currentQRDataUrl = '';
+let userJid = '';
+let userName = '';
+let userPhoneMasked = '';
+let reconnectCount = 0;
+let reconnectTimer = null;
+let reconnectBackoffIndex = 0;
+const reconnectDelays = [5000, 15000, 45000, 120000];
+
+const chatHistory = {};
+let incomingNotifications = Array.isArray(readJson(INBOX_FILE, [])) ? readJson(INBOX_FILE, []) : [];
+let watchedGroups = Array.isArray(readJson(WATCHED_GROUPS_FILE, [])) ? read(WATCHED_GROUPS_FILE, []) : [];
+let groupFeed = readJson(GROUP_FEED_FILE, {});
+let eventItems = Array.isArray(readJson(EVENTS_FILE, [])) ? readJson(EVENTS_FILE, []) : [];
+let savedHashes = readJson(HASHES_FILE, {});
+let groupsCache = { at: 0, groups: [] };
+const outgoingSendTimes = [];
+
+function read(file, fallback) {
+  return readJson(file, fallback);
+}
+
+function stripDevice(raw) {
+  return String(raw || '').replace(/:\d+$/, '').replace(/[^\d]/g, '');
+}
+
+function bareUserJids() {
+  const phone = stripDevice(sock && sock.user ? sock.user.id : '');
+  const lid = stripDevice(sock && sock.user ? sock.user.lid : '');
+  return {
+    phoneJid: phone ? `${phone}@s.whatsapp.net` : '',
+    lidJid: lid ? `${lid}@s.whatsapp.net`.replace('@s.whatsapp.net', '@lid') : '',
+  };
+}
+
+function saveWatchedGroups() {
+  atomicWrite(WATCHED_GROUPS_FILE, watchedGroups);
+}
+
+function pruneVoiceNotes() {
+  try {
+    const now = Date.now();
+    const files = fs.readdirSync(VOICE_DIR).map((name) => {
+      const full = path.join(VOICE_DIR, name);
+      const stat = fs.statSync(full);
+      return { full, mtime: stat.mtimeMs };
+    }).sort((a, b) => b.mtime - a.mtime);
+    for (let index = 0; index < files.length; index += 1) {
+      const file = files[index];
+      if (now - file.mtime > 24 * 60 * 60 * 1000 || index >= 25) {
+        fs.unlinkSync(file.full);
       }
     }
   } catch (_) {}
 }
 
-function saveInbox() {
-  try {
-    fs.writeFileSync(INBOX_LOG, JSON.stringify(incomingNotifications.slice(-50), null, 2), 'utf8');
-  } catch (err) {
-    console.error('[bridge] Error saving inbox:', err.message);
-  }
+function sanitizeSegment(value, fallback = 'unnamed') {
+  let clean = String(value || fallback).normalize('NFKC')
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+    .replace(/\.\.+/g, '_')
+    .replace(/^\s+|\s+$/g, '')
+    .slice(0, 80);
+  return clean || fallback;
 }
 
-loadInbox();
-cleanOldVoiceNotes();
+function studyInbox() {
+  if (process.env.JARVIS_STUDY_INBOX_DIR) {
+    return path.resolve(process.env.JARVIS_STUDY_INBOX_DIR);
+  }
+  return path.join(process.env.USERPROFILE || process.env.HOME || process.cwd(), 'Documents', 'Jarvis_Study_Inbox');
+}
+
+function resolvedInboxSegment(groupName) {
+  const root = path.resolve(studyInbox());
+  ensureDir(root);
+  return { root, groupRoot: path.resolve(root, sanitizeSegment(groupName)) };
+}
+
+async function saveStudyAttachment(message, content, groupName) {
+  const document = content.documentMessage || content.documentWithCaptionMessage?.documentMessage;
+  const image = content.imageMessage;
+  if (!document && !image) return null;
+  if (document) {
+    const mime = String(document.mimetype || '').toLower();
+    const filename = String(document.fileName || 'document');
+    const ext = path.extname(filename).toLowerCase();
+    if (!['.pdf', '.docx', '.pptx', '.xlsx', '.txt'].includes(ext)) return null;
+    if (Number(document.fileLength || 0) > 25 * 1024 * 1024) return null;
+    if (mime.includes('archive') || mime.includes('executable')) return null;
+  } else {
+    if (Number(image.fileLength || 0) > 10 * 1024 * 1024) return null;
+  }
+
+  let mimetype = '';
+  let originalName = '';
+  if (document) {
+    mimetype = String(document.mimetype || '');
+    originalName = String(document.fileName || 'document');
+  } else {
+    mimetype = String(image.mimetype || '');
+    originalName = 'image';
+  }
+  let ext = path.extname(originalName).toLower();
+  if (!ext && image) {
+    if (mimetype.includes('jpeg')) ext = '.jpg';
+    else if (mimetype.includes('png')) ext = '.png';
+    else if (mimetype.includes('webp')) ext = '.webp';
+  }
+  if (image && !['.jpg', '.jpeg', '.png', '.webp'].includes(ext)) return null;
+
+  const data = await downloadMediaMessage(
+    message,
+    'buffer',
+    {},
+    { logger: pino({ level: 'silent' }), reuploadRequest: sock && sock.updateMediaMessage },
+  );
+  if (!Buffer.isBuffer(data) || data.length === 0) return null;
+  const sha = crypto.createHash('sha256').update(data).digest('hex');
+  savedHashes = readJson(HASHES_FILE, {});
+  if (savedHashes[sha] && fs.existsSync(savedHashes[sha].savedPath)) return savedHashes[sha].savedPath;
+
+  const { root, groupRoot } = resolvedInboxSegment(groupName);
+  const subdir = image ? 'Images' : 'Docs';
+  const targetDir = path.resolve(groupRoot, subdir);
+  const resolvedTargetDir = path.resolve(targetDir);
+  if (!resolvedTargetDir.startsWith(root + path.sep)) return null;
+  ensureDir(resolvedTargetDir);
+  const safeName = sanitizeSegment(path.basename(originalName, ext) || (image ? 'image' : 'document'), 'file') + ext;
+  let target = path.resolve(resolvedTargetDir, safeName);
+  if (!target.startsWith(resolvedTargetDir + path.sep)) return null;
+  let counter = 1;
+  while (fs.existsSync(target)) {
+    const stem = path.basename(safeName, ext);
+    target = path.resolve(resolvedTargetDir, `${stem}_${counter}${ext}`);
+    counter += 1;
+  }
+  fs.writeFileSync(target, data, { mode: 0o600 });
+  savedHashes[sha] = { savedPath: target };
+  atomicWrite(HASHES_FILE, savedHashes);
+  return target;
+}
+
+function normalizedPhoneJid(raw) {
+  const digits = String(raw || '').replace(/\D/g, '');
+  return digits.length >= 8 && digits.length <= 15 ? `${digits}@s.whatsapp.net` : '';
+}
+
+function individualTarget(raw) {
+  const value = String(raw || '').trim();
+  const digits = value.replace(/\D/g, '');
+  if (value.endsWith('@g.us') || value.endsWith('@newsletter') || value.endsWith('@broadcast')) return null;
+  if (digits.length < 8 || digits.length > 15) return null;
+  return `${digits}@s.whatsapp.net`;
+}
+
+let outgoingIndex = 0;
+function rateLimitSend() {
+  const now = Date.now();
+  while (outgoingSendTimes.length && now - outgoingSendTimes[0] > 60 * 60 * 1000) outgoingSendTimes.shift();
+  if (outgoingSendTimes.length >= 20) {
+    return { ok: false, error: 'WhatsApp outgoing hourly limit reached (20 messages).' };
+  }
+  if (outgoingSendTimes.length && now - outgoingSendTimes[outgoingSendTimes.length - 1] < 4000) {
+    return { ok: false, error: 'WhatsApp outgoing rate limit: wait at least 4 seconds.' };
+  }
+  outgoingSendTimes.push(now);
+  outgoingIndex += 1;
+  return { ok: true };
+}
+
+function watchedGroupByJid(jid) {
+  return watchedGroups.find((item) => String(item.jid) === jid);
+}
+
+function appendGroupFeed(entry) {
+  const jid = entry.groupJid;
+  const cut = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  let rows = Array.isArray(groupFeed[jid]) ? groupFeed[jid] : [];
+  rows = rows.filter((row) => Number(row.timestamp || 0) >= cut);
+  if (!rows.some((row) => row.id === entry.id)) rows.push(entry);
+  rows = rows.slice(-300);
+  groupFeed[jid] = rows;
+  atomicWrite(GROUP_FEED_FILE, groupFeed);
+}
+
+function appendEvent(event) {
+  if (!eventItems.some((item) => item.id === event.id)) eventItems.push(event);
+  eventItems = eventItems.slice(-500);
+  atomicWrite(EVENTS_FILE, eventItems);
+}
 
 async function startWhatsAppBridge() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   let version = [2, 3000, 1015901307];
   try {
-    const v = await fetchLatestBaileysVersion();
-    if (v && v.version) version = v.version;
+    const fetched = await fetchLatestBaileysVersion();
+    if (fetched && fetched.version) version = fetched.version;
   } catch (_) {}
 
   sock = makeWASocket({
     version,
     logger: pino({ level: 'silent' }),
-    printQRInTerminal: false,
     auth: state,
-    browser: ['JARVIS Majordomo', 'Chrome', '120.0.0'],
+    browser: ['JARVIS Companion', 'Chrome', '120.0.0'],
+    markOnlineOnConnect: false,
     syncFullHistory: false,
+    printQRInTerminal: false,
     generateHighQualityLinkPreview: false,
   });
 
   sock.ev.on('creds.update', saveCreds);
-
   sock.ev.on('connection.update', async (update) => {
-    const { connection, lastDisconnect, qr } = update;
-
-    if (qr) {
-      currentQR = qr;
-      console.log('[bridge] New QR Code generated. Saving to image...');
+    if (update.qr) {
       try {
-        currentQRDataUrl = await QRCode.toDataURL(qr, { width: 400, margin: 2 });
-        await QRCode.toFile(QR_PATH, qr, { width: 500, margin: 2 });
-        await QRCode.toFile(DESKTOP_QR, qr, { width: 500, margin: 2 });
-      } catch (err) {
-        console.error('[bridge] Failed to save QR image:', err.message);
+        currentQRDataUrl = await QRCode.toDataURL(update.qr, { width: 400, margin: 2 });
+      } catch (_) {
+        currentQRDataUrl = '';
       }
     }
-
-    if (connection === 'close') {
-      isConnected = false;
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-      console.log(`[bridge] Connection closed (code: ${statusCode}). Reconnecting: ${shouldReconnect}`);
-      if (shouldReconnect) {
-        setTimeout(startWhatsAppBridge, 3000);
-      } else {
-        console.log('[bridge] Device logged out. Clearing auth directory.');
-        try {
-          fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-        } catch (_) {}
-        setTimeout(startWhatsAppBridge, 3000);
-      }
-    } else if (connection === 'open') {
-      isConnected = true;
-      currentQR = null;
-      currentQRDataUrl = null;
+    if (update.connection === 'open') {
+      connected = true;
+      reconnectCount = 0;
+      reconnectBackoffIndex = 0;
+      currentQRDataUrl = '';
       userJid = sock.user?.id || '';
-      userName = sock.user?.name || 'JARVIS User';
-      console.log(`[bridge] WhatsApp connected successfully! Account: ${userJid} (${userName})`);
-
-      try {
-        if (fs.existsSync(DESKTOP_QR)) fs.unlinkSync(DESKTOP_QR);
-      } catch (_) {}
+      userName = sock.user?.name || '';
+      const phone = stripDevice(userJid);
+      userPhoneMasked = phone ? `${phone.slice(0, 2)}••••${phone.slice(-3)}` : '';
+    }
+    if (update.connection === 'close') {
+      connected = false;
+      currentQRDataUrl = '';
+      const statusCode = update.lastDisconnect?.error?.output?.statusCode;
+      if (statusCode === DisconnectReason.loggedOut) {
+        try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch (_) {}
+        reconnectTimer = null;
+        return;
+      }
+      const base = reconnectDelays[Math.min(reconnectBackoffIndex, reconnectDelays.length - 1)];
+      reconnectBackoffIndex = Math.min(reconnectBackoffIndex + 1, reconnectDelays.length - 1);
+      const jitter = base * (0.85 + Math.random() * 0.30);
+      reconnectTimer = setTimeout(startWhatsAppBridge, jitter);
     }
   });
 
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    for (const msg of messages) {
-      if (!msg.message) continue;
-
-      const remoteJid = msg.key.remoteJid || '';
-      const fromMe = Boolean(msg.key.fromMe);
-      const pushName = msg.pushName || '';
-
+  sock.ev.on('messages.upsert', async ({ messages }) => {
+    for (const msg of messages || []) {
+      if (!msg.message || msg.key?.remoteJid === 'status@broadcast') continue;
+      const remoteJid = String(msg.key.remoteJid || '');
+      if (remoteJid.endsWith('@newsletter')) continue;
       const content = msg.message;
-      const isAudio = Boolean(content.audioMessage);
-      const text =
-        content.conversation ||
-        content.extendedTextMessage?.text ||
-        content.imageMessage?.caption ||
-        content.videoMessage?.caption ||
-        (isAudio ? '[Voice Note / Audio]' : '') ||
-        '';
-
-      if (!text && !isAudio) continue;
+      const fromMe = Boolean(msg.key.fromMe);
+      const text = content.conversation
+        || content.extendedTextMessage?.text
+        || content.imageMessage?.caption
+        || content.documentWithCaptionMessage?.caption
+        || content.documentMessage?.caption
+        || '';
 
       const timestamp = msg.messageTimestamp ? Number(msg.messageTimestamp) * 1000 : Date.now();
-      const cleanPhone = remoteJid.replace('@s.whatsapp.net', '').replace('@lid', '').replace('@g.us', '');
-
-      let audioPath = null;
-      let audioSeconds = 0;
-
-      // Automatically download and cache voice note audio
-      if (isAudio) {
-        try {
-          console.log(`[bridge] Downloading incoming voice note from ${pushName || cleanPhone}...`);
-          const buffer = await downloadMediaMessage(
-            msg,
-            'buffer',
-            {},
-            { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
-          );
-          const safeId = (msg.key.id || String(Date.now())).replace(/[^a-zA-Z0-9_-]/g, '');
-          const audioFileName = `voice_${safeId}.ogg`;
-          audioPath = path.resolve(VOICE_DIR, audioFileName);
-          fs.writeFileSync(audioPath, buffer);
-          audioSeconds = content.audioMessage.seconds || 0;
-          cleanOldVoiceNotes();
-          console.log(`[bridge] Voice note saved: ${audioPath} (${audioSeconds}s)`);
-        } catch (err) {
-          console.error('[bridge] Failed to download voice note:', err.message);
+      const ids = bareUserJids();
+      if (fromMe && (remoteJid === ids.phoneJid || remoteJid === ids.lidJid)) {
+        const trimmed = text.trim();
+        if (/^(جارفيس|jarvis)/i.test(trimmed) || trimmed.startsWith('#')) {
+          const commandText = trimmed.replace(/^(جارفيس|jarvis)/i, '').replace(/^#+\s*/, '').trim();
+          if (commandText) appendEvent({
+            id: msg.key.id,
+            type: 'self_command',
+            text: trimmed,
+            commandText,
+            timestamp,
+            savedFilePath: '',
+          });
         }
+        continue;
       }
 
-      const entry = {
-        id: msg.key.id,
-        remoteJid,
-        phone: cleanPhone,
-        sender: pushName || cleanPhone,
-        fromMe,
-        text,
-        timestamp,
-        date: new Date(timestamp).toLocaleTimeString(),
-        hasAudio: isAudio,
-        audioPath,
-        seconds: audioSeconds,
-      };
+      if (remoteJid.endsWith('@g.us')) {
+        const watched = watchedGroupByJid(remoteJid);
+        if (!watched) continue;
+        let savedPath = '';
+        if (!content.stickerMessage && !content.videoMessage && !content.audioMessage) {
+          try {
+            savedPath = await saveStudyAttachment(msg, content, watched.name || remoteJid) || '';
+          } catch (_) {}
+        }
+        const sender = msg.pushName || remoteJid;
+        appendGroupFeed({
+          id: msg.key.id,
+          groupJid: remoteJid,
+          groupName: watched.name || remoteJid,
+          sender,
+          text,
+          timestamp,
+          hasMedia: Boolean(content.imageMessage || content.documentMessage || content.documentWithCaptionMessage),
+          mediaType: content.imageMessage ? 'image' : (content.documentMessage || content.documentWithCaptionMessage ? 'document' : ''),
+          savedPath,
+        });
+        continue;
+      }
 
-      if (!chatHistory[remoteJid]) chatHistory[remoteJid] = [];
-      chatHistory[remoteJid].push(entry);
-      if (chatHistory[remoteJid].length > 50) chatHistory[remoteJid].shift();
-
-      if (!fromMe && !remoteJid.endsWith('@g.us')) {
-        console.log(`[bridge] Message from ${entry.sender}: "${entry.text}"`);
+      if (!fromMe) {
+        let audioPath = '';
+        let seconds = 0;
+        if (content.audioMessage) {
+          seconds = Number(content.audioMessage.seconds || 0);
+          const size = Number(content.audioMessage.fileLength || 0);
+          if (size <= 10 * 1024 * 1024) {
+            try {
+              pruneVoiceNotes();
+              const buffer = await downloadMediaMessage(
+                msg,
+                'buffer',
+                {},
+                { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage },
+              );
+              const safeId = String(msg.key.id || crypto.randomBytes(6).toString('hex')).replace(/[^A-Za-z0-9_-]/g, '');
+              audioPath = path.join(VOICE_DIR, `voice_${safeId}.ogg`);
+              fs.writeFileSync(audioPath, buffer, { mode: 0o600 });
+            } catch (_) {}
+          }
+        }
+        const phone = normalizedPhoneJid(remoteJid).replace('@s.whatsapp.net', '');
+        const entry = {
+          id: msg.key.id,
+          type: 'direct_message',
+          phone,
+          remoteJid,
+          sender: msg.pushName || phone,
+          text,
+          timestamp,
+          hasAudio: Boolean(content.audioMessage),
+          audioPath,
+          seconds,
+        };
         incomingNotifications.push(entry);
-        saveInbox();
+        incomingNotifications = incomingNotifications.slice(-50);
+        atomicWrite(INBOX_FILE, incomingNotifications);
+
+        if (!chatHistory[remoteJid]) chatHistory[remoteJid] = [];
+        chatHistory[remoteJid].push(entry);
+        chatHistory[remoteJid] = chatHistory[remoteJid].slice(-40);
+
+        appendEvent({
+          id: entry.id,
+          type: 'direct_message',
+          phone: entry.phone,
+          sender: entry.sender,
+          text: entry.text,
+          hasAudio: entry.hasAudio,
+          audioPath: entry.audioPath,
+          timestamp: entry.timestamp,
+        });
       }
     }
   });
+
+  sock.ev.on('messages.update', () => {});
 }
 
-// HTTP Server for JARVIS Python Backend
+async function readJsonBody(req) {
+  let body = '';
+  for await (const chunk of req) body += chunk;
+  if (body.length > 64 * 1024) throw new Error('Request body too large.');
+  return body ? JSON.parse(body) : {};
+}
+
 const server = http.createServer(async (req, res) => {
-  const parsedUrl = new URL(req.url, `http://localhost:${PORT}`);
-  const pathname = parsedUrl.pathname;
-
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204);
-    res.end();
+  if (!authorized(req)) {
+    json(res, 401, { ok: false, error: 'Unauthorized bridge request.' });
     return;
   }
-
-  // 1. GET /status
+  const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
+  const pathname = url.pathname;
   if (req.method === 'GET' && pathname === '/status') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(
-      JSON.stringify({
-        ok: true,
-        connected: isConnected,
-        userJid,
-        userName,
-        hasQR: Boolean(currentQR),
-      })
-    );
+    json(res, 200, {
+      ok: true,
+      running,
+      connected,
+      hasQR: Boolean(currentQRDataUrl),
+      qrDataUrl: connected ? '' : currentQRDataUrl,
+      userName,
+      userPhoneMasked,
+    });
     return;
   }
-
-  // 2. GET /notifications
+  if (req.method === 'GET' && pathname === '/groups') {
+    if (Date.now() - groupsCache.at < 45000 && groupsCache.groups.length) {
+      json(res, 200, { ok: true, groups: groupsCache.groups });
+      return;
+    }
+    if (!connected || !sock) {
+      json(res, 503, { ok: false, groups: [] });
+      return;
+    }
+    try {
+      const all = await sock.groupFetchAllParticipating();
+      const groups = Object.entries(all || {}).map(([jid, value]) => ({
+        jid,
+        name: String(value.subject || jid),
+        watched: Boolean(watchedGroupByJid(jid)),
+      }));
+      groupsCache = { at: Date.now(), groups };
+      json(res, 200, { ok: true, groups });
+    } catch (_) {
+      json(res, 503, { ok: false, groups: [] });
+    }
+    return;
+  }
+  if (req.method === 'POST' && pathname === '/watched-groups') {
+    try {
+      const body = await readJsonBody(req);
+      const action = String(body.action || '');
+      const jid = String(body.jid || '').trim();
+      const name = String(body.name || '').trim();
+      if (action === 'set') watchedGroups = Array.isArray(body.groups) ? body.groups : watchedGroups;
+      else if (jid.endsWith('@g.us') && action === 'watch') {
+        watchedGroups = watchedGroups.filter((item) => item.jid !== jid);
+        watchedGroups.push({ jid, name: sanitizeSegment(name, jid) });
+      } else if (jid.endsWith('@g.us') && action === 'unwatch') {
+        watchedGroups = watchedGroups.filter((item) => item.jid !== jid);
+      } else {
+        json(res, 400, { ok: false, error: 'Invalid watched-group action.' });
+        return;
+      }
+      saveWatchedGroups();
+      json(res, 200, { ok: true, watched: watchedGroups });
+    } catch (_) {
+      json(res, 400, { ok: false, error: 'Invalid watched-group request.' });
+    }
+    return;
+  }
+  if (req.method === 'GET' && pathname === '/group-feed') {
+    const group = url.searchParams.get('group') || '';
+    const since = Number(url.searchParams.get('since') || 0);
+    let messages = [];
+    for (const [jid, rows] of Object.entries(groupFeed)) {
+      const watched = watchedGroupByJid(jid);
+      if (!watched) continue;
+      if (group && !jid.includes(group) && !String(watched.name || '').toLowerCase().includes(group.toLowerCase())) continue;
+      messages.push(...rows.map((row) => ({ ...row, groupName: row.groupName || watched.name })));
+    }
+    if (since) messages = messages.filter((row) => Number(row.timestamp || 0) >= since);
+    messages.sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0));
+    json(res, 200, { ok: true, messages, watched: watchedGroups });
+    return;
+  }
+  if (req.method === 'GET' && pathname === '/events') {
+    json(res, 200, { ok: true, events: eventItems.filter((item) => !item.acknowledged) });
+    return;
+  }
+  if (req.method === 'POST' && pathname === '/events/ack') {
+    try {
+      const body = await readJsonBody(req);
+      const ids = new Set((body.ids || []).map(String));
+      eventItems = eventItems.map((item) => ids.has(String(item.id)) ? { ...item, acknowledged: true } : item);
+      atomicWrite(EVENTS_FILE, eventItems);
+      json(res, 200, { ok: true });
+    } catch (_) {
+      json(res, 400, { ok: false, error: 'Invalid event acknowledgement.' });
+    }
+    return;
+  }
   if (req.method === 'GET' && pathname === '/notifications') {
-    const unread = incomingNotifications.slice(-20).reverse();
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(
-      JSON.stringify({
-        ok: true,
-        count: unread.length,
-        notifications: unread,
-      })
-    );
+    json(res, 200, { ok: true, count: incomingNotifications.length, notifications: incomingNotifications.slice(-50).reverse() });
     return;
   }
-
-  // 3. GET /latest-voice-note
   if (req.method === 'GET' && pathname === '/latest-voice-note') {
-    const filterPhone = (parsedUrl.searchParams.get('phone') || '').replace(/[^\d]/g, '');
-    const filterName = (parsedUrl.searchParams.get('name') || '').toLowerCase().trim();
-
-    const voiceNotes = incomingNotifications.filter((n) => {
-      if (!n.hasAudio || !n.audioPath || !fs.existsSync(n.audioPath)) return false;
-      if (filterPhone && n.phone && !n.phone.includes(filterPhone)) return false;
-      if (filterName && n.sender && !n.sender.toLowerCase().includes(filterName)) return false;
-      return true;
-    });
-
-    const latest = voiceNotes.length > 0 ? voiceNotes[voiceNotes.length - 1] : null;
-
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(
-      JSON.stringify({
-        ok: Boolean(latest),
-        voiceNote: latest,
-      })
+    const phone = url.searchParams.get('phone') || '';
+    const name = (url.searchParams.get('name') || '').toLower();
+    const latest = incomingNotifications.slice().reverse().find((row) =>
+      row.hasAudio && row.audioPath && fs.existsSync(row.audioPath)
+      && (!phone || row.phone.includes(phone))
+      && (!name || String(row.sender || '').toLower().includes(name))
     );
+    json(res, 200, { ok: Boolean(latest), voiceNote: latest || null });
     return;
   }
-
-  // 4. GET /chat?phone=...
   if (req.method === 'GET' && pathname === '/chat') {
-    const phone = (parsedUrl.searchParams.get('phone') || '').replace(/[^\d]/g, '');
-    const jid = `${phone}@s.whatsapp.net`;
-    const messages = chatHistory[jid] || [];
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(
-      JSON.stringify({
-        ok: true,
-        phone,
-        count: messages.length,
-        messages: messages.slice(-25),
-      })
-    );
+    const phone = url.searchParams.get('phone') || '';
+    const jid = normalizedPhoneJid(phone);
+    json(res, 200, { ok: true, phone, count: (chatHistory[jid] || []).length, messages: (chatHistory[jid] || []).slice(-40) });
     return;
   }
-
-  // 5. POST /send
-  if (req.method === 'POST' && pathname === '/send') {
-    if (!isConnected || !sock) {
-      res.writeHead(503, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'WhatsApp bridge is not connected or not linked yet.' }));
+  if (['/send', '/send-file', '/send-voice'].includes(pathname) && req.method === 'POST') {
+    let body;
+    try { body = await readJsonBody(req); } catch (_) { json(res, 400, { ok: false, error: 'Invalid JSON body.' }); return; }
+    const rawTarget = String(body.to || body.phone || '');
+    const jid = individualTarget(rawTarget);
+    if (!jid) {
+      json(res, 403, { ok: false, error: 'Sending to groups, broadcasts, or channels is permanently blocked.' });
       return;
     }
-
-    let body = '';
-    req.on('data', (chunk) => {
-      body += chunk;
-    });
-
-    req.on('end', async () => {
-      try {
-        const payload = JSON.parse(body || '{}');
-        const rawPhone = (payload.to || payload.phone || '').replace(/[^\d]/g, '');
-        const messageText = (payload.text || payload.message || '').trim();
-
-        if (!rawPhone || !messageText) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: 'Both phone and text are required.' }));
-          return;
-        }
-
-        const jid = `${rawPhone}@s.whatsapp.net`;
-        console.log(`[bridge] Sending to ${jid}: "${messageText}"...`);
-
-        try {
-          await sock.sendPresenceUpdate('composing', jid);
-          await new Promise((r) => setTimeout(r, 800));
-          await sock.sendPresenceUpdate('paused', jid);
-        } catch (_) {}
-
-        const sent = await sock.sendMessage(jid, { text: messageText });
-
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            ok: true,
-            messageId: sent.key.id,
-            to: rawPhone,
-            message: `Sent WhatsApp message to ${rawPhone} via standalone bridge.`,
-          })
-        );
-      } catch (err) {
-        console.error('[bridge] Send error:', err);
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: err.message }));
-      }
-    });
-    return;
-  }
-
-  // 5b. POST /send-file — send one local approved file with an optional caption
-  if (req.method === 'POST' && pathname === '/send-file') {
-    if (!isConnected || !sock) {
-      res.writeHead(503, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'WhatsApp bridge is not connected or not linked yet.' }));
-      return;
-    }
-    let body = '';
-    req.on('data', (chunk) => { body += chunk; });
-    req.on('end', async () => {
-      try {
-        const payload = JSON.parse(body || '{}');
-        const rawPhone = (payload.to || payload.phone || '').replace(/[^\d]/g, '');
-        const filePath = path.resolve(String(payload.filePath || ''));
-        const caption = String(payload.caption || '').trim();
-        const home = process.env.USERPROFILE || 'C:\\Users';
-        const allowedRoots = [ROOT_DIR, path.join(home, 'Desktop'), path.join(home, 'Documents'), path.join(home, 'Downloads')]
-          .map((p) => path.resolve(p));
-        const allowed = allowedRoots.some((root) => filePath === root || filePath.startsWith(root + path.sep));
-        // Keep validation errors separate.  A combined message made a valid
-        // contact look invalid when the attachment path was stale or outside
-        // the approved roots.
-        if (!rawPhone || rawPhone.length < 8 || rawPhone.length > 15) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: `Recipient phone number is missing or invalid after normalisation: ${rawPhone || '(empty)'}. Use the full international number, for example 1234567890.` }));
-          return;
-        }
-        if (!fs.existsSync(filePath)) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: `Attachment was not found: ${filePath}` }));
-          return;
-        }
-        if (!allowed) {
-          res.writeHead(403, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: `Attachment is outside the approved Jarvis folders. Allowed roots: ${allowedRoots.join(', ')}` }));
-          return;
-        }
-        const stat = fs.statSync(filePath);
-        if (!stat.isFile() || stat.size > 100 * 1024 * 1024) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: 'Attachment must be a file no larger than 100 MB.' }));
-          return;
-        }
-        const jid = `${rawPhone}@s.whatsapp.net`;
-        console.log(`[bridge] Sending file ${filePath} to ${jid}...`);
-        const ext = path.extname(filePath).toLowerCase();
-        const imageExts = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp']);
-        const videoExts = new Set(['.mp4', '.mov', '.mkv', '.webm']);
-        const audioExts = new Set(['.mp3', '.ogg', '.wav', '.m4a']);
+    if (!connected || !sock) { json(res, 503, { ok: false, error: 'WhatsApp bridge is not connected or not linked yet.' }); return; }
+    const limited = rateLimitSend();
+    if (!limited.ok) { json(res, 429, limited); return; }
+    try {
+      let content;
+      if (pathname === '/send') content = { text: String(body.text || body.message || '').trim() };
+      else if (pathname === '/send-file') {
+        const filePath = path.resolve(String(body.filePath || ''));
+        if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) { json(res, 400, { ok: false, error: 'Attachment file was not found.' }); return; }
+        const allowedRoots = [
+          ROOT_DIR,
+          path.join(process.env.USERPROFILE || process.env.HOME || '', 'Desktop'),
+          path.join(process.env.USERPROFILE || process.env.HOME || '', 'Documents'),
+          path.join(process.env.USERPROFILE || process.env.HOME || '', 'Downloads'),
+        ].map((item) => path.resolve(item));
+        if (!allowedRoots.some((root) => filePath.startsWith(root + path.sep))) { json(res, 403, { ok: false, error: 'Attachment is outside approved Jarvis folders.' }); return; }
         const data = fs.readFileSync(filePath);
-        let content;
-        if (imageExts.has(ext)) content = { image: data, caption, mimetype: `image/${ext.slice(1)}` };
-        else if (videoExts.has(ext)) content = { video: data, caption, mimetype: `video/${ext.slice(1)}` };
-        else if (audioExts.has(ext)) content = { audio: data, ptt: false, mimetype: `audio/${ext.slice(1)}` };
-        else content = { document: data, fileName: path.basename(filePath), caption, mimetype: 'application/octet-stream' };
-        const sent = await sock.sendMessage(jid, content);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, messageId: sent.key.id, to: rawPhone, fileName: path.basename(filePath) }));
-      } catch (err) {
-        console.error('[bridge] File send error:', err);
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: err.message }));
+        const ext = path.extname(filePath).toLower();
+        if (['.jpg', '.jpeg', '.png', '.webp'].includes(ext)) content = { image: data, caption: String(body.caption || '') };
+        else content = { document: data, fileName: path.basename(filePath), caption: String(body.caption || '') };
+      } else {
+        const audioPath = path.resolve(String(body.audioPath || ''));
+        if (!fs.existsSync(audioPath) || !fs.statSync(audioPath).isFile()) { json(res, 400, { ok: false, error: 'Voice-note file was not found.' }); return; }
+        content = { audio: fs.readFileSync(audioPath), mimetype: 'audio/ogg; codecs=opus', ptt: true };
       }
-    });
-    return;
-  }
-
-  // 6. POST /send-voice
-  if (req.method === 'POST' && pathname === '/send-voice') {
-    if (!isConnected || !sock) {
-      res.writeHead(503, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'WhatsApp bridge is not connected or not linked yet.' }));
-      return;
+      if (pathname === '/send' && !content.text) { json(res, 400, { ok: false, error: 'Message text is required.' }); return; }
+      const sent = await sock.sendMessage(jid, content);
+      json(res, 200, { ok: true, messageId: sent.key.id, to: jid.replace('@s.whatsapp.net', '') });
+    } catch (error) {
+      json(res, 500, { ok: false, error: 'WhatsApp send failed.' });
     }
-
-    let body = '';
-    req.on('data', (chunk) => {
-      body += chunk;
-    });
-
-    req.on('end', async () => {
-      try {
-        const payload = JSON.parse(body || '{}');
-        const rawPhone = (payload.to || payload.phone || '').replace(/[^\d]/g, '');
-        const audioPath = payload.audioPath;
-
-        if (!rawPhone || !audioPath || !fs.existsSync(audioPath)) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: 'Valid phone and existing audioPath are required.' }));
-          return;
-        }
-
-        const jid = `${rawPhone}@s.whatsapp.net`;
-        console.log(`[bridge] Sending PTT voice note to ${jid} from ${audioPath}...`);
-
-        try {
-          await sock.sendPresenceUpdate('recording', jid);
-          await new Promise((r) => setTimeout(r, 800));
-          await sock.sendPresenceUpdate('paused', jid);
-        } catch (_) {}
-
-        const buffer = fs.readFileSync(audioPath);
-        const sent = await sock.sendMessage(jid, {
-          audio: buffer,
-          mimetype: 'audio/ogg; codecs=opus',
-          ptt: true,
-        });
-
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            ok: true,
-            messageId: sent.key.id,
-            to: rawPhone,
-            message: `Sent WhatsApp voice note to ${rawPhone} via standalone bridge.`,
-          })
-        );
-      } catch (err) {
-        console.error('[bridge] Send voice error:', err);
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: err.message }));
-      }
-    });
     return;
   }
-
-  res.writeHead(404, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ ok: false, error: 'Endpoint not found.' }));
+  if (req.method === 'POST' && pathname === '/logout') {
+    try {
+      if (sock) await sock.logout();
+      connected = false;
+      fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+      ensureDir(AUTH_DIR);
+      currentQRDataUrl = '';
+      json(res, 200, { ok: true, connected: false });
+    } catch (_) {
+      json(res, 500, { ok: false, error: 'Could not disconnect WhatsApp cleanly.' });
+    }
+    return;
+  }
+  json(res, 404, { ok: false, error: 'Endpoint not found.' });
 });
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[bridge] JARVIS WhatsApp Bridge listening on http://127.0.0.1:${PORT}`);
-  startWhatsAppBridge();
+  startWhatsAppBridge().catch(() => {});
 });

@@ -271,6 +271,21 @@
     </section>
 
     <section class="page" id="page-settings">
+      <section class="panel" id="whatsappCompanionPanel" style="margin-bottom:16px">
+        <div class="mission-head">
+          <div><div class="eyebrow">WhatsApp Companion & University Radar</div><h2 class="section-title">WhatsApp Companion & University Radar</h2><p style="color:var(--muted);line-height:1.6">قراءة آمنة للكروبات مع حفظ مواد الدراسة. المحادثات الفردية الخاصة تبقى محلية.</p></div>
+          <span id="whatsappStatusBadge" class="mission-state">Checking…</span>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0">
+          <button id="startWhatsAppPair" class="primary" type="button">Start / Pair QR</button>
+          <button id="disconnectWhatsApp" class="quiet" type="button">Disconnect</button>
+          <button id="refreshWhatsAppGroups" class="quiet" type="button">Refresh groups</button>
+        </div>
+        <div id="whatsappQrWrap" style="display:none;margin:10px 0"><img id="whatsappQrImage" alt="WhatsApp pairing QR" style="width:220px;height:220px;border:1px solid var(--line);border-radius:10px"></div>
+        <div><small style="color:var(--muted)">Study inbox:</small> <code id="whatsappStudyInbox">—</code></div>
+        <div style="margin-top:12px"><div class="eyebrow">رادار كروبات الجامعة — قراءة فقط</div><div id="whatsappGroupsList" style="display:grid;gap:6px;margin-top:8px">Loading…</div></div>
+        <div style="margin-top:14px"><div class="eyebrow">قائمة المقربين VIP</div><form id="whatsappVipForm" style="display:flex;gap:8px;margin:8px 0"><input id="whatsappVipInput" placeholder="Name or phone" autocomplete="off"><button class="quiet" type="button" id="addWhatsappVip">Add</button></form><div id="whatsappVipChips" style="display:flex;gap:6px;flex-wrap:wrap"></div></div>
+      </section>
       <section class="panel" style="margin-bottom:16px">
         <div class="mission-head">
           <div>
@@ -532,7 +547,7 @@
     const token=new URLSearchParams(location.search).get('token')||'';
     const $=id=>document.getElementById(id);
     const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-    const api=async(path,options={})=>fetch(path,{...options,headers:{...(options.headers||{}),'X-Jarvis-Token':token,'Content-Type':'application/json'}});
+    const api=async(path,options={})=>fetch(path,{...options,headers:{...(options.headers||{}),'X-Jarvis-Token':token,'X-Jarvis-Session-Token':(window.JARVIS_FOLDER_POLICY_SESSION_TOKEN||''),'Content-Type':'application/json'}});
     const actionCatalog=[
       {id:'script',label:'Create a video script',detail:'Open AI Video Studio',icon:'✦',command:'Generate a 60-second AI video script about a topic I choose.'},
       {id:'whatsapp',label:'Check WhatsApp',detail:'Unread messages',icon:'◉',command:'Check WhatsApp unread messages and notifications.'},
@@ -930,7 +945,41 @@
       } catch (e) {}
     }
 
-    function showPage(name){document.querySelectorAll('.page').forEach(page=>page.classList.toggle('active',page.id==='page-'+name));document.querySelectorAll('[data-page]').forEach(button=>button.classList.toggle('active',button.dataset.page===name));if(name==='permissions')loadPermissions();if(name==='settings'){loadVoiceSettings();loadFolderGrants();loadKeyPool()}if(name==='discord')refreshDiscord();if(name==='chat'){loadConversation(false);loadScreenshotHistory()}if(name==='video-studio')initVideoStudio();window.scrollTo({top:0,behavior:'smooth'})}
+    let whatsappQrTimer=null;
+    async function loadWhatsappStatus(auto=false){
+      try{
+        const response=await api('/api/whatsapp/status',{cache:'no-store'}),data=await response.json();
+        if(!response.ok)throw new Error(data.error||'WhatsApp status unavailable');
+        $('whatsappStatusBadge').textContent=data.connected?'Connected':(data.hasQR?'Waiting for QR scan':(data.running?'Bridge running':'Stopped'));
+        $('whatsappStudyInbox').textContent=data.study_inbox_path||'Documents\\Jarvis_Study_Inbox';
+        const chips=(data.vip_contacts||[]).map(name=>`<span style="border:1px solid var(--line);border-radius:999px;padding:5px 8px;font-size:11px">${esc(name)} <button type="button" class="quiet whatsapp-vip-remove" data-contact="${esc(name)}" style="padding:2px 5px">✕</button></span>`).join('');
+        $('whatsappVipChips').innerHTML=chips||'<small style="color:var(--muted)">No VIP contacts.</small>';
+        const qrWrap=$('whatsappQrWrap'),qrImage=$('whatsappQrImage');
+        if(data.qrDataUrl||data.qr_data_url){qrWrap.style.display='block';qrImage.src=data.qrDataUrl||data.qr_data_url}else{qrWrap.style.display='none';qrImage.removeAttribute('src')}
+        if((data.hasQR||data.qrDataUrl||data.qr_data_url)&&auto){if(!whatsappQrTimer)whatsappQrTimer=setInterval(()=>loadWhatsappStatus(true),3000)}
+        else if(whatsappQrTimer){clearInterval(whatsappQrTimer);whatsappQrTimer=null}
+      }catch(error){$('whatsappStatusBadge').textContent='Unavailable';showMessage(error.message,true)}
+    }
+    async function loadWhatsappGroups(){
+      try{
+        const response=await api('/api/whatsapp/groups',{cache:'no-store'}),data=await response.json();
+        if(!response.ok)throw new Error(data.error||'Could not load WhatsApp groups');
+        const groups=data.groups||[];
+        $('whatsappGroupsList').innerHTML=groups.length?groups.map(group=>`<div style="display:flex;justify-content:space-between;align-items:center;padding:7px 8px;border:1px solid var(--line);border-radius:7px"><span>${esc(group.name||group.jid)}</span><button type="button" class="quiet whatsapp-group-toggle" data-jid="${esc(group.jid||'')}" data-name="${esc(group.name||'')}" data-watch="${group.watched?'0':'1'}">${group.watched?'مراقبة ✓':'مراقبة'}</button></div>`).join(''):'<small style="color:var(--muted)">No participating groups found.</small>';
+      }catch(error){$('whatsappGroupsList').innerHTML=`<small style="color:#f87171">${esc(error.message)}</small>`}
+    }
+    $('startWhatsAppPair')?.addEventListener('click',async()=>{try{const r=await api('/api/whatsapp/bridge/start',{method:'POST',body:'{}'}),d=await r.json();if(!r.ok&&!d.ok)throw new Error(d.error||'Could not start WhatsApp bridge');await loadWhatsappStatus(true)}catch(e){showMessage(e.message,true)}});
+    $('disconnectWhatsApp')?.addEventListener('click',async()=>{try{const r=await api('/api/whatsapp/logout',{method:'POST',body:'{}'}),d=await r.json();if(!r.ok&&!d.ok)throw new Error(d.error||'Could not disconnect WhatsApp');await loadWhatsappStatus(false)}catch(e){showMessage(e.message,true)}});
+    $('refreshWhatsAppGroups')?.addEventListener('click',loadWhatsappGroups);
+    $('addWhatsappVip')?.addEventListener('click',async()=>{const input=$('whatsappVipInput'),contact=(input?.value||'').trim();if(!contact)return;try{const r=await api('/api/whatsapp/vip',{method:'POST',body:JSON.stringify({action:'add',contact})}),d=await r.json();if(!r.ok&&!d.ok)throw new Error(d.error||'Could not add VIP');input.value='';await loadWhatsappStatus(false)}catch(e){showMessage(e.message,true)}});
+    $('whatsappCompanionPanel')?.addEventListener('click',async event=>{
+      const vip=event.target.closest?.('.whatsapp-vip-remove'),group=event.target.closest?.('.whatsapp-group-toggle');if(!vip&&!group)return;
+      try{
+        if(vip){const r=await api('/api/whatsapp/vip',{method:'POST',body:JSON.stringify({action:'remove',contact:vip.dataset.contact})});if(!r.ok)throw new Error('Could not remove VIP');await loadWhatsappStatus(false)}
+        if(group){const r=await api('/api/whatsapp/watch',{method:'POST',body:JSON.stringify({action:group.dataset.watch==='1'?'watch':'unwatch',jid:group.dataset.jid,name:group.dataset.name})});if(!r.ok)throw new Error('Could not update watched group');await loadWhatsappGroups()}
+      }catch(e){showMessage(e.message,true)}
+    });
+    function showPage(name){document.querySelectorAll('.page').forEach(page=>page.classList.toggle('active',page.id==='page-'+name));document.querySelectorAll('[data-page]').forEach(button=>button.classList.toggle('active',button.dataset.page===name));if(name==='permissions')loadPermissions();if(name==='settings'){loadVoiceSettings();loadFolderGrants();loadKeyPool();loadWhatsappStatus(true);loadWhatsappGroups()}if(name==='discord')refreshDiscord();if(name==='chat'){loadConversation(false);loadScreenshotHistory()}if(name==='video-studio')initVideoStudio();window.scrollTo({top:0,behavior:'smooth'})}
     document.querySelectorAll('[data-page],[data-goto]').forEach(button=>button.addEventListener('click',event=>{event.preventDefault();showPage(button.dataset.page||button.dataset.goto)}));$('micButton').onclick=toggleMic;$('serviceButton').onclick=toggleService;$('customizeHotbar').onclick=openHotbarEditor;$('closeScriptModal').onclick=()=>$('scriptModal').classList.remove('show');$('closeHotbarModal').onclick=()=>$('hotbarModal').classList.remove('show');$('refreshPermissions').onclick=loadPermissions;
     $('refreshDiscord').onclick=refreshDiscord;$('refreshDiscordMessages').onclick=refreshDiscord;$('discordSearchForm').addEventListener('submit',searchDiscordMessages);$('discordCommandForm').addEventListener('submit',event=>{event.preventDefault();submitDiscordCommand()});$('discordSuggestions').querySelectorAll('[data-discord-command]').forEach(button=>button.onclick=()=>{ $('discordCommand').value=button.dataset.discordCommand;submitDiscordCommand(button.dataset.discordCommand)});$('discordSuggestions').querySelector('[data-discord-action="voice-test"]').onclick=event=>testDiscordVoice(event.currentTarget);$('summarizeDiscord').onclick=()=>submitDiscordCommand('Summarize the recent Discord messages and mentions I can access. Highlight anything that needs my attention.');$('voiceReminderForm').addEventListener('submit',createVoiceReminder);$('conversationForm').addEventListener('submit',sendConversationMessage);$('conversationSearch').addEventListener('input',()=>renderConversation($('conversationSearch').value));$('loadOlderConversation').onclick=()=>loadConversation(true);$('refreshConversation').onclick=()=>loadConversation(false);$('refreshScreenshotHistory').onclick=loadScreenshotHistory;$('conversationInput').addEventListener('keydown',event=>{if(event.key==='Enter'&&(event.ctrlKey||event.metaKey)){event.preventDefault();$('conversationForm').requestSubmit()}});
     $('saveHotbar').onclick=()=>{const ids=[...$('hotbarChoices').querySelectorAll('select')].map(select=>select.value);if(new Set(ids).size!==4){showMessage('Choose four different actions.',true);return}localStorage.setItem('jarvis-next-hotbar',JSON.stringify(ids));renderHotbar();$('hotbarModal').classList.remove('show')};

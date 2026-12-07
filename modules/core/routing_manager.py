@@ -109,6 +109,9 @@ _PRIVATE_TOOLS = {
     "edit_discord_channel", "create_discord_thread", "manage_discord_message", "create_discord_poll",
     "configure_discord_server", "delete_discord_channel", "create_discord_role", "assign_discord_role",
     "acknowledge_reminder", "save_commitment", "update_commitment", "get_companion_briefing",
+    "play_whatsapp_voice_note", "transcribe_whatsapp_voice_note", "stop_whatsapp_voice_note",
+    "delete_whatsapp_voice_note", "send_whatsapp_voice_note", "manage_whatsapp_vip",
+    "get_whatsapp_group_digest", "manage_whatsapp_watched_groups", "inspect_whatsapp_study_image",
     "remember_fact", "recall_memory", "list_memories", "delete_memory",
 }
 

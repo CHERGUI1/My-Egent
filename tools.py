@@ -622,7 +622,6 @@ TOOL_DECLARATIONS = [
             },
 
             {
-
                 "name": "manage_whatsapp_vip",
 
                 "description": "Add or remove a contact from the WhatsApp VIP alerts list for immediate prioritized notifications.",
@@ -640,9 +639,46 @@ TOOL_DECLARATIONS = [
                     },
 
                     "required": ["contact"],
-
                 },
 
+            },
+
+            {
+                    "name": "get_whatsapp_group_digest",
+                    "description": "Read-only university WhatsApp group digest. Summarizes only isolated watched-group academic announcements and saved study files with Gemini; never OpenRouter.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "group_name": {"type": "STRING", "description": "Optional watched group name or JID."},
+                            "hours": {"type": "INTEGER", "description": "Look-back window in hours (default 24)."},
+                        },
+                        "required": [],
+                    },
+            },
+            {
+                    "name": "manage_whatsapp_watched_groups",
+                    "description": "List, watch, or unwatch read-only university WhatsApp groups.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "action": {"type": "STRING", "enum": ["list", "watch", "unwatch"], "description": "List available groups or change watch state."},
+                            "group_name": {"type": "STRING", "description": "Group name or exact JID."},
+                        },
+                        "required": [],
+                    },
+            },
+            {
+                    "name": "inspect_whatsapp_study_image",
+                    "description": "Inspect a saved WhatsApp university image with Gemini Vision only, extracting exam tables, affichage text, or TD exercises.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "group_name": {"type": "STRING", "description": "Optional group folder name."},
+                            "image_name": {"type": "STRING", "description": "Optional image filename substring."},
+                            "question": {"type": "STRING", "description": "Specific visible-content question."},
+                        },
+                        "required": [],
+                    },
             },
 
             {
@@ -2482,7 +2518,7 @@ TOOL_DECLARATIONS += [
     }
 ]
 
-_VOICE_TOOL_NAMES = {"execute_autonomous_task", "local_timer_reminder", "acknowledge_reminder", "save_commitment", "update_commitment", "get_companion_briefing", "delegate_task", "remember_fact", "recall_memory", "list_memories", "delete_memory",
+_VOICE_TOOL_NAMES = {"execute_autonomous_task", "local_timer_reminder", "acknowledge_reminder", "save_commitment", "update_commitment", "get_companion_briefing", "get_whatsapp_group_digest", "manage_whatsapp_watched_groups", "inspect_whatsapp_study_image", "delegate_task", "remember_fact", "recall_memory", "list_memories", "delete_memory",
                      "save_routine", "list_routines", "run_routine", "delete_routine",
                      "track_interest", "list_interests", "check_interest_radar", "untrack_interest",
                      "render_neon_video", "render_neon_preview", "render_athar_video"}
@@ -2684,6 +2720,7 @@ _CONFIRMATION_REQUIRED_TOOLS = _TIER_3_TOOLS - {"execute_autonomous_task"}
 _READ_ONLY_BLOCKED_TOOLS = {
 
     "send_whatsapp_message", "save_contact", "send_phone_notification", "schedule_phone_call", "set_android_alarm",
+    "send_whatsapp_voice_note", "manage_whatsapp_vip", "manage_whatsapp_watched_groups",
     "approve_openrouter_fallback", "approve_openrouter_vision",
 
     "connect_phone", "pair_phone", "setup_phone_usb_wireless", "phone_tap", "phone_type", "discord_control", "send_discord_message", "speak_discord_voice_channel",
@@ -3703,6 +3740,19 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
 
             arguments.get("action", "add") != "remove",
 
+        ),
+        "get_whatsapp_group_digest": lambda: whatsapp_manager.get_whatsapp_group_digest(
+            str(arguments.get("group_name", "")),
+            int(arguments.get("hours", 24)),
+        ),
+        "manage_whatsapp_watched_groups": lambda: whatsapp_manager.manage_whatsapp_watched_groups(
+            str(arguments.get("action", "list")),
+            str(arguments.get("group_name", "")),
+        ),
+        "inspect_whatsapp_study_image": lambda: whatsapp_manager.inspect_whatsapp_study_image(
+            str(arguments.get("group_name", "")),
+            str(arguments.get("image_name", "")),
+            str(arguments.get("question", "")),
         ),
 
         "send_discord_message": lambda: discord_service.send_discord_message(

@@ -754,6 +754,30 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 self._respond(HTTPStatus.OK, {"ok": True, **get_api_usage()})
                 return
 
+            if clean_path == "/api/whatsapp/status":
+                if not self._folder_policy_panel_authorized(require_origin=False):
+                    self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Local WhatsApp panel access required."})
+                    return
+                status = whatsapp_manager.get_status()
+                from modules.whatsapp.companion import get_study_inbox_path, get_watched_groups
+
+                status.update({
+                    "vip_contacts": whatsapp_manager.get_vip_contacts(),
+                    "watched_groups": get_watched_groups(),
+                    "study_inbox_path": str(get_study_inbox_path()),
+                })
+                self._respond(HTTPStatus.OK, status)
+                return
+
+            if clean_path == "/api/whatsapp/groups":
+                if not self._folder_policy_panel_authorized(require_origin=False):
+                    self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Local WhatsApp panel access required."})
+                    return
+                from modules.whatsapp.companion import get_groups
+
+                self._respond(HTTPStatus.OK, get_groups())
+                return
+
             if clean_path == "/api/key-health" and self._authorized():
 
                 self._respond(HTTPStatus.OK, {"ok": True, **client_pool.health()})
@@ -1636,6 +1660,38 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
         def do_POST(self) -> None:  # noqa: N802
 
             clean_path = self.path.partition("?")[0]
+
+            if clean_path in {
+                "/api/whatsapp/bridge/start",
+                "/api/whatsapp/logout",
+                "/api/whatsapp/watch",
+                "/api/whatsapp/vip",
+            }:
+                if not self._folder_policy_panel_authorized(require_origin=True):
+                    self._respond(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Local WhatsApp panel access required."})
+                    return
+                body = self._body()
+                if body is None:
+                    return
+                if clean_path == "/api/whatsapp/bridge/start":
+                    result = whatsapp_manager.ensure_bridge_running()
+                elif clean_path == "/api/whatsapp/logout":
+                    result = whatsapp_manager.logout() if hasattr(whatsapp_manager, "logout") else {"ok": False, "error": "Logout unavailable."}
+                elif clean_path == "/api/whatsapp/watch":
+                    result = whatsapp_manager.set_watched_group(
+                        str(body.get("action", "")),
+                        str(body.get("jid", "")),
+                        str(body.get("name", "")),
+                    )
+                else:
+                    action = str(body.get("action", "add")).strip().lower()
+                    result = whatsapp_manager.set_vip_contact(
+                        str(body.get("contact", "")),
+                        action != "remove",
+                    )
+                status = HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST
+                self._respond(status, result)
+                return
 
             if clean_path in {
                 "/api/reminders/action",

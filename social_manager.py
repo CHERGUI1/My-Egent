@@ -30,7 +30,7 @@ SOCIAL_DRAFTS_FILE = WORK_DIR / "social_drafts.json"
 SOCIAL_CONFIG_FILE = WORK_DIR / "social_config.json"
 PRIORITY_WHATSAPP_LOG = WORK_DIR / "priority_whatsapp_announcements.json"
 
-DEFAULT_ADB = r"C:\Users\user\Desktop\ai youtube important\manhwa video\ADB_AppControl\adb\adb.exe"
+DEFAULT_ADB = "adb"
 
 # Targeted priority watch groups (e.g. Master's university announcements)
 PRIORITY_WHATSAPP_GROUPS = [
@@ -51,32 +51,8 @@ SOCIAL_PACKAGES = {
 
 
 def _speak_french_alert(chat_name: str, preview: str) -> None:
-    """Speak a French vocal alert via Windows SAPI Microsoft Hortense Desktop voice.
-    Works even during Valorant or any full-screen app."""
-    try:
-        import base64
-        user_name = os.getenv("JARVIS_USER_NAME", "Sir").strip() or "Sir"
-        text = (
-            f"Attention {user_name}. "
-            f"Nouveau message reçu. "
-            f"{chat_name} a envoyé: {preview}"
-        )
-        # Escape single quotes for PowerShell here-string
-        text_safe = text.replace("'", "\\'")
-        script = (
-            "Add-Type -AssemblyName System.Speech\n"
-            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer\n"
-            "try { $s.SelectVoice('Microsoft Hortense Desktop') } catch {}\n"
-            "$s.Rate = 0\n"
-            f"$s.Speak(@'\n{text_safe}\n'@)"
-        )
-        encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
-        subprocess.Popen(
-            ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-    except Exception as exc:
-        print(f"[social-manager] French TTS error: {exc}")
+    """Legacy French SAPI alerts are disabled to prevent private message leaks."""
+    return None
 
 
 def _speak_english_alert(text: str) -> None:
@@ -120,10 +96,7 @@ def _record_priority_announcement(entry: dict[str, Any]) -> None:
         chat_name = entry.get("sender_or_chat", "Priority Group")
         preview = entry.get("preview", "")
 
-        # 1. Speak the alert in French via PC headset (works during Valorant)
-        _speak_french_alert(chat_name, preview)
-
-        # 2. Dispatch immediate high-priority alert to phone
+        # 1. Dispatch immediate high-priority alert to phone
         import tools
         tools.send_phone_notification(
             title="🎓 Priority Announcement",
