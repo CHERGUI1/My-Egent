@@ -175,7 +175,7 @@ def test_exhausted_private_task_waits_for_panel_approval_before_openrouter(monke
         )
 
     monkeypatch.setattr(orchestrator.httpx, "post", fake_openrouter_post)
-    monkeypatch.setattr(orchestrator, "recent_context", lambda **_kwargs: "")
+    monkeypatch.setattr(orchestrator, "recent_dialogue_context", lambda **_kwargs: "")
 
     pending = orchestrator.run_task("read file report.txt")
     assert pending["confirmation_required"] is True

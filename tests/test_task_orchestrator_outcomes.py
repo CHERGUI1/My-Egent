@@ -64,6 +64,62 @@ def _run_task(monkeypatch, provider, task, turns, execute_tool):
     return orchestrator._run_gemini(route, task, "", [], {"list_files", "read_text_file", "manage_file", "manage_file_batch"})
 
 
+@pytest.mark.parametrize("provider", ["Groq", "OpenRouter"])
+def test_external_planners_never_receive_personal_conversation_context(monkeypatch, provider):
+    payloads = []
+    monkeypatch.setattr(
+        orchestrator.httpx,
+        "post",
+        lambda _url, **kwargs: payloads.append(kwargs["json"]) or SimpleNamespace(
+            status_code=200,
+            json=lambda: {"choices": [{"message": {"content": "Done."}}]},
+        ),
+    )
+    route = orchestrator.Route(provider, "test-model", "test-key", 0)
+
+    if provider == "OpenRouter":
+        orchestrator._run_openrouter(
+            route, "Review my file", "PRIVATE_CONVERSATION_SENTINEL", [], {"list_files"},
+            allow_emergency_tools=True,
+        )
+    else:
+        orchestrator._run_groq(route, "Review my file", "PRIVATE_CONVERSATION_SENTINEL", [], {"list_files"})
+
+    assert payloads
+    assert "PRIVATE_CONVERSATION_SENTINEL" not in json.dumps(payloads[0]["messages"])
+
+
+def test_run_task_supplies_bounded_conversation_history_to_gemini(monkeypatch):
+    from modules.core import routing_manager
+
+    captured = {}
+    requested_limits = {}
+
+    class FakeQuota:
+        def plan_routes(self, *_args, **_kwargs):
+            return [SimpleNamespace(provider="Gemini", model="test-model", key="test-key", key_index=0)]
+
+        def record_success(self, *_args):
+            pass
+
+        def log_route_event(self, **_kwargs):
+            pass
+
+    monkeypatch.setattr(orchestrator, "_selected_tool_declarations", lambda _request: ([], set()))
+    monkeypatch.setattr(routing_manager, "classify_task", lambda *_args, **_kwargs: SimpleNamespace(tier=SimpleNamespace(value="private"), reason="test"))
+    monkeypatch.setattr(routing_manager, "get_quota_manager", lambda: FakeQuota())
+    monkeypatch.setattr(orchestrator, "recent_dialogue_context", lambda **kwargs: requested_limits.update(kwargs) or "Recent user and assistant turns")
+    monkeypatch.setattr(orchestrator, "set_active_model", lambda *_args: None)
+    monkeypatch.setattr(orchestrator, "_progress", lambda *_args: None)
+    monkeypatch.setattr(orchestrator, "_run_gemini", lambda _route, _task, context, *_args, **_kwargs: captured.update(context=context) or {"ok": True})
+
+    result = orchestrator.run_task("Read the current project notes")
+
+    assert result["ok"] is True
+    assert captured["context"] == "Recent user and assistant turns"
+    assert requested_limits == {"limit": 6, "max_chars": 8_000}
+
+
 def _turn(provider, calls=(), text=""):
     if provider == "OpenRouter":
         message = {"content": text}
