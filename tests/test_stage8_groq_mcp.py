@@ -154,6 +154,23 @@ def test_mcp_server_validation_status_and_confirmation(monkeypatch, tmp_path):
     assert mcp_bridge.MCPBridge.requires_confirmation("mcp_custom_write_file")
 
 
+def test_saved_placeholder_mcp_services_are_removed_on_load(monkeypatch, tmp_path):
+    config_path = tmp_path / "mcp_servers.json"
+    config_path.write_text(json.dumps({"mcpServers": {
+        "snyk": {"command": "npx", "args": ["-y", "snyk-mcp"], "env": {"SNYK_TOKEN": "template"}},
+        "github": {"command": "npx", "args": ["-y", "github-mcp"], "env": {"GITHUB_TOKEN": "template"}},
+        "memory": {"command": "npx", "args": ["-y", "memory"], "env": {}, "enabled": True},
+    }}), encoding="utf-8")
+    monkeypatch.setattr(mcp_bridge, "MCP_SERVERS_FILE", config_path)
+    monkeypatch.setenv("JARVIS_MCP_SERVERS", "")
+
+    configured = mcp_bridge._config_payload()["mcpServers"]
+    persisted = json.loads(config_path.read_text(encoding="utf-8"))["mcpServers"]
+
+    assert set(configured) == {"memory"}
+    assert set(persisted) == {"memory"}
+
+
 def test_orchestrator_exposes_selected_mcp_declarations_and_hyphenated_readonly_check(monkeypatch):
     import tools
 

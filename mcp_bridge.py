@@ -91,6 +91,13 @@ def _config_payload() -> dict[str, Any]:
             servers = data.get("mcpServers") if isinstance(data, dict) else None
             if not isinstance(servers, dict):
                 raise ValueError("MCP configuration must contain an mcpServers object.")
+            # Snyk and GitHub MCP entries are intentionally unsupported here:
+            # old local configs may contain template credentials, and there is
+            # no built-in preset or migration that should recreate them.
+            unwanted = {name for name in servers if str(name).strip().casefold() in {"snyk", "github"}}
+            if unwanted:
+                servers = {name: value for name, value in servers.items() if name not in unwanted}
+                _write_config_unlocked({"mcpServers": servers})
             return {
                 "mcpServers": {
                     name: _validate_definition(name, definition)
