@@ -154,6 +154,41 @@ def test_mcp_server_validation_status_and_confirmation(monkeypatch, tmp_path):
     assert mcp_bridge.MCPBridge.requires_confirmation("mcp_custom_write_file")
 
 
+def test_orchestrator_exposes_selected_mcp_declarations_and_hyphenated_readonly_check(monkeypatch):
+    import tools
+
+    fake_bridge = SimpleNamespace(
+        declarations=lambda: [{
+            "function_declarations": [
+                {"name": "mcp_memory_search_nodes", "description": "Search KG", "parameters": {"type": "OBJECT", "properties": {}}},
+                {"name": "mcp_context7_get-library-docs", "description": "Docs", "parameters": {"type": "OBJECT", "properties": {}}},
+                {"name": "mcp_github_list_issues", "description": "GitHub issues", "parameters": {"type": "OBJECT", "properties": {}}},
+            ]
+        }]
+    )
+    try:
+        tools.set_active_mcp_bridge(fake_bridge, None)
+        kg_decls, kg_allowed = orchestrator._selected_tool_declarations("Search my knowledge graph for ATAR entities")
+        assert "mcp_memory_search_nodes" in kg_allowed
+        assert any(d.get("name") == "mcp_memory_search_nodes" for d in kg_decls)
+
+        docs_decls, docs_allowed = orchestrator._selected_tool_declarations("Check hyperframes library documentation")
+        assert "mcp_context7_get-library-docs" in docs_allowed
+        assert any(d.get("name") == "mcp_context7_get-library-docs" for d in docs_decls)
+        assert "mcp_memory_search_nodes" not in docs_allowed
+
+        gh_decls, gh_allowed = orchestrator._selected_tool_declarations("Check github open issues")
+        assert "mcp_github_list_issues" in gh_allowed
+        assert any(d.get("name") == "mcp_github_list_issues" for d in gh_decls)
+    finally:
+        tools.set_active_mcp_bridge(None, None)
+
+    assert orchestrator._is_read_only_tool("mcp_context7_get-library-docs") is True
+    assert orchestrator._is_read_only_tool("mcp_memory_search_nodes") is True
+    assert orchestrator._is_read_only_tool("mcp_playwright_browser_click") is False
+    assert "[REDACTED_KEY]" in tools._safe_audit_error({"ok": False, "error": "token gsk_abcdefghijklmnopqrstuvwxyz123456"}, "tool_error")
+
+
 def test_mcp_panel_routes_require_local_session_and_support_preset_toggle(monkeypatch, tmp_path):
     import approval_endpoint
     from dashboard.routes import make_handler
@@ -189,9 +224,8 @@ def test_mcp_panel_routes_require_local_session_and_support_preset_toggle(monkey
         response = connection.getresponse()
         assert response.status == 403
         response.read()
-        connection.close()
 
-        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+        # Reusing the same keep-alive socket after an early 403 POST must not poison the stream.
         connection.request(
             "POST",
             "/api/mcp/preset",
@@ -212,3 +246,45 @@ def test_mcp_panel_routes_require_local_session_and_support_preset_toggle(monkey
         server.shutdown()
         server.server_close()
         thread.join(timeout=3)
+
+
+def test_mcp_bridge_isolates_hanging_and_placeholder_servers(monkeypatch, tmp_path):
+    monkeypatch.setattr(mcp_bridge, "MCP_SERVERS_FILE", tmp_path / "mcp_servers.json")
+    monkeypatch.setattr(mcp_bridge, "MCP_STATUS_FILE", tmp_path / "mcp_status.json")
+    monkeypatch.setattr(mcp_bridge, "_SERVER_START_TIMEOUT_S", 0.25)
+    monkeypatch.setattr(mcp_bridge, "_GLOBAL_BRIDGE", None)
+    monkeypatch.setattr(mcp_bridge, "_GLOBAL_LOOP", None)
+
+    mcp_bridge.save_custom_servers({
+        "mcpServers": {
+            "fast": {"command": "python", "args": ["-V"], "env": {}},
+            "hang": {"command": "python", "args": ["-V"], "env": {}},
+            "placeholder": {"command": "npx.cmd", "args": ["-y", "snyk"], "env": {"SNYK_TOKEN": "ضع_مفتاح_Snyk_هنا"}},
+        }
+    })
+
+    async def fake_run_server_task(self, server_name, definition, ready, stop_event):
+        if server_name == "fast":
+            fake_tool = type("Tool", (), {"name": "ping", "description": "ping", "inputSchema": {}})()
+            ready.set_result((object(), [fake_tool]))
+            await stop_event.wait()
+        else:
+            await stop_event.wait()
+
+    monkeypatch.setattr(mcp_bridge.MCPBridge, "_run_server_task", fake_run_server_task)
+
+    async def exercise():
+        bridge = mcp_bridge.MCPBridge()
+        await bridge.start()
+        status = bridge.get_status()
+        by_name = {row["name"]: row for row in status["servers"]}
+        assert by_name["fast"]["connected"] is True
+        assert by_name["fast"]["loaded_tool_count"] == 1
+        assert by_name["hang"]["connected"] is False
+        assert "TimeoutError" in by_name["hang"]["last_error"]
+        assert by_name["placeholder"]["connected"] is False
+        assert "Placeholder token" in by_name["placeholder"]["last_error"]
+        await bridge.close()
+
+    import asyncio
+    asyncio.run(exercise())

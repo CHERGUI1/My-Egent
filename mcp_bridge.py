@@ -222,6 +222,19 @@ def set_global_bridge(bridge: MCPBridge | None) -> None:
         pass
 
 
+_SERVER_START_TIMEOUT_S = 20.0
+_STATUS_FRESHNESS_S = 45.0
+_PLACEHOLDER_PATTERNS = ("ضع_مفتاح", "your_", "<your", "replace_with", "insert_token")
+
+
+def _has_placeholder_env(env: dict[str, Any]) -> bool:
+    for raw_val in (env or {}).values():
+        val = str(raw_val or "").strip().casefold()
+        if val and any(marker in val for marker in _PLACEHOLDER_PATTERNS):
+            return True
+    return False
+
+
 def get_global_status() -> dict[str, Any]:
     if _GLOBAL_BRIDGE is not None:
         return _GLOBAL_BRIDGE.get_status()
@@ -230,7 +243,7 @@ def get_global_status() -> dict[str, Any]:
         if (
             isinstance(shared_status, dict)
             and shared_status.get("ok")
-            and time.time() - float(shared_status.get("updated_at", 0)) <= 10
+            and time.time() - float(shared_status.get("updated_at", 0)) <= _STATUS_FRESHNESS_S
         ):
             return shared_status
     except (OSError, ValueError, TypeError):
@@ -321,7 +334,10 @@ def _gemini_schema(value: Any) -> Any:
 
 class MCPBridge:
     def __init__(self) -> None:
-        self._stack = AsyncExitStack()
+        self._server_tasks: dict[str, asyncio.Task[None]] = {}
+        self._server_stops: dict[str, asyncio.Event] = {}
+        self._starting: set[str] = set()
+        self._lifecycle_lock = asyncio.Lock()
         self._sessions: dict[str, ClientSession] = {}
         self._tools: dict[str, tuple[str, str]] = {}
         self._pending: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -331,12 +347,15 @@ class MCPBridge:
         self._config_mtime = self._current_config_mtime()
         self._config = _config_payload()["mcpServers"]
 
-    async def start(self) -> None:
-        self._config_mtime = self._current_config_mtime()
-        self._config = _config_payload()["mcpServers"]
-        for server_name, definition in self._config.items():
-            if not definition.get("enabled"):
-                continue
+    async def _run_server_task(
+        self,
+        server_name: str,
+        definition: dict[str, Any],
+        ready: asyncio.Future[tuple[ClientSession, list[Any]]],
+        stop_event: asyncio.Event,
+    ) -> None:
+        """Own one server's AsyncExitStack so anyio enters and exits in the same Task."""
+        async with AsyncExitStack() as stack:
             try:
                 custom_env = dict(definition.get("env", {}))
                 if server_name == "notion":
@@ -349,12 +368,39 @@ class MCPBridge:
                     args=list(definition.get("args", [])),
                     env=env,
                 )
-                read_stream, write_stream = await self._stack.enter_async_context(stdio_client(params))
-                session = await self._stack.enter_async_context(ClientSession(read_stream, write_stream))
+                read_stream, write_stream = await stack.enter_async_context(stdio_client(params))
+                session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
                 await session.initialize()
                 listed = await session.list_tools()
+            except BaseException as exc:
+                if not ready.done():
+                    ready.set_exception(exc if isinstance(exc, Exception) else RuntimeError(str(exc)))
+                return
+            if not ready.done():
+                ready.set_result((session, list(listed.tools)))
+            try:
+                await stop_event.wait()
+            except asyncio.CancelledError:
+                return
+
+    async def _start_one_server(self, server_name: str, definition: dict[str, Any]) -> None:
+        try:
+            if _has_placeholder_env(definition.get("env", {})):
+                self._last_errors[server_name] = "Placeholder token in env; set a real API key or remove this server."
+                return
+            loop = asyncio.get_running_loop()
+            ready: asyncio.Future[tuple[ClientSession, list[Any]]] = loop.create_future()
+            stop_event = asyncio.Event()
+            task = asyncio.create_task(
+                self._run_server_task(server_name, definition, ready, stop_event),
+                name=f"mcp-server-{server_name}",
+            )
+            try:
+                session, listed_tools = await asyncio.wait_for(ready, timeout=_SERVER_START_TIMEOUT_S)
+                self._server_tasks[server_name] = task
+                self._server_stops[server_name] = stop_event
                 self._sessions[server_name] = session
-                for tool in listed.tools:
+                for tool in listed_tools:
                     safe_name = f"mcp_{server_name}_{tool.name}"[:64]
                     self._tools[safe_name] = (server_name, tool.name)
                     schema = getattr(tool, "inputSchema", None) or getattr(tool, "input_schema", None) or {}
@@ -363,10 +409,44 @@ class MCPBridge:
                         "inputSchema": schema,
                     }
                 self._last_errors.pop(server_name, None)
+            except (asyncio.TimeoutError, TimeoutError):
+                stop_event.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                self._last_errors[server_name] = (
+                    f"TimeoutError: Server did not initialize within {int(_SERVER_START_TIMEOUT_S)}s "
+                    "(check interactive auth or network)."
+                )
             except Exception as exc:
+                stop_event.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
                 self._last_errors[server_name] = _safe_exception(exc, self._config)
+        finally:
+            self._starting.discard(server_name)
+            self._publish_status()
+
+    async def _start_unlocked(self) -> None:
+        self._config_mtime = self._current_config_mtime()
+        self._config = _config_payload()["mcpServers"]
+        enabled_items = [
+            (server_name, definition)
+            for server_name, definition in self._config.items()
+            if definition.get("enabled")
+        ]
+        self._starting = {server_name for server_name, _ in enabled_items}
         set_global_bridge(self)
         self._publish_status()
+        if enabled_items:
+            await asyncio.gather(
+                *(self._start_one_server(server_name, definition) for server_name, definition in enabled_items),
+                return_exceptions=True,
+            )
+        self._publish_status()
+
+    async def start(self) -> None:
+        async with self._lifecycle_lock:
+            await self._start_unlocked()
 
     def _publish_status(self) -> None:
         try:
@@ -422,13 +502,15 @@ class MCPBridge:
         configured = []
         for name, definition in self._config.items():
             names = sorted(tool for tool, mapping in self._tools.items() if mapping[0] == name)
+            is_starting = name in self._starting and name not in self._sessions
             configured.append({
                 "name": name,
                 "enabled": bool(definition.get("enabled")),
                 "connected": name in self._sessions,
+                "starting": is_starting,
                 "loaded_tool_names": names,
                 "loaded_tool_count": len(names),
-                "last_error": self._last_errors.get(name, ""),
+                "last_error": "Starting MCP server…" if is_starting else self._last_errors.get(name, ""),
                 "preset": bool(definition.get("preset")),
             })
         return {
@@ -514,20 +596,25 @@ class MCPBridge:
             return {"ok": False, "error": f"MCP {server_name}.{original_name} failed: {type(exc).__name__}: {exc}"}
 
     async def reload(self) -> dict[str, Any]:
-        await self.close()
-        self._stack = AsyncExitStack()
+        async with self._lifecycle_lock:
+            await self._shutdown_servers()
+            self._last_errors.clear()
+            await self._start_unlocked()
+            return self.get_status()
+
+    async def _shutdown_servers(self) -> None:
+        for stop_event in self._server_stops.values():
+            stop_event.set()
+        if self._server_tasks:
+            await asyncio.gather(*self._server_tasks.values(), return_exceptions=True)
+        self._server_tasks.clear()
+        self._server_stops.clear()
         self._sessions.clear()
         self._tools.clear()
         self._declaration_cache.clear()
-        self._last_errors.clear()
-        await self.start()
-        return self.get_status()
 
     async def close(self) -> None:
-        await self._stack.aclose()
-        self._sessions.clear()
-        self._tools.clear()
-        self._declaration_cache.clear()
+        await self._shutdown_servers()
         self._publish_status()
         if _GLOBAL_BRIDGE is self:
             set_global_bridge(None)

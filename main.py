@@ -656,13 +656,15 @@ async def handle_tool_call(
                     else:
                         result = await mcp_bridge.call(call.name, arguments)
                 elif call.name == "confirm_action" and mcp_bridge is not None and arguments.get("confirmation_token"):
-                    from tools import voice_task_context
-                    def run_confirm():
-                        with voice_task_context(ACTIVE_LIVE_TASK_REQUEST):
-                            return execute_tool(call.name, arguments)
-                    result = await asyncio.to_thread(run_confirm)
-                    if not result.get("ok"):
-                        result = await mcp_bridge.confirm(str(arguments["confirmation_token"]))
+                    token_str = str(arguments["confirmation_token"]).strip()
+                    if mcp_bridge.has_pending_confirmation(token_str):
+                        result = await mcp_bridge.confirm(token_str)
+                    else:
+                        from tools import voice_task_context
+                        def run_confirm():
+                            with voice_task_context(ACTIVE_LIVE_TASK_REQUEST):
+                                return execute_tool(call.name, arguments)
+                        result = await asyncio.to_thread(run_confirm)
                 else:
                     import folder_policy
                     from tools import voice_task_context
@@ -1278,8 +1280,8 @@ async def run() -> None:
     key_idx = 0
     client = genai.Client(api_key=api_keys[0])
     mcp_bridge = MCPBridge()
-    await mcp_bridge.start()
     asyncio.create_task(mcp_bridge.watch_configuration(), name="mcp-config-watcher")
+    asyncio.create_task(mcp_bridge.start(), name="mcp-initial-start")
 
     # The phone dashboard is a separate process. Approved Discord voice
     # actions are persisted and consumed here so they always use the single

@@ -181,7 +181,7 @@ def voice_task_context(transcript: str):
         _VOICE_TRANSCRIPT_CTX.reset(token)
 _AUDIT_REDACTIONS = (
     (re.compile(r"(?i)\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED_KEY]"),
-    (re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED_KEY]"),
+    (re.compile(r"(?i)\b(?:sk-|gsk_)[A-Za-z0-9_-]{16,}\b"), "[REDACTED_KEY]"),
     (re.compile(r"\bAKIA[A-Z0-9]{16}\b"), "[REDACTED_KEY]"),
     (re.compile(r"\b(?:gh[pousr]_|xox[baprs]-)[A-Za-z0-9_-]{20,}\b"), "[REDACTED_KEY]"),
     (

@@ -129,7 +129,8 @@ def _is_read_only_tool(name: str) -> bool:
             "read_graph", "search_nodes", "open_nodes", "fetch",
             "resolve-library-id", "get-library-docs",
         )
-        return any(name.endswith("_" + suffix.replace("-", "_")) for suffix in read_suffixes)
+        normalized_name = name.replace("-", "_")
+        return any(normalized_name.endswith("_" + suffix.replace("-", "_")) for suffix in read_suffixes)
     return False
 
 
@@ -404,14 +405,37 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
         )})
     if any(word in value for word in ("script", "video script", "content", "سكربت", "سيناريو", "محتوى", "فيديو")):
         groups.append({"generate_video_script", "list_saved_scripts", "save_research_report"})
-    if any(term in value for term in ("knowledge graph", "knowledge-graph", "project relationship", "entity relationship", "graph memory")):
+    if any(term in value for term in (
+        "knowledge graph", "knowledge-graph", "project relationship", "entity relationship",
+        "graph memory", "memory graph", "entities", "relations", "remember project",
+        "رسم المعرفة", "ذاكرة المشاريع", "علاقات المشروع", "كيانات", "احفظ في الذاكرة", "ابحث في الذاكرة",
+    )):
         groups.append({str(item["name"]) for item in mcp_declarations if str(item["name"]).startswith("mcp_memory_")})
-    if any(term in value for term in ("documentation", "docs", "api reference", "library", "مكتبة", "توثيق")):
+    if any(term in value for term in (
+        "documentation", "docs", "api reference", "library", "sdk", "framework", "hyperframes", "gsap",
+        "مكتبة", "توثيق", "مرجع",
+    )):
         groups.append({str(item["name"]) for item in mcp_declarations if str(item["name"]).startswith("mcp_context7_")})
-    if any(term in value for term in ("mcp browser", "playwright mcp", "mcp fetch")):
+    if any(term in value for term in ("mcp browser", "playwright", "mcp fetch", "fetch url", "inspect dom", "scrape")):
         groups.append({
             str(item["name"]) for item in mcp_declarations
             if str(item["name"]).startswith(("mcp_playwright_", "mcp_fetch_"))
+        })
+    builtin_mcp_prefixes = ("mcp_memory_", "mcp_context7_", "mcp_playwright_", "mcp_fetch_")
+    custom_mcp_names: set[str] = set()
+    for item in mcp_declarations:
+        tool_name = str(item.get("name", ""))
+        if not tool_name.startswith(builtin_mcp_prefixes):
+            parts = tool_name.split("_", 2)
+            server_token = parts[1].casefold() if len(parts) > 1 else ""
+            if "mcp" in value or (server_token and server_token in value):
+                custom_mcp_names.add(tool_name)
+    if custom_mcp_names:
+        groups.append(custom_mcp_names)
+    elif "mcp" in value and mcp_declarations:
+        groups.append({
+            str(item["name"]) for item in mcp_declarations
+            if not str(item["name"]).startswith("mcp_memory_")
         })
     if any(word in value for word in (
         "open app", "launch", "volume", "fullscreen", "full screen", "notepad", "notebook", "notes app", "text editor",
@@ -457,9 +481,16 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
             # A single reviewed batch is safer and more reliable than letting
             # the planner stop after an overview or execute only one item.
             allowed = {"configure_discord_server"}
-        declarations = [item for item in all_declarations if item.get("name") in allowed]
+        declarations = [
+            item for item in [*all_declarations, *mcp_declarations]
+            if item.get("name") in allowed
+        ]
     else:
-        declarations = all_declarations
+        non_private_mcp = [
+            item for item in mcp_declarations
+            if not str(item.get("name", "")).startswith("mcp_memory_")
+        ]
+        declarations = [*all_declarations, *non_private_mcp]
         if existing_app_window:
             declarations = [item for item in declarations if item.get("name") not in DESKTOP_LAUNCH_TOOLS]
     return declarations, {str(item["name"]) for item in declarations if item.get("name")}

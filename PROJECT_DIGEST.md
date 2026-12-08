@@ -1,6 +1,6 @@
 # PROJECT DIGEST
 
-آخر تحديث: 2026-12-04  
+آخر تحديث: 2026-12-07  
 هذا الملف مرجع سريع للبنية والحالة، بحد أقصى 300 سطر. اقرأ `PROJECT_NOTES.md` أولاً؛ تُحدّث هذه الخلاصة عند طلب المستخدم.
 
 ## الهدف والمصدر
@@ -29,8 +29,14 @@
 - `folder_policy.py`: جذور المنح، Known Folders، المسارات المحمية، الطلبات المعلقة، قرارات الوصول وسجل الصلاحيات.
 - `approval_endpoint.py`: واجهة موافقة محلية لطلبات تنفيذ الكود.
 - `smart_runtime.py`: فحص وتشغيل الكود داخل بيئة محدودة؛ فحص مسار وتشغيل `sys.addaudithook` قرب السطر 418.
-- `modules/core/task_orchestrator.py`: تنفيذ مهام `delegate_task` عبر Gemini/OpenRouter وأدوات محلية.
-- `modules/core/routing_manager.py`: تصنيف المهام والأخطاء، تخطيط المسار، `QuotaManager` وحالة الحصص الدائمة.
+- `modules/core/task_orchestrator.py`: تنفيذ مهام `delegate_task` عبر Groq LPU / Gemini / OpenRouter وأدوات محلية وMCP مع حماية الخصوصية ومنع تكرار التعديلات.
+- `modules/core/routing_manager.py`: تصنيف المهام (`privacy_sensitive`, `allow_groq`, `allow_openrouter`) والأخطاء (`429/503/504`)، تخطيط المسار، `QuotaManager`.
+- `secret_store.py` و`modules/core/key_pool_manager.py`: تخزين مفاتيح `Gemini` و`Groq` و`OpenRouter` في Windows Credential Manager (`keyring`) واكتشاف موديلات Groq الحية.
+- `mcp_bridge.py`: جسر عميل MCP بصيغة `mcpServers` القياسية، خوادم `memory` (Knowledge Graph في `work/knowledge_graph.jsonl`) و`context7` و`playwright` و`fetch`، عزل كل خادم في `asyncio.Task` مستقلة، ومراقبة التغييرات بين عمليتي اللوحة والصوت.
+- `modules/desktop/app_resolver.py` و`context_store.py`: اكتشاف ديناميكي للتطبيقات والألعاب من النظام وSteam والنوافذ مع مطابقة صوتية عربية وحارس تعارض، وتعلم تصحيحي مستمر (`learn_correction`).
+- `whatsapp-bridge/server.js` و`modules/whatsapp/companion.py`: جسر WhatsApp المحلي الآمن (`127.0.0.1:8767`) بوضع التخفي، حظر الإرسال للمجموعات، رادار المجموعات الدراسية (`Documents/Jarvis_Study_Inbox`)، ودردشة الذات (`جارفيس`/`#`).
+- `modules/core/companion_notebook.py` و`modules/core/proactive_engine.py`: دفتر التزامات ونقاط استئناف الدراسة SQLite، تذكيرات متابعة، ووضع التركيز المدرك للألعاب.
+- `tools_files.py`: أدوات الملفات بالإضافة إلى `read_pdf_document` (فهرسة وبحث وOCR عبر Gemini فقط لملفات PDF الممسوحة).
 - `modules/core/model_router.py`: فئات النماذج وإدارة اختيار النموذج.
 - `modules/core/local_reminder.py`: إنشاء التذكيرات المحلية وربطها بطابور الصوت.
 - `modules/core/live_vad.py`: اختيار VAD تلقائي أو PTT يدوي وإشارات بداية/نهاية الصوت.
@@ -80,11 +86,9 @@
 
 ## الحالة والتحقق
 
-- الفرع عند إعداد هذا الملف: `v2`، وكان `git status` نظيفاً قبل تعديل ملفات التوثيق.
-- آخر تشغيل كامل للاختبارات بتاريخ 2026-12-03: `93 passed, 1 warning in 40.80s`، مع loopback وصلاحية كتابة أوسع. التحذير من `audioop`.
-- تحقق جلسة العمل 2026-12-04: اختبارا تلميح اللغة `2 passed` واختبار سجل الاتصال `1 passed`. المجموعة الكاملة لم تكتمل: اختبار الأمان اصطدم بـ`WinError 10013` ثم `WinError 10053`؛ تشغيل بقية الاختبارات أظهر إخفاقات وبقي معلقاً فأُوقف.
-- التشغيل المقيد فشل عند جمع اختبار الأمان بسبب منع loopback (`WinError 10013`) ومنع كتابة ملف سياسة مؤقت (`WinError 5`).
-- لم تُجرَ تجربة متصفح أو اختبار جلسة Gemini Live فعلية في جلسة إعداد هذا الملف.
+- الفرع الحالي: `v2`.
+- آخر تشغيل كامل للاختبارات على جهاز المستخدم بتاريخ 2026-12-07: `188+ passed, 1 warning` (التحذير الوحيد لتقادم `audioop` في `discord.player`).
+- داخل بيئة الساندبوكس المقيدة على Windows، تفشل مقابس loopback (`127.0.0.1`) بـ`WinError 10013`؛ شغّل الاختبارات غير الشبكية داخل الساندبوكس واطلب تشغيل `.\.venv\Scripts\python.exe -m pytest tests -q` في PowerShell على جهاز المستخدم للتحقق الشامل.
 
 ## المسائل المفتوحة
 
