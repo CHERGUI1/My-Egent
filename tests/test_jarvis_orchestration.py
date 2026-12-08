@@ -18,6 +18,21 @@ def test_task_controller_tracks_steps():
     assert controller.current()["steps"][0]["status"] == "done"
 
 
+def test_task_controller_context_keeps_recent_prior_tasks():
+    controller = TaskController()
+    for request in ("earlier research", "first follow-up", "second follow-up", "current request", "new request"):
+        controller.begin(request)
+        controller.step("search_web", {"query": request})
+        controller.finish_step("search_web", {"ok": True, "message": f"Found {request}"})
+
+    context = controller.context()
+
+    assert "Recent task context" in context
+    assert "earlier research" not in context
+    assert all(label in context for label in ("first follow-up", "second follow-up", "current request", "new request"))
+    assert "search_web" in context and "done" in context
+
+
 def test_verifier_rejects_missing_delivery_proof():
     result = verify_result("send_discord_message", {"ok": True, "message": "attempted"})
     assert result["ok"] is False

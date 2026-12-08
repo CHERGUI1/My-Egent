@@ -65,10 +65,16 @@ class TaskController:
             upsert_task(f"{task['id']}: {task['request'][:240]}", "waiting" if result.get("confirmation_required") else ("active" if result.get("ok") else "active"), task)
 
     def context(self) -> str:
-        task = self.current()
-        if not task:
+        if not self.active:
             return "No active task."
-        return f"Active task {task['id']} ({task['mode']}), status={task['status']}, request={task['request']}, steps={task['steps'][-6:]}"
+        recent_tasks = list(self.active.values())[-4:]
+        summaries = []
+        for task in recent_tasks:
+            state = "current" if task is self.current() else task["status"]
+            summaries.append(
+                f"{state} {task['id']} ({task['mode']}), request={task['request']}, steps={task['steps'][-6:]}"
+            )
+        return "Recent task context:\n" + "\n".join(summaries)
 
 
 def verify_result(tool: str, result: Any) -> dict[str, Any]:
