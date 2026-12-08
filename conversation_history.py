@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 import os
+import re
 import threading
 import time
 from datetime import datetime
@@ -30,11 +31,14 @@ def _connect() -> sqlite3.Connection:
         status TEXT NOT NULL DEFAULT 'in_progress',
         created_at REAL NOT NULL,
         updated_at REAL NOT NULL,
-        legacy_task_id TEXT UNIQUE
+        legacy_task_id TEXT UNIQUE,
+        tool_summaries TEXT NOT NULL DEFAULT ''
     )""")
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversation_turns)")}
     if "source" not in columns:
         conn.execute("ALTER TABLE conversation_turns ADD COLUMN source TEXT NOT NULL DEFAULT 'user'")
+    if "tool_summaries" not in columns:
+        conn.execute("ALTER TABLE conversation_turns ADD COLUMN tool_summaries TEXT NOT NULL DEFAULT ''")
     conn.execute("CREATE INDEX IF NOT EXISTS conversation_created_at ON conversation_turns(created_at DESC)")
     conn.execute("CREATE TABLE IF NOT EXISTS conversation_migrations (name TEXT PRIMARY KEY, applied_at REAL NOT NULL)")
     return conn
@@ -75,8 +79,52 @@ def finish_turn(turn_id: int, assistant_text: str, status: str = "completed") ->
         _ACTIVE_TOOL_TURNS.pop(clean_id, None)
         _POST_TOOL_GRACE_UNTIL.pop(clean_id, None)
         conn.execute(
-            "UPDATE conversation_turns SET assistant_text=?, status=?, updated_at=? WHERE id=? AND status='in_progress'",
-            (str(assistant_text or "")[:40_000], final_status, time.time(), clean_id),
+            "UPDATE conversation_turns SET assistant_text=?, status=?, updated_at=? "
+            "WHERE id=? AND (status='in_progress' OR (?='interrupted' AND status='failed'))",
+            (str(assistant_text or "")[:40_000], final_status, time.time(), clean_id, final_status),
+        )
+
+
+_SECRET_PATTERNS = (
+    re.compile(r"AIza[0-9A-Za-z_-]{20,}", re.IGNORECASE),
+    re.compile(r"gsk_[0-9A-Za-z_-]{20,}", re.IGNORECASE),
+    re.compile(r"sk-or-[0-9A-Za-z_-]{12,}", re.IGNORECASE),
+    re.compile(r"sk-[0-9A-Za-z_-]{20,}", re.IGNORECASE),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}"),
+    re.compile(r"(?i)\b(api[_ -]?key|token|secret|password)\s*[:=]\s*[^\s,;}]+"),
+)
+
+
+def _redact_tool_summary(value: str) -> str:
+    clean = str(value or "")
+    for pattern in _SECRET_PATTERNS:
+        clean = pattern.sub("[REDACTED]", clean)
+    return " ".join(clean.split())
+
+
+def append_tool_summary(turn_id: int | None, tool_name: str, result: Any) -> None:
+    """Store one compact, redacted tool outcome on its conversation turn."""
+    if turn_id is None:
+        return
+    try:
+        import json
+
+        payload = json.dumps(result, ensure_ascii=False, default=str, separators=(",", ":"))
+    except Exception:
+        payload = str(result)
+    summary = _redact_tool_summary(f"{str(tool_name or 'tool')}: {payload}")[:300]
+    if not summary:
+        return
+    clean_id = int(turn_id)
+    with _LOCK, _connect() as conn:
+        row = conn.execute("SELECT tool_summaries FROM conversation_turns WHERE id=?", (clean_id,)).fetchone()
+        if not row:
+            return
+        current = str(row["tool_summaries"] or "")
+        combined = f"{current}\n{summary}" if current else summary
+        conn.execute(
+            "UPDATE conversation_turns SET tool_summaries=?, updated_at=? WHERE id=?",
+            (combined, time.time(), clean_id),
         )
 
 
@@ -167,7 +215,7 @@ def list_turns(limit: int = 100, before_id: int | None = None) -> dict[str, Any]
 def recent_context_messages(limit: int = 12) -> list[dict[str, str]]:
     with _LOCK, _connect() as conn:
         rows = conn.execute(
-            "SELECT user_text, assistant_text FROM conversation_turns WHERE status IN ('completed','awaiting_confirmation') ORDER BY id DESC LIMIT ?",
+            "SELECT user_text, assistant_text, tool_summaries FROM conversation_turns WHERE status IN ('completed','awaiting_confirmation','failed','interrupted') ORDER BY id DESC LIMIT ?",
             (max(1, min(int(limit), 30)),),
         ).fetchall()
     messages: list[dict[str, str]] = []
@@ -176,7 +224,46 @@ def recent_context_messages(limit: int = 12) -> list[dict[str, str]]:
             messages.append({"role": "user", "text": str(row["user_text"])[:2_000]})
         if row["assistant_text"]:
             messages.append({"role": "assistant", "text": str(row["assistant_text"])[:2_000]})
+        if row["tool_summaries"]:
+            messages.append({"role": "assistant", "text": "Tool outcomes: " + str(row["tool_summaries"])})
     return messages[-30:]
+
+
+def recent_dialogue_context(limit: int = 10, max_chars: int = 12_000) -> str:
+    """Format recent real user turns, assistant speech, and tool outcomes under a hard character cap."""
+    count = max(1, min(int(limit), 10))
+    cap = max(500, min(int(max_chars), 12_000))
+    with _LOCK, _connect() as conn:
+        rows = conn.execute(
+            "SELECT user_text, assistant_text, tool_summaries, status FROM conversation_turns "
+            "WHERE source='user' AND status IN ('completed','awaiting_confirmation','failed','interrupted') "
+            "ORDER BY id DESC LIMIT ?",
+            (count,),
+        ).fetchall()
+    blocks = []
+    for row in reversed(rows):
+        pieces = []
+        if row["user_text"]:
+            pieces.append("User: " + str(row["user_text"]))
+        if row["assistant_text"]:
+            pieces.append("JARVIS: " + str(row["assistant_text"]))
+        if row["tool_summaries"]:
+            pieces.append("Tool outcomes: " + str(row["tool_summaries"]))
+        if pieces:
+            blocks.append("\n".join(pieces))
+    selected: list[str] = []
+    remaining = cap
+    for block in reversed(blocks):
+        if len(block) <= remaining:
+            selected.insert(0, block)
+            remaining -= len(block) + (2 if selected else 0)
+            continue
+        if not selected:
+            lines = block.splitlines()
+            per_line = max(1, (cap - max(0, len(lines) - 1)) // max(1, len(lines)))
+            selected = [line[:per_line] for line in lines]
+        break
+    return "\n\n".join(selected)[-cap:]
 
 
 def import_legacy_tasks(tasks: list[dict[str, Any]]) -> int:

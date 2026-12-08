@@ -84,12 +84,14 @@ from notifier import notify
 from sfx import SoundFX
 from tools import VOICE_TOOL_DECLARATIONS, clear_screen_approval_scope, execute_tool, list_pending_confirmations, register_user_transcript, write_daily_health_report
 from mcp_bridge import MCPBridge
-from context_store import initialise as initialise_context, recent_context, record_event, remember_defaults
+from context_store import initialise as initialise_context, record_event, remember_defaults
 from conversation_history import (
+    append_tool_summary,
     begin_turn as begin_conversation_turn,
     begin_event_turn,
     finish_turn as finish_conversation_turn,
     mark_turn_tool_active,
+    recent_dialogue_context,
 )
 from task_controller import TaskController, RETRYABLE_TOOLS, verify_result
 from agent_core import TaskLedger
@@ -736,6 +738,7 @@ async def handle_tool_call(
                             record_event(call.name, "Action waiting for user decision", None, result)
                         else:
                             record_event(call.name, outcome or result.get("message") or result.get("error") or "Tool completed", bool(result.get("ok", False)), result)
+                append_tool_summary(bound_turn_id, call.name, result)
 
                 is_pending_decision = isinstance(result, dict) and bool(
                     result.get("confirmation_required")
@@ -769,6 +772,7 @@ async def handle_tool_call(
             except Exception as tool_err:
                 all_ok = False
                 print(f"[tool error] {call.name}: {tool_err}")
+                append_tool_summary(bound_turn_id, call.name, {"ok": False, "error": str(tool_err)})
                 responses.append(types.FunctionResponse(name=call.name, response={"output": {"ok": False, "error": str(tool_err)}}, id=call.id))
 
         if not all_ok and ACTIVE_LIVE_TASK_ID and not ACTIVE_LIVE_TASK_AWAITING_APPROVAL:
@@ -935,6 +939,10 @@ async def receive_responses(session: object, audio: AudioManager, state: LiveSes
     finally:
         for pending_tool_task in list(background_tool_tasks):
             pending_tool_task.cancel()
+        if ACTIVE_CONVERSATION_ID is not None:
+            finish_conversation_turn(ACTIVE_CONVERSATION_ID, ACTIVE_LIVE_RESPONSE_TEXT, "interrupted")
+            ACTIVE_CONVERSATION_ID = None
+            ACTIVE_LIVE_RESPONSE_TEXT = ""
         _ACTIVE_TOOL_CALL_COUNT = 0
 
 
@@ -1342,7 +1350,7 @@ async def run() -> None:
                         prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
                     )
                 )
-                local_context = recent_context(limit=16)
+                local_context = recent_dialogue_context(limit=10, max_chars=12_000)
                 try:
                     from tools_system import get_installed_apps_summary
 
@@ -1353,7 +1361,7 @@ async def run() -> None:
                 active_task = TASK_CONTROLLER.current()
                 if active_task:
                     context_instruction += f"\n\nSPECIALIST MODE: {active_task['mode']}. Prioritise exact, verifiable work in this mode and do not switch modes unless the user clearly changes the request."
-                if local_context or apps_catalog:
+                if local_context or apps_catalog or active_task:
                     context_instruction += (
                         "\n\nLOCAL CONTEXT (private, retrieved from Jarvis's PC; use only when relevant):\n"
                         + (f"- installed_apps_and_games_on_this_pc: {apps_catalog}\n" if apps_catalog else "")

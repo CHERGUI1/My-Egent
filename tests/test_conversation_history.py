@@ -9,6 +9,19 @@ def _row(turn_id):
     return next(row for row in rows if row["id"] == turn_id)
 
 
+def test_existing_conversation_table_migrates_tool_summary_column(monkeypatch, tmp_path):
+    db = tmp_path / "conversation.sqlite3"
+    monkeypatch.setattr(history, "DB_PATH", db)
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE conversation_turns (id INTEGER PRIMARY KEY, user_text TEXT NOT NULL, assistant_text TEXT NOT NULL DEFAULT '', channel TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'in_progress', created_at REAL NOT NULL, updated_at REAL NOT NULL, legacy_task_id TEXT UNIQUE)")
+
+    with history._connect() as conn:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversation_turns)")}
+
+    assert "source" in columns
+    assert "tool_summaries" in columns
+
+
 def test_event_decision_and_timer_speech_are_saved_with_sources(monkeypatch, tmp_path):
     monkeypatch.setattr(history, "DB_PATH", tmp_path / "conversation.sqlite3")
     for source, event_text, spoken in [
@@ -36,6 +49,42 @@ def test_interrupted_turn_keeps_partial_spoken_text(monkeypatch, tmp_path):
     assert row["source"] == "user"
 
 
+def test_interrupted_dialogue_retains_suggestion_and_redacted_tool_outcome(monkeypatch, tmp_path):
+    monkeypatch.setattr(history, "DB_PATH", tmp_path / "conversation.sqlite3")
+    turn_id = history.begin_turn("احجز لي موعداً", "voice", "user")
+    history.save_partial_response(turn_id, "أقترح الساعة الثالثة، وسأتحقق من التقويم.")
+    history.append_tool_summary(
+        turn_id,
+        "check_calendar",
+        {"ok": True, "message": "الساعة الثالثة متاحة", "api_key": "AIza123456789012345678901234567890"},
+    )
+    history.finish_turn(turn_id, "أقترح الساعة الثالثة، وسأتحقق من التقويم.", "interrupted")
+
+    row = _row(turn_id)
+    context = history.recent_dialogue_context(limit=10, max_chars=12_000)
+
+    assert row["status"] == "interrupted"
+    assert "أقترح الساعة الثالثة" in row["assistant_text"]
+    assert "check_calendar" in row["tool_summaries"]
+    assert "الساعة الثالثة متاحة" in context
+    assert "AIza123456789012345678901234567890" not in context
+    assert len(row["tool_summaries"].splitlines()[0]) <= 300
+
+
+def test_recent_dialogue_context_has_a_hard_size_limit(monkeypatch, tmp_path):
+    monkeypatch.setattr(history, "DB_PATH", tmp_path / "conversation.sqlite3")
+    for index in range(10):
+        turn_id = history.begin_turn(f"request-{index}-" + "x" * 1_500, "voice", "user")
+        history.save_partial_response(turn_id, f"response-{index}-" + "y" * 1_500)
+        history.finish_turn(turn_id, f"response-{index}-" + "y" * 1_500)
+
+    context = history.recent_dialogue_context(limit=10, max_chars=2_000)
+
+    assert len(context) <= 2_000
+    assert "request-9-" in context
+    assert "response-9-" in context
+
+
 def test_stale_in_progress_turn_is_closed_with_clear_error(monkeypatch, tmp_path):
     db = tmp_path / "conversation.sqlite3"
     monkeypatch.setattr(history, "DB_PATH", db)
@@ -47,6 +96,19 @@ def test_stale_in_progress_turn_is_closed_with_clear_error(monkeypatch, tmp_path
     assert row["status"] == "failed"
     assert "not completed within 60 seconds" in row["assistant_text"]
     assert history.reap_stale_turns(timeout_seconds=60) == 0
+
+
+def test_interruption_replaces_reaper_failure_but_keeps_spoken_text(monkeypatch, tmp_path):
+    monkeypatch.setattr(history, "DB_PATH", tmp_path / "conversation.sqlite3")
+    turn_id = history.begin_turn("Still speaking", "voice", "user")
+    with sqlite3.connect(history.DB_PATH) as conn:
+        conn.execute("UPDATE conversation_turns SET status='failed', assistant_text=? WHERE id=?", ("Partial speech\n\nJARVIS response was not completed within 60 seconds.", turn_id))
+
+    history.finish_turn(turn_id, "Partial speech", "interrupted")
+
+    row = _row(turn_id)
+    assert row["status"] == "interrupted"
+    assert row["assistant_text"] == "Partial speech"
 
 
 def test_active_tool_turn_and_post_tool_grace_are_not_reaped_prematurely(monkeypatch, tmp_path):
