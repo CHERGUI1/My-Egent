@@ -27,7 +27,7 @@ def test_groq_key_pool_sentinel_and_validation(monkeypatch):
     assert config.get_groq_api_keys() == ["gsk_1234567890123456", "gsk_abcdefghijklmnop"]
 
 
-def test_groq_model_discovery_filters_and_prioritizes(monkeypatch, tmp_path):
+def test_groq_model_discovery_uses_only_models_returned_for_account(monkeypatch, tmp_path):
     monkeypatch.setattr(key_pool, "_GROQ_MODEL_CACHE", tmp_path / "groq_models_cache.json")
     monkeypatch.setattr(
         key_pool.httpx,
@@ -45,9 +45,25 @@ def test_groq_model_discovery_filters_and_prioritizes(monkeypatch, tmp_path):
             },
         ),
     )
-    models = key_pool.discover_groq_models("gsk_fake_key_123456", force_refresh=True)
-    assert models == ["qwen/qwen3-32b", "llama-4-scout", "llama-3.1-8b-instant"]
+    models, error = key_pool.discover_groq_models("gsk_fake_key_123456", force_refresh=True)
+    assert models == ["llama-3.1-8b-instant", "llama-4-scout", "qwen/qwen3-32b"]
+    assert error is None
     assert json.loads((tmp_path / "groq_models_cache.json").read_text())["models"] == models
+
+
+def test_groq_model_discovery_never_falls_back_to_hardcoded_models(monkeypatch, tmp_path):
+    monkeypatch.setattr(key_pool, "_GROQ_MODEL_CACHE", tmp_path / "groq_models_cache.json")
+    monkeypatch.setattr(
+        key_pool.httpx,
+        "get",
+        lambda *args, **kwargs: SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {"data": [{"id": "whisper-large-v3"}, {"id": "guard-llama"}]},
+        ),
+    )
+    models, error = key_pool.discover_groq_models("gsk_fake_key_123456", force_refresh=True)
+    assert models == []
+    assert error == "no_chat_models"
 
 
 def test_groq_key_test_records_quota_and_returns_discovered_models(monkeypatch):
@@ -64,7 +80,7 @@ def test_groq_key_test_records_quota_and_returns_discovered_models(monkeypatch):
     quota = Quota()
     monkeypatch.setattr(key_pool, "get_groq_api_keys", lambda: [raw_key])
     monkeypatch.setattr(key_pool, "_get_quota_manager", lambda: quota)
-    monkeypatch.setattr(key_pool, "discover_groq_models", lambda *_args, **_kwargs: ["qwen/qwen3-32b"])
+    monkeypatch.setattr(key_pool, "discover_groq_models", lambda *_args, **_kwargs: (["qwen/qwen3-32b"], None))
     monkeypatch.setattr(
         key_pool.httpx,
         "post",
@@ -75,9 +91,10 @@ def test_groq_key_test_records_quota_and_returns_discovered_models(monkeypatch):
     assert quota.success == ("Groq", "qwen/qwen3-32b", 0)
 
 
-def test_groq_is_first_for_auto_but_private_routes_are_gemini_only(monkeypatch, tmp_path):
+def test_groq_is_first_for_auto_while_private_messages_stay_gemini_only(monkeypatch, tmp_path):
     monkeypatch.setattr(routing, "TASK_PROVIDER_ORDER", ("auto",))
     monkeypatch.setattr(key_pool, "_GROQ_MODEL_CACHE", tmp_path / "no-cache.json")
+    monkeypatch.setattr(key_pool, "discover_groq_models", lambda *_args, **_kwargs: (["llama-4-scout"], None))
     quota = routing.QuotaManager(state_file=tmp_path / "quota.json")
     public = routing.classify_task("Write a Python algorithm to sort records.")
     routes = quota.plan_routes(
@@ -87,8 +104,13 @@ def test_groq_is_first_for_auto_but_private_routes_are_gemini_only(monkeypatch, 
         groq_keys=["gsk_fake_groq_key"],
     )
     assert routes[0].provider == "Groq"
+    assert all(route.provider != "OpenRouter" for route in routes)
 
-    private = routing.classify_task("Read my local file", selected_tools={"read_text_file"})
+    unprotected_file = routing.classify_task("Read my local file", selected_tools={"read_text_file"})
+    assert unprotected_file.privacy_sensitive is False
+    assert unprotected_file.allow_groq is True
+
+    private = routing.classify_task("Read my private WhatsApp chat", selected_tools={"read_whatsapp_chat"})
     assert private.privacy_sensitive
     assert private.allow_groq is False
     private_routes = quota.plan_routes(
@@ -116,7 +138,7 @@ def test_groq_runner_uses_shared_openai_compatible_path(monkeypatch):
     result = orchestrator._run_groq(
         route,
         "Summarize public API documentation.",
-        "private local context that must not be sent",
+        "Personal context: concise tone. Protected path: work\\private.txt. Credential gsk_abcdefghijklmnopqrstuvwxyz123456",
         [{"name": "mcp_context7_get-library-docs", "parameters": {"type": "OBJECT", "properties": {}}}],
         {"mcp_context7_get-library-docs"},
     )
@@ -125,9 +147,123 @@ def test_groq_runner_uses_shared_openai_compatible_path(monkeypatch):
     assert url == "https://api.groq.com/openai/v1/chat/completions"
     assert headers["Authorization"] == "Bearer gsk_fake"
     assert body["tools"][0]["function"]["name"] == "mcp_context7_get-library-docs"
-    assert "private local context" not in body["messages"][0]["content"]
+    assert "Personal context: concise tone." in body["messages"][0]["content"]
+    assert "work\\private.txt" not in body["messages"][0]["content"]
+    assert "gsk_abcdefghijklmnopqrstuvwxyz123456" not in body["messages"][0]["content"]
+    assert "[PROTECTED_PATH]" in body["messages"][0]["content"]
+    assert "[REDACTED]" in body["messages"][0]["content"]
     assert timeout == 15.0
     assert isinstance(result, dict)
+
+
+def test_run_task_uses_groq_and_logs_real_success(monkeypatch, tmp_path):
+    monkeypatch.setattr(routing, "ROUTING_LOG_FILE", tmp_path / "routing_log.jsonl")
+    monkeypatch.setattr(routing, "TASK_PROVIDER_ORDER", ("auto",))
+    quota = routing.QuotaManager(state_file=tmp_path / "quota.json")
+    monkeypatch.setattr(routing, "_QUOTA_MANAGER", quota)
+    monkeypatch.setattr(routing, "get_api_keys", lambda: [])
+    monkeypatch.setattr(routing, "get_groq_api_keys", lambda: ["gsk_fake_groq_key"])
+    monkeypatch.setattr(routing, "get_openrouter_api_keys", lambda: [])
+    monkeypatch.setattr(orchestrator, "get_api_keys", lambda: [])
+    monkeypatch.setattr(orchestrator, "get_groq_api_keys", lambda: ["gsk_fake_groq_key"])
+    monkeypatch.setattr(orchestrator, "get_openrouter_api_keys", lambda: [])
+    monkeypatch.setattr(key_pool, "discover_groq_models", lambda *_args, **_kwargs: (["llama-4-scout"], None))
+    monkeypatch.setattr(orchestrator, "_selected_tool_declarations", lambda _task: ([], set()))
+    monkeypatch.setattr(orchestrator, "recent_context", lambda **_kwargs: "I prefer concise explanations.")
+    monkeypatch.setattr(orchestrator, "recent_dialogue_context", lambda **_kwargs: "We discussed the project yesterday.")
+
+    sent = []
+    monkeypatch.setattr(
+        orchestrator.httpx,
+        "post",
+        lambda _url, *, json, **_kwargs: (
+            sent.append(json)
+            or SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {"choices": [{"message": {"content": "The project plan has three stages."}}]},
+            )
+        ),
+    )
+
+    result = orchestrator.run_task("Summarize the project plan we discussed.")
+
+    assert result["ok"] is True
+    assert result["provider"] == "Groq"
+    assert sent and "We discussed the project yesterday." in sent[0]["messages"][0]["content"]
+    rows = [json.loads(line) for line in (tmp_path / "routing_log.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert any(row["provider"] == "Groq" and row["outcome"] == "completed" for row in rows)
+
+
+def test_groq_failure_is_logged_and_disclosed_when_gemini_completes(monkeypatch, tmp_path):
+    monkeypatch.setattr(routing, "ROUTING_LOG_FILE", tmp_path / "routing_log.jsonl")
+    monkeypatch.setattr(routing, "TASK_PROVIDER_ORDER", ("auto",))
+    quota = routing.QuotaManager(state_file=tmp_path / "quota.json")
+    monkeypatch.setattr(routing, "_QUOTA_MANAGER", quota)
+    monkeypatch.setattr(routing, "get_api_keys", lambda: ["AIza_fake_gemini"])
+    monkeypatch.setattr(routing, "get_groq_api_keys", lambda: ["gsk_fake_groq_key"])
+    monkeypatch.setattr(routing, "get_openrouter_api_keys", lambda: [])
+    monkeypatch.setattr(orchestrator, "get_api_keys", lambda: ["AIza_fake_gemini"])
+    monkeypatch.setattr(orchestrator, "get_groq_api_keys", lambda: ["gsk_fake_groq_key"])
+    monkeypatch.setattr(orchestrator, "get_openrouter_api_keys", lambda: [])
+    monkeypatch.setattr(key_pool, "discover_groq_models", lambda *_args, **_kwargs: (["llama-4-scout"], None))
+    monkeypatch.setattr(orchestrator, "_selected_tool_declarations", lambda _task: ([], set()))
+    monkeypatch.setattr(orchestrator, "recent_context", lambda **_kwargs: "")
+    monkeypatch.setattr(orchestrator, "recent_dialogue_context", lambda **_kwargs: "")
+
+    def failing_groq(*_args, **_kwargs):
+        return SimpleNamespace(status_code=503, text="service unavailable", json=lambda: {})
+
+    monkeypatch.setattr(orchestrator.httpx, "post", failing_groq)
+
+    class FakeGemini:
+        class models:
+            @staticmethod
+            def generate_content(**_kwargs):
+                return SimpleNamespace(function_calls=[], text="Gemini completed the task.", candidates=[])
+
+    monkeypatch.setattr(orchestrator.genai, "Client", lambda **_kwargs: FakeGemini())
+
+    result = orchestrator.run_task("Summarize our previous discussion.")
+
+    assert result["ok"] is True
+    assert result["provider"] == "Gemini"
+    assert "Groq/llama-4-scout failed" in result["routing_notice"]
+    rows = [json.loads(line) for line in (tmp_path / "routing_log.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert any(row["provider"] == "Groq" and row["outcome"].startswith("error:") for row in rows)
+    assert any(row["provider"] == "Gemini" and row["outcome"] == "completed" for row in rows)
+
+
+def test_groq_account_without_chat_models_is_logged_and_disclosed(monkeypatch, tmp_path):
+    monkeypatch.setattr(routing, "ROUTING_LOG_FILE", tmp_path / "routing_log.jsonl")
+    monkeypatch.setattr(routing, "TASK_PROVIDER_ORDER", ("auto",))
+    quota = routing.QuotaManager(state_file=tmp_path / "quota.json")
+    monkeypatch.setattr(routing, "_QUOTA_MANAGER", quota)
+    monkeypatch.setattr(routing, "get_api_keys", lambda: ["AIza_fake_gemini"])
+    monkeypatch.setattr(routing, "get_groq_api_keys", lambda: ["gsk_fake_groq_key"])
+    monkeypatch.setattr(routing, "get_openrouter_api_keys", lambda: [])
+    monkeypatch.setattr(orchestrator, "get_api_keys", lambda: ["AIza_fake_gemini"])
+    monkeypatch.setattr(orchestrator, "get_groq_api_keys", lambda: ["gsk_fake_groq_key"])
+    monkeypatch.setattr(orchestrator, "get_openrouter_api_keys", lambda: [])
+    monkeypatch.setattr(key_pool, "discover_groq_models", lambda *_args, **_kwargs: ([], "no_chat_models"))
+    monkeypatch.setattr(orchestrator, "_selected_tool_declarations", lambda _task: ([], set()))
+    monkeypatch.setattr(orchestrator, "recent_context", lambda **_kwargs: "")
+    monkeypatch.setattr(orchestrator, "recent_dialogue_context", lambda **_kwargs: "")
+
+    class FakeGemini:
+        class models:
+            @staticmethod
+            def generate_content(**_kwargs):
+                return SimpleNamespace(function_calls=[], text="Gemini completed the task.", candidates=[])
+
+    monkeypatch.setattr(orchestrator.genai, "Client", lambda **_kwargs: FakeGemini())
+    result = orchestrator.run_task("Summarize the public release notes.")
+
+    assert result["ok"] is True
+    assert result["provider"] == "Gemini"
+    assert "Groq unavailable: account model discovery returned no_chat_models" in result["routing_notice"]
+    rows = [json.loads(line) for line in (tmp_path / "routing_log.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert any(row["provider"] == "Groq" and row["outcome"] == "unavailable:no_chat_models" for row in rows)
 
 
 def test_mcp_server_validation_status_and_confirmation(monkeypatch, tmp_path):

@@ -26,7 +26,7 @@ def test_ambiguous_request_defaults_to_general_on_gemini(monkeypatch, tmp_path):
     assert cls.reason == "default_general"
 
     qm = QuotaManager(state_file=tmp_path / "test_unused_quota.json")
-    routes = qm.plan_routes(cls, gemini_keys=["AIzaKey0", "AIzaKey1"], openrouter_keys=["sk-or-0"])
+    routes = qm.plan_routes(cls, gemini_keys=["AIzaKey0", "AIzaKey1"], openrouter_keys=["sk-or-0"], groq_keys=[])
     assert routes[0].provider == "Gemini"
     assert routes[0].model == rm.MODEL_ROLE_FAST_TOOLS
     assert routes[0].key_index == 1
@@ -39,13 +39,14 @@ def test_routine_task_uses_fast_model_with_routine_cues():
     assert cls.allow_openrouter is True
 
 
-def test_openrouter_outgoing_request_contains_only_routine_tool_whitelist(monkeypatch, tmp_path):
+def test_openrouter_is_emergency_only_and_its_tool_payload_is_whitelisted(monkeypatch, tmp_path):
     monkeypatch.setattr(rm, "ROUTING_LOG_FILE", tmp_path / "routing_log.jsonl")
     monkeypatch.setattr(rm, "TASK_PROVIDER_ORDER", ("openrouter", "gemini"))
     qm = QuotaManager(state_file=tmp_path / "quota_state.json")
     monkeypatch.setattr(rm, "_QUOTA_MANAGER", qm)
     monkeypatch.setattr(rm, "get_api_keys", lambda: ["AIzaKey0"])
     monkeypatch.setattr(rm, "get_openrouter_api_keys", lambda: ["sk-or-0"])
+    monkeypatch.setattr(rm, "get_groq_api_keys", lambda: [])
 
     # Even if mixed (routine + private/code) declarations are passed directly to _run_openrouter
     # (independent of privacy_sensitive), outgoing HTTP payload must contain ONLY OPENROUTER_ROUTINE_TOOLS.
@@ -89,14 +90,19 @@ def test_openrouter_outgoing_request_contains_only_routine_tool_whitelist(monkey
 
     # 1. Direct _run_openrouter path with mixed declarations
     route = orchestrator.Route("OpenRouter", "nvidia/nemotron-3.5-lightning:free", "sk-or-0", 0)
-    res_direct = orchestrator._run_openrouter(
+    res_direct = orchestrator._run_openai_compatible(
         route,
         "ما هو الطقس الآن؟",
         "",
         mixed_declarations,
         {d["name"] for d in mixed_declarations},
+        endpoint_url="https://openrouter.ai/api/v1/chat/completions",
+        provider_name="OpenRouter",
+        headers={"Authorization": "Bearer sk-or-0", "Content-Type": "application/json"},
+        timeout_s=45.0,
     )
     assert res_direct["ok"] is True
+    captured_payloads.clear()
 
     # 2. Full run_task path for a routine request
     routine_decls = [mixed_declarations[0]]
@@ -106,15 +112,19 @@ def test_openrouter_outgoing_request_contains_only_routine_tool_whitelist(monkey
         lambda _req: (routine_decls, {"get_weather"}),
     )
     call_count["n"] = 0
+    monkeypatch.setattr(
+        orchestrator.genai,
+        "Client",
+        lambda **_kwargs: SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content=lambda **_params: SimpleNamespace(function_calls=[], text="الطقس معتدل.", candidates=[])
+            )
+        ),
+    )
     res_full = orchestrator.run_task("ما هو الطقس الآن؟")
     assert res_full["ok"] is True
-    assert len(captured_payloads) >= 2
-    for payload in captured_payloads:
-        sent_tool_names = {t["function"]["name"] for t in payload["tools"]}
-        assert sent_tool_names <= OPENROUTER_ROUTINE_TOOLS
-        assert "read_text_file" not in sent_tool_names
-        assert "execute_autonomous_task" not in sent_tool_names
-        assert "send_whatsapp_message" not in sent_tool_names
+    assert res_full["provider"] == "Gemini"
+    assert captured_payloads == []
 
 
 def test_file_task_never_reaches_openrouter(monkeypatch, tmp_path):
@@ -123,6 +133,8 @@ def test_file_task_never_reaches_openrouter(monkeypatch, tmp_path):
     qm = QuotaManager(state_file=tmp_path / "quota_state.json")
     monkeypatch.setattr(rm, "_QUOTA_MANAGER", qm)
     monkeypatch.setattr(rm, "get_api_keys", lambda: ["AIzaKey0"])
+    monkeypatch.setattr(rm, "get_groq_api_keys", lambda: [])
+    monkeypatch.setattr(orchestrator, "get_groq_api_keys", lambda: [])
     monkeypatch.setattr(rm, "get_openrouter_api_keys", lambda: ["sk-or-0"])
 
     def forbid_openrouter(*args, **kwargs):
@@ -186,6 +198,8 @@ def test_has_mutated_state_prevents_provider_failover_after_write(monkeypatch, t
     qm = QuotaManager(state_file=tmp_path / "quota_state.json")
     monkeypatch.setattr(rm, "_QUOTA_MANAGER", qm)
     monkeypatch.setattr(rm, "get_api_keys", lambda: ["AIzaKey0", "AIzaKey1"])
+    monkeypatch.setattr(rm, "get_groq_api_keys", lambda: [])
+    monkeypatch.setattr(orchestrator, "get_groq_api_keys", lambda: [])
     monkeypatch.setattr(rm, "get_openrouter_api_keys", lambda: [])
 
     calls_seen = []

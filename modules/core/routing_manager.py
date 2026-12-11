@@ -98,25 +98,15 @@ OPENROUTER_ROUTINE_TOOLS: frozenset[str] = frozenset({
 })
 
 _PRIVATE_TOOLS = {
-    "manage_file", "manage_file_batch", "list_files", "search_files", "read_text_file", "read_pdf_document", "open_file", "prepare_attachment",
-    "check_phone_inbox", "take_screenshot", "analyze_screen", "inspect_screen_selection_or_cursor",
-    "inspect_desktop_controls", "activate_desktop_control", "activate_open_desktop_window",
-    "find_open_desktop_windows", "get_active_window", "universal_input",
-    "execute_autonomous_task", "inspect_project_structure", "read_project_file",
-    "link_university_workspace", "diagnose_project", "prepare_project_change", "apply_code_edit",
-    "search_project_code", "check_whatsapp_notifications", "read_whatsapp_chat",
-    "send_whatsapp_message", "open_whatsapp_chat", "send_phone_chat_message",
-    "send_discord_message", "check_discord_messages", "list_discord_channels",
-    "get_discord_server_overview", "list_discord_voice_channels", "search_discord_messages",
-    "delete_discord_message", "create_discord_channel", "create_discord_category",
-    "edit_discord_channel", "create_discord_thread", "manage_discord_message", "create_discord_poll",
-    "configure_discord_server", "delete_discord_channel", "create_discord_role", "assign_discord_role",
-    "acknowledge_reminder", "save_commitment", "update_commitment", "get_companion_briefing",
-    "local_timer_reminder", "schedule_voice_reminder", "list_voice_reminders", "cancel_voice_reminder",
+    # Keep private-message and live screen content on the existing private route.
+    "check_whatsapp_notifications", "read_whatsapp_chat", "send_whatsapp_message", "open_whatsapp_chat",
     "play_whatsapp_voice_note", "transcribe_whatsapp_voice_note", "stop_whatsapp_voice_note",
-    "delete_whatsapp_voice_note", "send_whatsapp_voice_note", "manage_whatsapp_vip",
-    "get_whatsapp_group_digest", "manage_whatsapp_watched_groups", "inspect_whatsapp_study_image",
-    "remember_fact", "learn_correction", "recall_memory", "list_memories", "delete_memory",
+    "delete_whatsapp_voice_note", "send_whatsapp_voice_note", "get_whatsapp_group_digest",
+    "inspect_whatsapp_study_image", "send_phone_chat_message", "send_phone_chat_attachment", "check_phone_inbox",
+    "send_discord_message", "check_discord_messages", "search_discord_messages", "manage_discord_message",
+    "take_screenshot", "analyze_screen", "inspect_screen_selection_or_cursor",
+    "read_pdf_document", "acknowledge_reminder", "save_commitment", "update_commitment",
+    "get_companion_briefing", "manage_whatsapp_watched_groups",
 }
 
 _CODE_TOOLS = {
@@ -142,26 +132,25 @@ def classify_task(
     *,
     force_tier: TaskTier | None = None,
 ) -> TaskClassification:
-    """Classify a task into ROUTINE / GENERAL / CODE and determine OpenRouter privacy eligibility.
+    """Classify a task and keep private content on Gemini.
 
     Default when uncertain is TaskTier.GENERAL on Gemini.
     """
     text = " ".join(str(task or "").casefold().split())
     tools = set(selected_tools or set())
 
-    # 1. Privacy check: local files, screen, messages, code, memory stay on Gemini
+    # 1. Keep private chats, screen captures, credentials, and protected stores on Gemini.
     private_cues = (
-        "screenshot", "screen", "whatsapp", "discord", "desktop", "downloads", "documents",
-        "folder", "file", ".env", ".py", ".txt", ".xlsx", ".pdf", ".pptx", ".docx",
-        "شاشة", "ملف", "مجلد", "واتساب", "ديسكورد", "التنزيلات", "سطح المكتب", "مشروع", "كود",
+        "screenshot", "capture screen", "read my screen", "whatsapp", "discord", ".env", ".aws", ".ssh", ".gnupg",
+        "credentials", "credential store", "cookies", "keychains", "webcache", "appdata\\",
+        "work/", "work\\", "api key", "api_key", "token", "password", "secret",
+        "لقطة شاشة", "واتساب", "ديسكورد", "مفتاح api", "كلمة المرور",
     )
     privacy_sensitive = (
         bool(tools & _PRIVATE_TOOLS)
-        or any(name.startswith("mcp_memory_") for name in tools)
         or any(cue in text for cue in private_cues)
     )
-    allow_openrouter_private = os.getenv("JARVIS_ALLOW_OPENROUTER_PRIVATE", "0").strip() == "1"
-    allow_openrouter = (not privacy_sensitive) or allow_openrouter_private
+    allow_openrouter = not privacy_sensitive
     allow_groq = not privacy_sensitive
 
     if force_tier is not None:
@@ -403,7 +392,13 @@ class QuotaManager:
             start = self._sticky_key_idx.get(provider, 0) % total_keys
         return [(start + offset) % total_keys for offset in range(total_keys)]
 
-    def _models_for_provider(self, provider: str, tier: TaskTier) -> list[str]:
+    def _models_for_provider(
+        self,
+        provider: str,
+        tier: TaskTier,
+        *,
+        groq_keys: list[str] | None = None,
+    ) -> list[str]:
         if provider == "Gemini":
             if tier == TaskTier.CODE:
                 candidates = [MODEL_ROLE_TASK, *MODEL_ROLE_TASK_FALLBACKS, MODEL_ROLE_FAST_TOOLS]
@@ -414,21 +409,14 @@ class QuotaManager:
             return list(dict.fromkeys(m for m in candidates if m))
 
         if provider == "Groq":
-            from modules.core.key_pool_manager import get_cached_groq_models
+            from modules.core.key_pool_manager import discover_groq_models
 
-            if tier == TaskTier.ROUTINE:
-                defaults = ["llama-3.1-8b-instant", "llama-3.3-70b-versatile"]
-            else:
-                defaults = [
-                    "llama-3.3-70b-versatile",
-                    "qwen/qwen3-32b",
-                    "openai/gpt-oss-120b",
-                ]
-            return list(dict.fromkeys([
-                *GROQ_TASK_MODELS,
-                *get_cached_groq_models(),
-                *defaults,
-            ]))
+            keys = get_groq_api_keys() if groq_keys is None else groq_keys
+            discovered, _discovery_error = discover_groq_models(keys[0]) if keys else ([], "no_key")
+            # Explicit preferences can reorder account-available models but can
+            # never reintroduce a model the account did not return.
+            preferred = [model for model in GROQ_TASK_MODELS if model in discovered]
+            return list(dict.fromkeys([*preferred, *discovered]))
 
         configured = [m for m in OPENROUTER_TASK_MODELS if m]
         if tier == TaskTier.CODE:
@@ -473,15 +461,12 @@ class QuotaManager:
         configured_order = list(dict.fromkeys(configured_order))
         if classification.privacy_sensitive:
             providers = ["gemini"]
-        elif classification.tier == TaskTier.ROUTINE and classification.allow_openrouter and configured_order:
-            providers = configured_order
-        elif configured_order:
-            providers = ["gemini", "openrouter"]
         else:
-            providers = ["gemini", "openrouter"]
+            providers = [provider for provider in configured_order if provider in {"gemini", "groq"}]
+            if not providers:
+                providers = ["groq", "gemini"]
 
-        if not classification.allow_openrouter:
-            providers = [p for p in providers if p != "openrouter"]
+        providers = [p for p in providers if p != "openrouter"]
         groq_allowed = classification.allow_groq and not classification.privacy_sensitive
         if not groq_allowed:
             providers = [p for p in providers if p != "groq"]
@@ -502,7 +487,7 @@ class QuotaManager:
             keys = {"Gemini": g_keys, "OpenRouter": or_keys, "Groq": gr_keys}[provider]
             if not keys:
                 continue
-            models = self._models_for_provider(provider, classification.tier)
+            models = self._models_for_provider(provider, classification.tier, groq_keys=gr_keys)
             key_order = self._ordered_key_indices(provider, len(keys), purpose)
             provider_routes: list[PlannedRoute] = []
             for model in models:
@@ -529,6 +514,8 @@ class QuotaManager:
         max_routes: int = 6,
     ) -> list[PlannedRoute]:
         """Plan healthy OpenRouter routes for a user-approved emergency fallback."""
+        if classification.privacy_sensitive:
+            return []
         keys = get_openrouter_api_keys() if openrouter_keys is None else openrouter_keys
         if not keys or max_routes <= 0:
             return []

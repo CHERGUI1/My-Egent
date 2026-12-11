@@ -92,13 +92,23 @@ _SECRET_PATTERNS = (
     re.compile(r"sk-[0-9A-Za-z_-]{20,}", re.IGNORECASE),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}"),
     re.compile(r"(?i)\b(api[_ -]?key|token|secret|password)\s*[:=]\s*[^\s,;}]+"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"(?i)\bgh[pousr]_[A-Za-z0-9_]{20,}"),
+    re.compile(r"\b(?:xox[baprs]-)[A-Za-z0-9-]{10,}"),
+    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
 )
 
 
-def _redact_tool_summary(value: str) -> str:
+def redact_sensitive_text(value: str) -> str:
+    """Redact common credentials before storing or forwarding text."""
     clean = str(value or "")
     for pattern in _SECRET_PATTERNS:
         clean = pattern.sub("[REDACTED]", clean)
+    return clean
+
+
+def _redact_tool_summary(value: str) -> str:
+    clean = redact_sensitive_text(value)
     return " ".join(clean.split())
 
 

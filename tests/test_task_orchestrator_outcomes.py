@@ -43,7 +43,10 @@ def _run_task(monkeypatch, provider, task, turns, execute_tool):
     if provider == "OpenRouter":
         responses = iter(OpenRouterResponse(turn) for turn in turns)
         monkeypatch.setattr(orchestrator.httpx, "post", lambda *args, **kwargs: next(responses))
-        return orchestrator._run_openrouter(route, task, "", [], {"list_files", "read_text_file", "manage_file", "manage_file_batch"})
+        return orchestrator._run_openrouter(
+            route, task, "", [], {"list_files", "read_text_file", "manage_file", "manage_file_batch"},
+            allow_emergency_tools=True,
+        )
 
     responses = iter(
         SimpleNamespace(
@@ -65,7 +68,7 @@ def _run_task(monkeypatch, provider, task, turns, execute_tool):
 
 
 @pytest.mark.parametrize("provider", ["Groq", "OpenRouter"])
-def test_external_planners_never_receive_personal_conversation_context(monkeypatch, provider):
+def test_approved_external_planners_receive_context_after_redaction(monkeypatch, provider):
     payloads = []
     monkeypatch.setattr(
         orchestrator.httpx,
@@ -86,7 +89,7 @@ def test_external_planners_never_receive_personal_conversation_context(monkeypat
         orchestrator._run_groq(route, "Review my file", "PRIVATE_CONVERSATION_SENTINEL", [], {"list_files"})
 
     assert payloads
-    assert "PRIVATE_CONVERSATION_SENTINEL" not in json.dumps(payloads[0]["messages"])
+    assert "PRIVATE_CONVERSATION_SENTINEL" in json.dumps(payloads[0]["messages"])
 
 
 def test_run_task_supplies_bounded_conversation_history_to_gemini(monkeypatch):
@@ -106,9 +109,12 @@ def test_run_task_supplies_bounded_conversation_history_to_gemini(monkeypatch):
             pass
 
     monkeypatch.setattr(orchestrator, "_selected_tool_declarations", lambda _request: ([], set()))
-    monkeypatch.setattr(routing_manager, "classify_task", lambda *_args, **_kwargs: SimpleNamespace(tier=SimpleNamespace(value="private"), reason="test"))
+    monkeypatch.setattr(routing_manager, "classify_task", lambda *_args, **_kwargs: SimpleNamespace(
+        tier=SimpleNamespace(value="private"), reason="test", privacy_sensitive=True, allow_groq=False,
+    ))
     monkeypatch.setattr(routing_manager, "get_quota_manager", lambda: FakeQuota())
     monkeypatch.setattr(orchestrator, "recent_dialogue_context", lambda **kwargs: requested_limits.update(kwargs) or "Recent user and assistant turns")
+    monkeypatch.setattr(orchestrator, "recent_context", lambda **_kwargs: "")
     monkeypatch.setattr(orchestrator, "set_active_model", lambda *_args: None)
     monkeypatch.setattr(orchestrator, "_progress", lambda *_args: None)
     monkeypatch.setattr(orchestrator, "_run_gemini", lambda _route, _task, context, *_args, **_kwargs: captured.update(context=context) or {"ok": True})

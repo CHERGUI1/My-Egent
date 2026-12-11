@@ -3291,7 +3291,11 @@ def _safe_permission_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
     safe: dict[str, Any] = {}
     for key, value in arguments.items():
         key_text = str(key)
-        if any(part in key_text.casefold() for part in ("password", "secret", "api_key", "token", "credential")):
+        if key_text == "outbound_text_preview":
+            safe[key_text] = str(value or "")
+        elif key_text == "context_snapshot":
+            safe[key_text] = "[included verbatim in outbound_text_preview]"
+        elif any(part in key_text.casefold() for part in ("password", "secret", "api_key", "token", "credential")):
             safe[key_text] = "[hidden]"
         elif isinstance(value, (str, int, float, bool)) or value is None:
             safe[key_text] = str(value)[:2_000] if value is not None else None
@@ -4257,6 +4261,7 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
         ).run_task(
             str(arguments.get("task", "")),
             allow_approved_openrouter=True,
+            approved_context=str(arguments.get("context_snapshot", "")),
         ),
         "approve_openrouter_vision": lambda: analyze_screen(
             str(arguments.get("request", "")),

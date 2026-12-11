@@ -7,6 +7,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 import httpx
@@ -21,14 +22,24 @@ from config import (
     OPENROUTER_TASK_MODELS,
     TASK_PROVIDER_ORDER,
     get_api_keys,
+    get_groq_api_keys,
     get_openrouter_api_keys,
 )
 from context_store import recent_context
-from conversation_history import combine_contexts, recent_dialogue_context
+from conversation_history import combine_contexts, recent_dialogue_context, redact_sensitive_text
 from model_activity import set_active_model
 
 MAX_TOOL_STEPS = max(1, min(int(os.getenv("JARVIS_TASK_MAX_STEPS", "8")), 16))
 MAX_ROUTE_ATTEMPTS_PER_PROVIDER = 6
+_PRIVATE_CHAT_CONTEXT_MARKERS = (
+    "whatsapp", "discord", "واتساب", "ديسكورد", "screenshot", "analyze_screen", "take_screenshot",
+    "inspect_screen_selection_or_cursor", "رسائل واتساب", "محادثة واتساب", "رسائل ديسكورد", "محادثة ديسكورد", "لقطة شاشة",
+    "read_whatsapp_chat", "get_whatsapp_group_digest", "check_whatsapp_notifications",
+    "check_discord_messages", "search_discord_messages", "send_discord_message", "send_whatsapp_message",
+)
+_PROTECTED_PATH_TOKEN_RE = re.compile(
+    r"(?i)(?:[a-z]:[\\/]|\\\\|(?<!\S)(?:work|\.ssh|\.aws|\.gnupg|credentials|keychains|cookies|webcache)[\\/])[^\s\"'<>]+"
+)
 OPENROUTER_EMERGENCY_EXCLUDED_TOOLS = {
     "execute_autonomous_task",
     "approve_openrouter_fallback",
@@ -375,14 +386,16 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
         "ويب", "متصفح", "يوتيوب", "فيديو", "فيلم", "اعلان", "إعلان", "تخطي الإعلان",
         "ارتيكل", "أرتيكل", "مقال", "المقال", "خبر", "أخبار", "تسريب", "تسريبات", "موقع", "الموقع", "صفحة", "رابط", "الرابط", "لقطة", "لقطات",
     )):
-        groups.append({"browser_control", "search_web", "open_url", "get_active_window", "take_screenshot", "analyze_screen", "inspect_screen_selection_or_cursor"})
+        groups.append({"browser_control", "search_web", "open_url", "get_active_window"})
     if any(word in value for word in (
         "file", "folder", "document", "photo", "image", "txt", "pdf", "cours", "course", "lecture",
         "td", "tp", "examen", "exam", "exercice", "organize", "organise", "sort", "tidy", "clean up", "cleanup",
         "ملف", "مجلد", "صورة", "انقل", "نقل", "احذف", "حذف", "انسخ", "نظف", "تنظيف", "رتب", "ترتيب",
         "فرز", "محاضرة", "محاضرات", "درس", "تمارين", "تمرين", "امتحان", "فصل", "صفحة", "صفحات",
     )):
-        groups.append({"manage_file", "manage_file_batch", "list_files", "search_files", "read_text_file", "read_pdf_document", "open_file", "prepare_attachment", "check_phone_inbox"})
+        groups.append({"manage_file", "manage_file_batch", "list_files", "search_files", "read_text_file", "open_file", "prepare_attachment"})
+    if any(word in value for word in ("pdf", "course", "cours", "lecture", "محاضرة", "محاضرات", "pdf")):
+        groups.append({"read_pdf_document"})
     if any(word in value for word in ("code", "project", "website", "unishaire", "كود", "مشروع", "برمج", "موقع", "خطأ", "اصلح", "أصلح")):
         groups.append({"inspect_project_structure", "read_project_file", "link_university_workspace", "diagnose_project", "prepare_project_change", "apply_code_edit", "search_project_code", "read_text_file", "search_files", "list_files"})
     if any(word in value for word in (
@@ -439,14 +452,21 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
             if not str(item["name"]).startswith("mcp_memory_")
         })
     if any(word in value for word in (
+        "screenshot", "capture screen", "see my screen", "read my screen", "صورة الشاشة", "لقطة شاشة", "لقطة الشاشة",
+        "صور الشاشة", "صور شاشة", "التقط لقطة", "اقرأ الشاشة", "اقرا الشاشة", "شوف الشاشة", "ترجم الشاشة",
+    )):
+        groups.append({"take_screenshot", "analyze_screen", "inspect_screen_selection_or_cursor", "inspect_desktop_controls", "get_active_window"})
+    if any(word in value for word in (
+        "phone inbox", "check inbox", "صندوق الهاتف", "رسائل الهاتف",
+    )):
+        groups.append({"check_phone_inbox"})
+    if any(word in value for word in (
         "open app", "launch", "volume", "fullscreen", "full screen", "notepad", "notebook", "notes app", "text editor",
         "write in", "type in", "type into", "type text", "keyboard", "desktop",
-        "screen", "screenshot", "capture screen", "see my screen", "read my screen", "صورة الشاشة", "لقطة شاشة", "لقطة الشاشة",
-        "صور الشاشة", "صور شاشة", "التقط لقطة", "اقرأ الشاشة", "اقرا الشاشة", "شوف الشاشة", "ترجم الشاشة",
         "صوت", "افتح تطبيق", "شغل تطبيق", "سطح المكتب", "الشاشة", "شاشتي", "المفكرة", "مفكرة", "دفتر الملاحظات", "نوت باد", "نوتباد", "محرر النصوص",
         "اكتب في", "اكتب داخل", "اكتب على الشاشة", "لوحة المفاتيح",
     )):
-        groups.append({"browser_control", "launch_application", "search_installed_apps", "list_available_apps", "get_active_window", "get_system_status", "media_control", "adjust_system_volume", "mute_system_volume", "universal_input", "find_open_desktop_windows", "activate_open_desktop_window", "inspect_desktop_controls", "activate_desktop_control", "take_screenshot", "analyze_screen", "inspect_screen_selection_or_cursor"})
+        groups.append({"browser_control", "launch_application", "search_installed_apps", "list_available_apps", "get_active_window", "get_system_status", "media_control", "adjust_system_volume", "mute_system_volume", "universal_input", "find_open_desktop_windows", "activate_open_desktop_window", "inspect_desktop_controls", "activate_desktop_control"})
 
     if desktop_app_action:
         if existing_app_window:
@@ -487,21 +507,26 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
             if item.get("name") in allowed
         ]
     else:
+        from modules.core.routing_manager import _PRIVATE_TOOLS
+
         non_private_mcp = [
             item for item in mcp_declarations
             if not str(item.get("name", "")).startswith("mcp_memory_")
         ]
-        declarations = [*all_declarations, *non_private_mcp]
+        declarations = [
+            item for item in [*all_declarations, *non_private_mcp]
+            if item.get("name") not in _PRIVATE_TOOLS
+        ]
         if existing_app_window:
             declarations = [item for item in declarations if item.get("name") not in DESKTOP_LAUNCH_TOOLS]
     return declarations, {str(item["name"]) for item in declarations if item.get("name")}
 
 
 def _provider_order(complex_task: bool) -> list[str]:
-    configured = [provider.casefold() for provider in TASK_PROVIDER_ORDER if provider.casefold() in {"gemini", "openrouter"}]
+    configured = [provider.casefold() for provider in TASK_PROVIDER_ORDER if provider.casefold() in {"gemini", "groq"}]
     if configured:
         return list(dict.fromkeys(configured))
-    return ["openrouter", "gemini"] if complex_task else ["gemini", "openrouter"]
+    return ["groq", "gemini"] if complex_task else ["groq", "gemini"]
 
 
 def _routes(task: str, allowed: set[str] | None = None) -> list[Route]:
@@ -514,6 +539,100 @@ def _routes(task: str, allowed: set[str] | None = None) -> list[Route]:
         max_routes_per_provider=MAX_ROUTE_ATTEMPTS_PER_PROVIDER,
     )
     return [Route(p.provider, p.model, p.key, p.key_index) for p in planned]
+
+
+def _redact_provider_text(value: str) -> str:
+    """Remove credentials and protected local paths from provider-bound text."""
+    clean = redact_sensitive_text(value)
+    clean = re.sub(
+        r"(?im)^.*(?:\.env|(?:GEMINI|GROQ|OPENROUTER)_API_KEYS?)[^\r\n]*$",
+        "[PROTECTED_ENV_CONTENT]",
+        clean,
+    )
+    try:
+        import folder_policy
+
+        def replace_protected(match: re.Match[str]) -> str:
+            token = match.group(0)
+            path_text = token.rstrip(".,;:!?)]}")
+            try:
+                if folder_policy._protected(Path(path_text)):
+                    return token.replace(path_text, "[PROTECTED_PATH]")
+            except (OSError, ValueError):
+                pass
+            return token
+
+        clean = _PROTECTED_PATH_TOKEN_RE.sub(replace_protected, clean)
+    except Exception:
+        # Folder-policy failures must never weaken path redaction.
+        clean = re.sub(
+            r"(?i)(?:[a-z]:[\\/][^\s\"'<>]*(?:\\work\\|\\\.env(?:\.[^\\/\s]+)?|\\\.aws\\|\\\.ssh\\)[^\s\"'<>]*|(?:^|[\s(=])work[\\/][^\s\"'<>]+)",
+            "[PROTECTED_PATH]",
+            clean,
+        )
+    return clean
+
+
+def _provider_messages(task: str, context: str, allowed: set[str]) -> list[dict[str, str]]:
+    safe_task = _redact_provider_text(task)
+    safe_context = _redact_provider_text(context)
+    return [
+        {"role": "system", "content": _system_prompt(safe_task, safe_context, allowed)},
+        {"role": "user", "content": safe_task},
+    ]
+
+
+def _task_context() -> str:
+    persistent = recent_context(limit=12)
+    # Do not forward prior private-message turns as incidental context for an
+    # unrelated request. Direct WhatsApp/Discord requests remain Gemini-only.
+    dialogue = recent_dialogue_context(limit=6, max_chars=8_000)
+    blocks = [
+        block for block in dialogue.split("\n\n")
+        if not any(marker in block.casefold() for marker in _PRIVATE_CHAT_CONTEXT_MARKERS)
+    ]
+    safe_persistent = "\n".join(
+        line for line in persistent.splitlines()
+        if not any(marker in line.casefold() for marker in _PRIVATE_CHAT_CONTEXT_MARKERS)
+    )
+    return combine_contexts(safe_persistent, "\n\n".join(blocks), max_chars=8_000)
+
+
+def _openrouter_preview(task: str, context: str, allowed: set[str]) -> str:
+    """Serialize the exact redacted message objects sent to OpenRouter."""
+    return json.dumps(_provider_messages(task, context, allowed), ensure_ascii=False, indent=2)
+
+
+def _request_openrouter_approval(
+    task: str,
+    context: str,
+    allowed: set[str],
+    reason: str,
+    provider_failures: list[str],
+) -> dict[str, Any]:
+    from tools import execute_tool
+
+    safe_task = _redact_provider_text(task)
+    safe_context = _redact_provider_text(context)
+    preview = _openrouter_preview(safe_task, safe_context, allowed)
+    result = execute_tool(
+        "approve_openrouter_fallback",
+        {
+            "task": safe_task,
+            "context_snapshot": safe_context,
+            "outbound_text_preview": preview,
+            "reason": reason,
+            "provider_failures": provider_failures[-8:],
+        },
+    )
+    if result.get("confirmation_required"):
+        failures = "; ".join(provider_failures)
+        result["message"] = (
+            (f"تعذّر المسار الأساسي ({failures}). " if failures else "تعذّرت المسارات الأساسية. ")
+            + "لم يُرسل شيء إلى OpenRouter بعد؛ جارفيس ينتظر موافقتك بالزر. "
+            "تعرض بطاقة الموافقة نص الرسائل الفعلي بعد التنقيح."
+        )
+    return result
 
 
 def _openrouter_tools(
@@ -540,7 +659,8 @@ def _openrouter_tools(
     safe_declarations = [
         declaration
         for declaration in declarations
-        if (
+        if declaration.get("name") not in _PRIVATE_TOOLS
+        and (
             declaration.get("name") not in OPENROUTER_EMERGENCY_EXCLUDED_TOOLS
             if allow_emergency_tools
             else declaration.get("name") not in _PRIVATE_TOOLS
@@ -597,6 +717,8 @@ RULES:
 - Do not use a different tool or alter a target to bypass a failed permission check.
 - When an app, contact, or folder lookup returns `needs_disambiguation=True` (for example, speech heard 'dust' and the closest app on this PC is 'Rust'), do NOT execute blindly: ask the user one short question to confirm if they meant the suggested target. Once confirmed, call `learn_correction` to save the mapping permanently and execute the confirmed target.
 - Keep the plan bounded to this task; at most {MAX_TOOL_STEPS} tool steps. Report verified results and unresolved limitations only.
+- If the task result contains `routing_notice`, tell the user plainly which primary provider/model failed or was unavailable and which provider completed the task. Never omit this notice.
+- For an OpenRouter approval request, tell the user that nothing has been sent and that the panel is waiting for the Approve button. Do not read the full payload aloud; it is displayed in the approval card.
 """
 
 
@@ -833,10 +955,7 @@ def _run_openai_compatible(
         allow_emergency_tools=allow_emergency_tools,
         allow_all_selected_tools=allow_all_selected_tools,
     )
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": _system_prompt(task, context, allowed)},
-        {"role": "user", "content": task},
-    ]
+    messages: list[dict[str, Any]] = _provider_messages(task, context, allowed)
     executed = 0
     has_mutated_state = False
     completed_discord_batch = False
@@ -994,7 +1113,7 @@ def _run_openai_compatible(
             messages.append({
                 "role": "tool",
                 "tool_call_id": str(call.get("id") or ""),
-                "content": json.dumps(last_result, ensure_ascii=False, default=str)[:8_000],
+                "content": _redact_provider_text(json.dumps(last_result, ensure_ascii=False, default=str)[:8_000]),
             })
 
     if pending_desktop_verification:
@@ -1014,10 +1133,12 @@ def _run_openrouter(
     *,
     allow_emergency_tools: bool = False,
 ) -> dict[str, Any]:
+    if not allow_emergency_tools:
+        raise RuntimeError("OpenRouter is available only after the approved emergency fallback.")
     return _run_openai_compatible(
         route,
         task,
-        "",
+        context,
         declarations,
         allowed,
         endpoint_url="https://openrouter.ai/api/v1/chat/completions",
@@ -1042,7 +1163,7 @@ def _run_groq(
     return _run_openai_compatible(
         route,
         task,
-        "",
+        context,
         declarations,
         allowed,
         endpoint_url="https://api.groq.com/openai/v1/chat/completions",
@@ -1056,8 +1177,13 @@ def _run_groq(
     )
 
 
-def run_task(task: str, *, allow_approved_openrouter: bool = False) -> dict[str, Any]:
-    """Select a provider/model route, run a bounded tool loop, and fail over safely."""
+def run_task(
+    task: str,
+    *,
+    allow_approved_openrouter: bool = False,
+    approved_context: str | None = None,
+) -> dict[str, Any]:
+    """Select an available primary route, then ask before any OpenRouter fallback."""
     request = " ".join(str(task or "").split())[:6_000]
     if not request:
         return {"ok": False, "error": "Please describe the task to delegate."}
@@ -1080,8 +1206,6 @@ def run_task(task: str, *, allow_approved_openrouter: bool = False) -> dict[str,
             return {**result, "provider": "Local", "model": "Discord channel index", "steps": 1}
         set_active_model("Local", "Discord channel index", "voice-channel lookup", "failed")
     from modules.core.routing_manager import (
-        ErrorKind,
-        OPENROUTER_ROUTINE_TOOLS,
         classify_task,
         get_quota_manager,
     )
@@ -1090,6 +1214,22 @@ def run_task(task: str, *, allow_approved_openrouter: bool = False) -> dict[str,
     classification = classify_task(request, selected_tools=allowed)
     qm = get_quota_manager()
     emergency_allowed = allowed - OPENROUTER_EMERGENCY_EXCLUDED_TOOLS
+
+    if allow_approved_openrouter and classification.privacy_sensitive:
+        qm.log_route_event(
+            purpose="task", classification=classification, provider="OpenRouter", model="blocked",
+            key_index=-1, outcome="blocked:private_data_policy", reason=classification.reason,
+        )
+        return {"ok": False, "error": "OpenRouter remains blocked for private messages, screen content, credentials, and protected paths."}
+
+    context = _task_context() if not allow_approved_openrouter or approved_context is None else approved_context
+    groq_keys = get_groq_api_keys()
+    groq_models: list[str] = []
+    groq_discovery_error: str | None = None
+    if not classification.privacy_sensitive and groq_keys:
+        from modules.core.key_pool_manager import discover_groq_models
+        groq_models, groq_discovery_error = discover_groq_models(groq_keys[0])
+
     if allow_approved_openrouter:
         planned = qm.plan_openrouter_emergency_routes(classification)
     else:
@@ -1099,27 +1239,51 @@ def run_task(task: str, *, allow_approved_openrouter: bool = False) -> dict[str,
             max_routes_per_provider=MAX_ROUTE_ATTEMPTS_PER_PROVIDER,
         )
     routes = [Route(p.provider, p.model, p.key, p.key_index) for p in planned]
+    provider_failures: list[str] = []
+
+    if not allow_approved_openrouter and not classification.privacy_sensitive:
+        if not groq_keys:
+            provider_failures.append("Groq unavailable: no API key is configured.")
+            qm.log_route_event(
+                purpose="task", classification=classification, provider="Groq", model="none",
+                key_index=-1, outcome="unavailable:no_key", reason="trying remaining primary providers",
+            )
+        elif not groq_models:
+            status = groq_discovery_error or "no_chat_models"
+            provider_failures.append(f"Groq unavailable: account model discovery returned {status}.")
+            qm.log_route_event(
+                purpose="task", classification=classification, provider="Groq", model="none",
+                key_index=-1, outcome=f"unavailable:{status}", reason="trying remaining primary providers",
+            )
+        elif not any(route.provider == "Groq" for route in routes):
+            provider_failures.append("Groq models were discovered, but none is currently healthy for this request.")
+            qm.log_route_event(
+                purpose="task", classification=classification, provider="Groq", model="discovered",
+                key_index=-1, outcome="unavailable:no_healthy_route", reason="trying remaining primary providers",
+            )
+
     if not routes:
-        if not allow_approved_openrouter and get_api_keys() and get_openrouter_api_keys():
-            from tools import execute_tool
-            return execute_tool(
-                "approve_openrouter_fallback",
-                {
-                    "task": request,
-                    "reason": "All Gemini API keys are currently rate-limited or unavailable.",
-                },
+        if (
+            not allow_approved_openrouter
+            and not classification.privacy_sensitive
+            and get_openrouter_api_keys()
+        ):
+            qm.log_route_event(
+                purpose="task", classification=classification, provider="Router", model="none",
+                key_index=-1, outcome="primary_routes_unavailable", reason="requesting explicit OpenRouter approval",
+            )
+            return _request_openrouter_approval(
+                request, context, set(),
+                "; ".join(provider_failures) or "No Gemini or Groq primary route is available.",
+                provider_failures,
             )
         set_active_model("Router", "unavailable", "task planner", "failed")
-        return {"ok": False, "error": "No task model is available. Configure a Gemini, Groq, or OpenRouter key in Settings."}
-
-    context = combine_contexts(
-        recent_context(limit=12),
-        recent_dialogue_context(limit=6, max_chars=8_000),
-        max_chars=8_000,
-    )
+        detail = "; ".join(provider_failures)
+        return {
+            "ok": False,
+            "error": "No primary task model is available." + (f" {detail}" if detail else " Configure a Gemini or Groq key in Settings."),
+        }
     route_errors: list[str] = []
-    attempted_openrouter = False
-    gemini_failures_eligible = True
     consumed_gemini_routes: set[tuple[str, str, int]] = set()
     mutation_state = [False]
     for index, route in enumerate(routes):
@@ -1134,21 +1298,19 @@ def run_task(task: str, *, allow_approved_openrouter: bool = False) -> dict[str,
         remaining_fallbacks: list[Route] = []
         try:
             if route.provider == "OpenRouter":
-                attempted_openrouter = True
-                if allow_approved_openrouter:
-                    or_decls = [d for d in declarations if d.get("name") in emergency_allowed]
-                    result = _run_openrouter(
-                        route,
-                        request,
-                        "",
-                        or_decls,
-                        emergency_allowed,
-                        allow_emergency_tools=True,
-                    )
-                else:
-                    or_decls = [d for d in declarations if d.get("name") in OPENROUTER_ROUTINE_TOOLS]
-                    or_allowed = allowed & OPENROUTER_ROUTINE_TOOLS
-                    result = _run_openrouter(route, request, context, or_decls, or_allowed)
+                if not allow_approved_openrouter:
+                    raise RuntimeError("OpenRouter route reached without user approval.")
+                # The approval card previews the complete text payload. Keep this
+                # emergency path text-only so no unseen tool result can be sent
+                # in a follow-up request under the same approval.
+                result = _run_openrouter(
+                    route,
+                    request,
+                    context,
+                    [],
+                    set(),
+                    allow_emergency_tools=True,
+                )
             elif route.provider == "Groq":
                 result = _run_groq(route, request, context, declarations, allowed)
             else:
@@ -1177,8 +1339,8 @@ def run_task(task: str, *, allow_approved_openrouter: bool = False) -> dict[str,
                 route = active_route[0]
             latency_ms = (time.perf_counter() - t0) * 1000.0
             if result.pop("no_action", False):
-                gemini_failures_eligible = False
                 route_errors.append(f"{route.provider}/{route.model}: no compatible tool call was produced ({str(result.get('error', ''))[:180]})")
+                provider_failures.append(f"{route.provider}/{route.model} returned no compatible action.")
                 set_active_model(route.provider, route.model, "task planner", "failed")
                 qm.log_route_event(
                     purpose="task",
@@ -1187,12 +1349,39 @@ def run_task(task: str, *, allow_approved_openrouter: bool = False) -> dict[str,
                     model=route.model,
                     key_index=route.key_index,
                     outcome="no_action",
-                    reason=classification.reason,
+                    reason=f"{classification.reason}; continuing to next primary route",
                     latency_ms=latency_ms,
                 )
                 continue
             state = "awaiting_confirmation" if result.get("confirmation_required") or result.get("awaiting_approval") else ("completed" if result.get("ok") else "failed")
-            if result.get("ok") or result.get("confirmation_required") or result.get("awaiting_approval"):
+            if result.get("confirmation_required") or result.get("awaiting_approval"):
+                qm.log_route_event(
+                    purpose="task", classification=classification, provider=route.provider,
+                    model=route.model, key_index=route.key_index, outcome="awaiting_confirmation",
+                    reason=classification.reason, latency_ms=latency_ms,
+                )
+                result.setdefault("provider", route.provider)
+                result.setdefault("model", route.model)
+                set_active_model(route.provider, route.model, "task planner", "awaiting_confirmation")
+                return result
+            if not result.get("ok"):
+                if result.get("partial") or mutation_state[0]:
+                    qm.log_route_event(
+                        purpose="task", classification=classification, provider=route.provider,
+                        model=route.model, key_index=route.key_index, outcome="failed:partial_action",
+                        reason="no provider retry after an action may have changed state", latency_ms=latency_ms,
+                    )
+                    return {**result, "provider": route.provider, "model": route.model}
+                provider_failures.append(f"{route.provider}/{route.model} returned an unsuccessful task result.")
+                route_errors.append(f"{route.provider}/{route.model}: unsuccessful task result")
+                qm.log_route_event(
+                    purpose="task", classification=classification, provider=route.provider,
+                    model=route.model, key_index=route.key_index, outcome="failed:task_result",
+                    reason=f"{classification.reason}; continuing to next primary route", latency_ms=latency_ms,
+                )
+                set_active_model(route.provider, route.model, "task planner", "failed")
+                continue
+            if result.get("ok"):
                 qm.record_success(route.provider, route.model, route.key_index)
             qm.log_route_event(
                 purpose="task",
@@ -1206,6 +1395,10 @@ def run_task(task: str, *, allow_approved_openrouter: bool = False) -> dict[str,
             )
             result.setdefault("provider", route.provider)
             result.setdefault("model", route.model)
+            if provider_failures:
+                notice = "تعذّر المسار الأساسي: " + "; ".join(provider_failures) + f" واكتملت المهمة عبر {route.provider}/{route.model}."
+                result["routing_notice"] = notice
+                result["message"] = f"{notice}\n{result.get('message', '')}".strip()
             set_active_model(route.provider, route.model, "task planner", state)
             return result
         except Exception as exc:
@@ -1227,12 +1420,7 @@ def run_task(task: str, *, allow_approved_openrouter: bool = False) -> dict[str,
                 str(exc),
                 status_code=status_code,
             )
-            if route.provider != "Gemini" or err_kind not in {
-                ErrorKind.RATE_LIMIT_DAY,
-                ErrorKind.RATE_LIMIT_MINUTE,
-                ErrorKind.MODEL_UNAVAILABLE,
-            }:
-                gemini_failures_eligible = False
+            next_route = next((candidate for candidate in routes[index + 1:] if candidate.provider != "OpenRouter"), None)
             qm.log_route_event(
                 purpose="task",
                 classification=classification,
@@ -1240,10 +1428,15 @@ def run_task(task: str, *, allow_approved_openrouter: bool = False) -> dict[str,
                 model=route.model,
                 key_index=route.key_index,
                 outcome=f"error:{err_kind.value}",
-                reason=classification.reason,
+                reason=(
+                    f"{classification.reason}; next={next_route.provider}/{next_route.model}"
+                    if next_route else f"{classification.reason}; no primary route remains"
+                ),
                 latency_ms=latency_ms,
             )
-            route_errors.append(f"{route.provider}/{route.model}: {type(exc).__name__}: {str(exc)[:260]}")
+            failure_detail = f"{route.provider}/{route.model} failed ({err_kind.value})."
+            provider_failures.append(failure_detail)
+            route_errors.append(_redact_provider_text(f"{route.provider}/{route.model}: {type(exc).__name__}: {str(exc)[:260]}"))
             set_active_model(route.provider, route.model, "task planner", "failed")
             _progress(f"{route.provider} / {route.model} unavailable; trying the next configured route.")
             if mutation_state[0]:
@@ -1256,17 +1449,20 @@ def run_task(task: str, *, allow_approved_openrouter: bool = False) -> dict[str,
                 break
     if (
         not allow_approved_openrouter
-        and not attempted_openrouter
-        and gemini_failures_eligible
+        and not classification.privacy_sensitive
         and not mutation_state[0]
         and get_openrouter_api_keys()
     ):
-        from tools import execute_tool
-        return execute_tool(
-            "approve_openrouter_fallback",
-            {
-                "task": request,
-                "reason": "All Gemini API keys are currently rate-limited or unavailable.",
-            },
+        qm.log_route_event(
+            purpose="task", classification=classification, provider="Router", model="none",
+            key_index=-1, outcome="primary_routes_exhausted", reason="requesting explicit OpenRouter approval",
         )
-    return {"ok": False, "error": "No configured provider/model route could plan this task. " + " | ".join(route_errors[-4:])}
+        return _request_openrouter_approval(
+            request,
+            context,
+            set(),
+            "; ".join(provider_failures) or "All Gemini and Groq routes were exhausted.",
+            provider_failures,
+        )
+    detail = "; ".join(provider_failures or route_errors[-4:])
+    return {"ok": False, "error": "No configured primary provider completed the task." + (f" {detail}" if detail else "")}

@@ -116,13 +116,14 @@ def test_gemini_429_rotates_key_in_place_after_mutating_tool(monkeypatch, tmp_pa
     assert qm.is_available("Gemini", "gemini-test", 0) is False
 
 
-def test_exhausted_private_task_waits_for_panel_approval_before_openrouter(monkeypatch, tmp_path):
+def test_exhausted_public_task_shows_exact_redacted_payload_before_openrouter(monkeypatch, tmp_path):
     _configure_confirmation_storage(monkeypatch, tmp_path)
     monkeypatch.setattr(routing_manager, "ROUTING_LOG_FILE", tmp_path / "routes.jsonl")
     qm = routing_manager.QuotaManager(state_file=tmp_path / "quota.json")
     _private_task_routes(qm)
     monkeypatch.setattr(routing_manager, "_QUOTA_MANAGER", qm)
     monkeypatch.setattr(orchestrator, "get_api_keys", lambda: ["AIza-test-a", "AIza-test-b"])
+    monkeypatch.setattr(orchestrator, "get_groq_api_keys", lambda: [])
     monkeypatch.setattr(orchestrator, "get_openrouter_api_keys", lambda: ["sk-or-test"])
     gemini_calls = []
     openrouter_payloads = []
@@ -150,24 +151,6 @@ def test_exhausted_private_task_waits_for_panel_approval_before_openrouter(monke
 
     def fake_openrouter_post(_url, *, json, **_kwargs):
         openrouter_payloads.append(json)
-        if len(openrouter_payloads) == 1:
-            return SimpleNamespace(
-                status_code=200,
-                text="",
-                json=lambda: {
-                    "choices": [{
-                        "message": {
-                            "tool_calls": [{
-                                "id": "read-1",
-                                "function": {
-                                    "name": "read_text_file",
-                                    "arguments": '{"path":"report.txt"}',
-                                },
-                            }]
-                        }
-                    }]
-                },
-            )
         return SimpleNamespace(
             status_code=200,
             text="",
@@ -175,11 +158,19 @@ def test_exhausted_private_task_waits_for_panel_approval_before_openrouter(monke
         )
 
     monkeypatch.setattr(orchestrator.httpx, "post", fake_openrouter_post)
-    monkeypatch.setattr(orchestrator, "recent_dialogue_context", lambda **_kwargs: "")
+    monkeypatch.setattr(orchestrator, "recent_context", lambda **_kwargs: "durable fact; credential gsk_abcdefghijklmnopqrstuvwxyz123456")
+    monkeypatch.setattr(orchestrator, "recent_dialogue_context", lambda **_kwargs: "recent dialogue")
 
     pending = orchestrator.run_task("read file report.txt")
-    assert pending["confirmation_required"] is True
+    assert pending.get("confirmation_required") is True, pending
+    assert "await" in pending["message"].lower() or "ينتظر" in pending["message"]
     assert tools._PENDING_CONFIRMATIONS[pending["confirmation_token"]][0] == "approve_openrouter_fallback"
+    saved_arguments = tools._PENDING_CONFIRMATIONS[pending["confirmation_token"]][1]
+    preview = saved_arguments["outbound_text_preview"]
+    assert "read file report.txt" in preview
+    assert "durable fact" in preview and "recent dialogue" in preview
+    assert "gsk_abcdefghijklmnopqrstuvwxyz123456" not in preview
+    assert "[REDACTED]" in preview
     assert openrouter_payloads == []
     assert len(gemini_calls) == 2
     token = pending["confirmation_token"]
@@ -188,18 +179,10 @@ def test_exhausted_private_task_waits_for_panel_approval_before_openrouter(monke
     approved = tools.resolve_decision(token, True, execute=True)
     assert approved["ok"] is True
     assert approved["provider"] == "OpenRouter"
-    assert len(openrouter_payloads) == 2
-    assert len(executions) == 1
-    sent_tools = {
-        item["function"]["name"]
-        for item in openrouter_payloads[0]["tools"]
-    }
-    assert "read_text_file" in sent_tools
-    assert not sent_tools.intersection({
-        "execute_autonomous_task",
-        "approve_openrouter_fallback",
-        "approve_openrouter_vision",
-    })
+    assert len(openrouter_payloads) == 1
+    assert openrouter_payloads[0]["messages"] == __import__("json").loads(preview)
+    assert openrouter_payloads[0]["tools"] == []
+    assert executions == []
 
     monkeypatch.setattr(tools, "_PENDING_CONFIRMATIONS", {})
     gemini_calls.clear()
@@ -335,14 +318,21 @@ def test_vision_tries_gemini_before_staging_approved_openrouter_fallback(monkeyp
     tools.clear_screen_approval_scope()
 
 
-def test_emergency_route_planner_ignores_privacy_gate_but_respects_health(tmp_path):
+def test_emergency_route_planner_respects_privacy_gate_and_health(tmp_path):
     qm = routing_manager.QuotaManager(state_file=tmp_path / "quota.json")
-    classification = routing_manager.classify_task(
-        "read file report.txt", selected_tools={"read_text_file"}
-    )
+    classification = routing_manager.classify_task("send a WhatsApp message")
     assert classification.allow_openrouter is False
     routes = qm.plan_openrouter_emergency_routes(
         classification,
+        openrouter_keys=["sk-or-test"],
+        max_routes=2,
+    )
+    assert routes == []
+    public_classification = routing_manager.classify_task(
+        "summarize the public release notes", selected_tools={"web_search"}
+    )
+    routes = qm.plan_openrouter_emergency_routes(
+        public_classification,
         openrouter_keys=["sk-or-test"],
         max_routes=2,
     )

@@ -34,15 +34,7 @@ _POOL_LOCK = threading.RLock()
 _ROOT_DIR = Path(__file__).resolve().parents[2]
 _WORK_DIR = Path(os.environ.get("JARVIS_WORK_DIR") or _ROOT_DIR / "work").expanduser().resolve()
 _GROQ_MODEL_CACHE = _WORK_DIR / "groq_models_cache.json"
-_GROQ_MODEL_CACHE_TTL = 6 * 60 * 60
-_GROQ_DEFAULT_MODELS = [
-    "llama-3.3-70b-versatile",
-    "qwen/qwen3-32b",
-    "llama-3.1-8b-instant",
-]
-_GROQ_MODEL_FAMILIES = (
-    "qwen", "llama-3.3-70b", "llama-4", "gpt-oss", "deepseek", "llama-3.1-8b",
-)
+_GROQ_MODEL_CACHE_TTL = 15 * 60
 
 
 def mask_key(raw: str) -> str:
@@ -205,27 +197,33 @@ def _redact_error(raw_key: str, message: str) -> str:
     return re.sub(r"(?:AIza|AQ\.|sk-or-|gsk_)[A-Za-z0-9_-]+", "[REDACTED]", cleaned)[:240]
 
 
-def get_cached_groq_models() -> list[str]:
+def _read_cached_groq_models() -> tuple[bool, list[str], str | None]:
     try:
         cached = json.loads(_GROQ_MODEL_CACHE.read_text(encoding="utf-8"))
         if time.time() - float(cached.get("fetched_at", 0)) < _GROQ_MODEL_CACHE_TTL:
             models = cached.get("models")
             if isinstance(models, list):
-                return [str(model) for model in models if isinstance(model, str)]
+                error = cached.get("error")
+                return True, [str(model) for model in models if isinstance(model, str)], str(error) if error else None
     except (OSError, ValueError, TypeError, AttributeError):
         pass
-    return []
+    return False, [], None
 
 
-def discover_groq_models(raw_key: str, *, force_refresh: bool = False) -> list[str]:
-    """Discover Groq chat models and cache the prioritized list for six hours."""
+def get_cached_groq_models() -> list[str]:
+    return _read_cached_groq_models()[1]
+
+
+def discover_groq_models(raw_key: str, *, force_refresh: bool = False) -> tuple[list[str], str | None]:
+    """Discover models exposed to this Groq account and cache them for 15 minutes."""
     now = time.time()
     if not force_refresh:
-        cached = get_cached_groq_models()
-        if cached:
-            return cached
+        fresh, cached, cached_error = _read_cached_groq_models()
+        if fresh:
+            return cached, cached_error
 
     discovered: list[str] = []
+    discovery_error: str | None = None
     try:
         response = httpx.get(
             "https://api.groq.com/openai/v1/models",
@@ -241,37 +239,34 @@ def discover_groq_models(raw_key: str, *, force_refresh: bool = False) -> list[s
             if isinstance(row, dict) and row.get("id")
         ]
         excluded = ("audio", "whisper", "guard", "tts", "embed", "transcribe")
-        eligible = [
+        discovered = list(dict.fromkeys(
             model for model in candidates
             if not any(term in model.casefold() for term in excluded)
-            and any(family in model.casefold() for family in _GROQ_MODEL_FAMILIES)
-        ]
-        discovered = sorted(
-            set(eligible),
-            key=lambda model: (
-                next(
-                    (index for index, family in enumerate(_GROQ_MODEL_FAMILIES)
-                     if family in model.casefold()),
-                    len(_GROQ_MODEL_FAMILIES),
-                ),
-                model.casefold(),
-            ),
-        )
-    except (httpx.HTTPError, ValueError, TypeError, KeyError):
-        discovered = []
+        ))
+    except httpx.HTTPStatusError as exc:
+        discovery_error = f"http_{exc.response.status_code}"
+    except httpx.TimeoutException:
+        discovery_error = "timeout"
+    except httpx.RequestError:
+        discovery_error = "network_error"
+    except (ValueError, TypeError, KeyError):
+        discovery_error = "invalid_model_list"
 
-    models = list(dict.fromkeys(discovered or _GROQ_DEFAULT_MODELS))
+    if not discovered and discovery_error is None:
+        discovery_error = "no_chat_models"
+
+    models = discovered
     try:
         _GROQ_MODEL_CACHE.parent.mkdir(parents=True, exist_ok=True)
         temporary = _GROQ_MODEL_CACHE.with_suffix(".tmp")
         temporary.write_text(
-            json.dumps({"fetched_at": now, "models": models}),
+            json.dumps({"fetched_at": now, "models": models, "error": discovery_error}),
             encoding="utf-8",
         )
         temporary.replace(_GROQ_MODEL_CACHE)
     except OSError:
         pass
-    return models
+    return models, discovery_error
 
 
 def test_provider_key(provider: str, key_id: str) -> dict[str, Any]:
@@ -300,8 +295,16 @@ def test_provider_key(provider: str, key_id: str) -> dict[str, Any]:
                 config=types.GenerateContentConfig(max_output_tokens=6),
             )
         elif provider_label == "Groq":
-            discovered_models = discover_groq_models(raw_key, force_refresh=True)
-            model = discovered_models[0] if discovered_models else _GROQ_DEFAULT_MODELS[0]
+            discovered_models, discovery_error = discover_groq_models(raw_key, force_refresh=True)
+            if discovery_error and not discovered_models:
+                return {
+                    "ok": False,
+                    "status": "unavailable",
+                    "latency_ms": round((time.monotonic() - started) * 1000),
+                    "message": f"Groq key is valid, but model discovery failed: {discovery_error}.",
+                    "discovered_models": [],
+                }
+            model = discovered_models[0]
             response = httpx.post(
                 "https://api.groq.com/openai/v1/chat/completions",
                 headers={"Authorization": f"Bearer {raw_key}", "Content-Type": "application/json"},
