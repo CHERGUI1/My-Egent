@@ -109,6 +109,11 @@ def append_tool_summary(turn_id: int | None, tool_name: str, result: Any) -> Non
     try:
         import json
 
+        if isinstance(result, dict):
+            priority = ("message", "error", "_user_visible_outcome", "summary", "ok")
+            ordered = {key: result[key] for key in priority if key in result}
+            ordered.update((key, value) for key, value in result.items() if key not in ordered)
+            result = ordered
         payload = json.dumps(result, ensure_ascii=False, default=str, separators=(",", ":"))
     except Exception:
         payload = str(result)
@@ -264,6 +269,26 @@ def recent_dialogue_context(limit: int = 10, max_chars: int = 12_000) -> str:
             selected = [line[:per_line] for line in lines]
         break
     return "\n\n".join(selected)[-cap:]
+
+
+def combine_contexts(persistent_context: str, dialogue_context: str, max_chars: int) -> str:
+    """Combine durable PC memory and recent dialogue under one strict character budget."""
+    cap = max(500, min(int(max_chars), 12_000))
+    persistent = str(persistent_context or "").strip()
+    dialogue = str(dialogue_context or "").strip()
+    if len(persistent) + len(dialogue) <= cap - (2 if persistent and dialogue else 0):
+        return "\n\n".join(part for part in (persistent, dialogue) if part)
+    if not persistent:
+        return dialogue[-cap:]
+    if not dialogue:
+        return persistent[:cap]
+
+    usable = cap - 2
+    persistent_limit = min(len(persistent), usable // 3)
+    dialogue_limit = min(len(dialogue), usable - persistent_limit)
+    remaining = usable - persistent_limit - dialogue_limit
+    persistent_limit += min(remaining, len(persistent) - persistent_limit)
+    return persistent[:persistent_limit] + "\n\n" + dialogue[-dialogue_limit:]
 
 
 def import_legacy_tasks(tasks: list[dict[str, Any]]) -> int:

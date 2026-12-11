@@ -84,10 +84,11 @@ from notifier import notify
 from sfx import SoundFX
 from tools import VOICE_TOOL_DECLARATIONS, clear_screen_approval_scope, execute_tool, list_pending_confirmations, register_user_transcript, write_daily_health_report
 from mcp_bridge import MCPBridge
-from context_store import initialise as initialise_context, record_event, remember_defaults
+from context_store import initialise as initialise_context, recent_context, record_event, remember_defaults
 from conversation_history import (
     append_tool_summary,
     begin_turn as begin_conversation_turn,
+    combine_contexts,
     begin_event_turn,
     finish_turn as finish_conversation_turn,
     mark_turn_tool_active,
@@ -363,6 +364,8 @@ class LiveSessionState:
     """Retains the latest server-issued continuation handle across reconnects."""
 
     resume_handle: str | None = None
+    resume_handle_sent: bool = False
+    resume_succeeded: bool | None = None
 
 
 from modules.core.live_vad import (
@@ -377,6 +380,7 @@ from modules.core.live_session_log import (
     is_healthy_session_disconnect,
     log_live_session_connected,
     log_live_session_disconnected,
+    log_live_usage_metadata,
 )
 
 
@@ -833,10 +837,28 @@ async def receive_responses(session: object, audio: AudioManager, state: LiveSes
             received_audio = False
             utterance_ended_at: float | None = None
             async for response in session.receive():
+                usage_metadata = getattr(response, "usage_metadata", None)
+                if usage_metadata is not None:
+                    log_live_usage_metadata(
+                        _WORK_DIR,
+                        model,
+                        usage_metadata,
+                        resume_handle_sent=state.resume_handle_sent,
+                        resume_succeeded=state.resume_succeeded,
+                    )
                 update = response.session_resumption_update
-                if update and update.resumable and update.new_handle:
-                    state.resume_handle = update.new_handle
-                    print("[live] session-resumption handle updated")
+                if update:
+                    if update.resumable and update.new_handle:
+                        state.resume_handle = update.new_handle
+                        print("[live] session-resumption handle updated")
+                    elif update.resumable is False:
+                        state.resume_handle = None
+                        print("[live] server marked this point non-resumable; saved dialogue will rebuild context if disconnected")
+                go_away = getattr(response, "go_away", None)
+                if go_away:
+                    time_left = getattr(go_away, "time_left", None)
+                    print(f"[live] go_away received; reconnecting before server closes ({time_left or 'time unspecified'}).")
+                    raise ConnectionError(f"Gemini Live go_away; reconnect requested ({time_left or 'time unspecified'}).")
                 if response.tool_call:
                     tool_task = asyncio.create_task(
                         handle_tool_call(session, response.tool_call, sound_fx, mcp_bridge, audio=audio),
@@ -1222,7 +1244,18 @@ async def run_session(
     mcp_bridge: MCPBridge | None = None,
 ) -> None:
     async with client.aio.live.connect(model=model, config=config) as session:
-        log_live_session_connected(_WORK_DIR, model, config, audio)
+        resumption = getattr(config, "session_resumption", None)
+        resume_handle_sent = bool(getattr(resumption, "handle", None))
+        state.resume_handle_sent = resume_handle_sent
+        state.resume_succeeded = True if resume_handle_sent else None
+        log_live_session_connected(
+            _WORK_DIR,
+            model,
+            config,
+            audio,
+            resume_handle_sent=resume_handle_sent,
+            resume_succeeded=state.resume_succeeded if resume_handle_sent else None,
+        )
         _set_runtime_state("listening", model)
         print(f"Jarvis is listening via {model}. Speak into your microphone.")
         notify("Jarvis Online", f"Connected via {model}. Listening for your voice.")
@@ -1338,6 +1371,8 @@ async def run() -> None:
             current_model = model_queue[model_idx % len(model_queue)]
             _set_runtime_state("connecting", current_model)
             session_started_at = time.monotonic()
+            resume_handle_sent = bool(session_state.resume_handle)
+            session_state.resume_succeeded = None
             try:
                 resumption_config = (
                     types.SessionResumptionConfig(handle=session_state.resume_handle)
@@ -1350,7 +1385,15 @@ async def run() -> None:
                         prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
                     )
                 )
-                local_context = recent_dialogue_context(limit=10, max_chars=12_000)
+                persistent_context = recent_context(limit=16)
+                # A resumed server session already contains this dialogue. Only
+                # rebuild recent turns when opening a fresh session.
+                dialogue_context = (
+                    ""
+                    if resume_handle_sent
+                    else recent_dialogue_context(limit=10, max_chars=12_000)
+                )
+                local_context = combine_contexts(persistent_context, dialogue_context, max_chars=12_000)
                 try:
                     from tools_system import get_installed_apps_summary
 
@@ -1397,11 +1440,29 @@ async def run() -> None:
             except Exception as exc:
                 session_duration = max(0.0, time.monotonic() - session_started_at)
                 message = str(exc).lower()
-                # Clear stale resume handle on session-not-found / abnormal closure errors
-                if any(k in message for k in ("1006", "1007", "1008", "session not found", "session history not found", "invalid session", "abnormal closure")):
+                # If setup failed before the resumed session opened, retry once
+                # with the durable recent-turn context instead of looping on a
+                # rejected handle. A handle from an already-open session is kept
+                # across ordinary inactivity and GoAway disconnects.
+                if resume_handle_sent and session_state.resume_succeeded is None:
+                    log_live_session_disconnected(
+                        _WORK_DIR,
+                        current_model,
+                        exc,
+                        session_duration_seconds=session_duration,
+                        healthy_disconnect=is_healthy_session_disconnect(exc, session_duration),
+                        resume_handle_sent=True,
+                        resume_succeeded=False,
+                    )
+                    session_state.resume_handle = None
+                    session_state.resume_succeeded = None
+                    print("[live] Resume connection was not established; retrying with saved recent dialogue.")
+                    await asyncio.sleep(0.5)
+                    continue
+                if any(k in message for k in ("session not found", "session history not found", "invalid session", "abnormal closure")):
                     if session_state.resume_handle:
                         session_state.resume_handle = None
-                        print("[live] Cleared stale resume handle — reconnecting fresh")
+                        print("[live] Cleared rejected resume handle — reconnecting fresh")
                 healthy_disconnect = is_healthy_session_disconnect(exc, session_duration)
                 rate_limited = any(k in message for k in ("quota", "resource_exhausted", "429", "rate limit"))
                 if not healthy_disconnect:
@@ -1419,6 +1480,8 @@ async def run() -> None:
                         exc,
                         session_duration_seconds=session_duration,
                         healthy_disconnect=True,
+                        resume_handle_sent=resume_handle_sent,
+                        resume_succeeded=session_state.resume_succeeded,
                     )
                     print(f"[live] Idle/normal session refresh on {current_model} after {session_duration:.1f}s ({exc}); reconnecting same model...")
                     await asyncio.sleep(0.5)
@@ -1436,6 +1499,8 @@ async def run() -> None:
                             exc,
                             session_duration_seconds=session_duration,
                             healthy_disconnect=False,
+                            resume_handle_sent=resume_handle_sent,
+                            resume_succeeded=session_state.resume_succeeded,
                         )
                         print(f"[live] Quota/Auth issue encountered. Auto-rotated to API key #{key_idx + 1} of {len(api_keys)}...")
                         notify("Jarvis Key Rotated", f"Switched to Gemini API key #{key_idx + 1}.")
@@ -1449,6 +1514,8 @@ async def run() -> None:
                         exc,
                         session_duration_seconds=session_duration,
                         healthy_disconnect=False,
+                        resume_handle_sent=resume_handle_sent,
+                        resume_succeeded=session_state.resume_succeeded,
                     )
                     notify("Jarvis Error", f"Fatal authentication error: {exc}")
                     raise RuntimeError(f"Gemini Live rejected credentials: {exc}") from exc
@@ -1469,6 +1536,8 @@ async def run() -> None:
                     session_duration_seconds=session_duration,
                     healthy_disconnect=False,
                     switched_to_model=switched_to,
+                    resume_handle_sent=resume_handle_sent,
+                    resume_succeeded=session_state.resume_succeeded,
                 )
 
                 # Exponential backoff prevents reconnect storms and quota churn.

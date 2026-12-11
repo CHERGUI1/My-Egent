@@ -2,6 +2,7 @@ import sqlite3
 import time
 
 import conversation_history as history
+import context_store
 
 
 def _row(turn_id):
@@ -71,6 +72,35 @@ def test_interrupted_dialogue_retains_suggestion_and_redacted_tool_outcome(monke
     assert len(row["tool_summaries"].splitlines()[0]) <= 300
 
 
+def test_new_session_context_combines_saved_fact_correction_and_dialogue(monkeypatch, tmp_path):
+    monkeypatch.setattr(history, "DB_PATH", tmp_path / "conversation.sqlite3")
+    monkeypatch.setenv("JARVIS_WORK_DIR", str(tmp_path))
+    context_store.remember("preferred_study_language", "French", kind="preference", importance=95)
+    assert context_store.learn_correction("app", "dust", "Rust")["ok"]
+    turn_id = history.begin_turn("Open the app we discussed", "voice", "user")
+    history.save_partial_response(turn_id, "I remember we chose this app.")
+    history.finish_turn(turn_id, "I remember we chose this app.")
+
+    combined = history.combine_contexts(
+        context_store.recent_context(),
+        history.recent_dialogue_context(),
+        max_chars=12_000,
+    )
+
+    assert "preferred_study_language: French" in combined
+    assert "learned_correction: [app] 'dust' -> 'Rust'" in combined
+    assert "Open the app we discussed" in combined
+    assert "I remember we chose this app." in combined
+
+
+def test_combined_context_respects_total_cap_and_keeps_both_sections():
+    combined = history.combine_contexts("PERSISTENT_CORRECTION\n" + "p" * 5_000, "Old turn\n" + "d" * 5_000 + "\nNewest dialogue", max_chars=1_200)
+
+    assert len(combined) <= 1_200
+    assert combined.startswith("PERSISTENT_CORRECTION")
+    assert combined.endswith("Newest dialogue")
+
+
 def test_recent_dialogue_context_has_a_hard_size_limit(monkeypatch, tmp_path):
     monkeypatch.setattr(history, "DB_PATH", tmp_path / "conversation.sqlite3")
     for index in range(10):
@@ -83,6 +113,17 @@ def test_recent_dialogue_context_has_a_hard_size_limit(monkeypatch, tmp_path):
     assert len(context) <= 2_000
     assert "request-9-" in context
     assert "response-9-" in context
+
+
+def test_tool_summary_places_message_first_before_the_300_char_cut(monkeypatch, tmp_path):
+    monkeypatch.setattr(history, "DB_PATH", tmp_path / "conversation.sqlite3")
+    turn_id = history.begin_turn("Check the result", "voice", "user")
+
+    history.append_tool_summary(turn_id, "lookup", {"data": "x" * 1_000, "message": "The useful result", "error": "A short warning"})
+
+    summary = _row(turn_id)["tool_summaries"].splitlines()[0]
+    assert len(summary) <= 300
+    assert summary.startswith('lookup: {"message":"The useful result","error":"A short warning"')
 
 
 def test_stale_in_progress_turn_is_closed_with_clear_error(monkeypatch, tmp_path):

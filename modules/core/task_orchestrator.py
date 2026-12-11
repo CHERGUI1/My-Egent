@@ -23,7 +23,8 @@ from config import (
     get_api_keys,
     get_openrouter_api_keys,
 )
-from conversation_history import recent_dialogue_context
+from context_store import recent_context
+from conversation_history import combine_contexts, recent_dialogue_context
 from model_activity import set_active_model
 
 MAX_TOOL_STEPS = max(1, min(int(os.getenv("JARVIS_TASK_MAX_STEPS", "8")), 16))
@@ -1111,7 +1112,11 @@ def run_task(task: str, *, allow_approved_openrouter: bool = False) -> dict[str,
         set_active_model("Router", "unavailable", "task planner", "failed")
         return {"ok": False, "error": "No task model is available. Configure a Gemini, Groq, or OpenRouter key in Settings."}
 
-    context = recent_dialogue_context(limit=6, max_chars=8_000)
+    context = combine_contexts(
+        recent_context(limit=12),
+        recent_dialogue_context(limit=6, max_chars=8_000),
+        max_chars=8_000,
+    )
     route_errors: list[str] = []
     attempted_openrouter = False
     gemini_failures_eligible = True

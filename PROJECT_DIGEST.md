@@ -40,7 +40,7 @@
 - `modules/core/model_router.py`: فئات النماذج وإدارة اختيار النموذج.
 - `modules/core/local_reminder.py`: إنشاء التذكيرات المحلية وربطها بطابور الصوت.
 - `modules/core/live_vad.py`: اختيار VAD تلقائي أو PTT يدوي وإشارات بداية/نهاية الصوت.
-- `modules/core/live_session_log.py`: يسجل نجاح الاتصال الصوتي الفعلي ووقت UTC والنموذج وإعدادات الصوت غير السرية إلى `work/live_voice_sessions.jsonl`.
+- `modules/core/live_session_log.py`: يسجل الاتصال والانقطاع، حالة إرسال/قبول مقبض الاستئناف، وحقول `usage_metadata` المنتقاة دون transcript إلى `work/live_voice_sessions.jsonl`.
 - `modules/core/debug_audio.py`: تسجيل WAV ونص تشخيصي اختياري إلى `work/debug_audio/`، مع احتفاظ 10 مقاطع/24 ساعة.
 - `conversation_history.py`: SQLite، المصدر والحالة، حفظ النص الجزئي، إغلاق الأدوار العالقة، والسجل القديم.
 - `agent_core.py`: `TaskLedger` للأعمال والأحداث وحالاتها.
@@ -67,7 +67,7 @@
 - `agent_core.py:43 TaskLedger`.
 - `modules/core/local_reminder.py:39 schedule_local_reminder()`.
 - `modules/core/live_vad.py:10 is_manual_ptt_enabled()`، `:14 build_realtime_input_config()`، `:22 build_input_audio_transcription_config()`، `:29 send_utterance_start()`، `:36 send_utterance_end()`.
-- `modules/core/live_session_log.py:10 log_live_session_connected()`.
+- `modules/core/live_session_log.py`: `log_live_session_connected()`, `log_live_session_disconnected()`, و`log_live_usage_metadata()`.
 
 ## آخر 10 تغييرات مسجلة في Git
 
@@ -88,6 +88,7 @@
 
 - الفرع الحالي: `v2`.
 - آخر تشغيل كامل للاختبارات على جهاز المستخدم بتاريخ 2026-12-07: `188+ passed, 1 warning` (التحذير الوحيد لتقادم `audioop` في `discord.player`).
+- استمرارية Live: يحتفظ بمقبض الاستئناف عبر `1008 client inactivity` ويعيد الاتصال عند `go_away`. إن رُفض المقبض قبل فتح الجلسة، يعيد بناء السياق من آخر 10 أدوار حقيقية مع الذاكرة والتصحيحات في حد أقصى 12,000 حرف. لا تُرسل نبضات صمت. لم تُجرّب جلسة Gemini حية بعد التغيير.
 - داخل بيئة الساندبوكس المقيدة على Windows، تفشل مقابس loopback (`127.0.0.1`) بـ`WinError 10013`؛ شغّل الاختبارات غير الشبكية داخل الساندبوكس واطلب تشغيل `.\.venv\Scripts\python.exe -m pytest tests -q` في PowerShell على جهاز المستخدم للتحقق الشامل.
 
 ## المسائل المفتوحة
