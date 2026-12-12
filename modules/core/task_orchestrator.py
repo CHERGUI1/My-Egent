@@ -101,6 +101,7 @@ SAFE_READ_ONLY_TOOLS = {
     "deep_reasoning",
     "list_memories",
     "recall_memory",
+    "search_conversation_history",
     "list_voice_reminders",
     "list_saved_scripts",
     "list_routines",

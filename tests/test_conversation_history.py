@@ -69,7 +69,7 @@ def test_interrupted_dialogue_retains_suggestion_and_redacted_tool_outcome(monke
     assert "check_calendar" in row["tool_summaries"]
     assert "الساعة الثالثة متاحة" in context
     assert "AIza123456789012345678901234567890" not in context
-    assert len(row["tool_summaries"].splitlines()[0]) <= 300
+    assert len(row["tool_summaries"].splitlines()[0]) <= history.TOOL_SUMMARY_MAX_CHARS
 
 
 def test_new_session_context_combines_saved_fact_correction_and_dialogue(monkeypatch, tmp_path):
@@ -115,14 +115,14 @@ def test_recent_dialogue_context_has_a_hard_size_limit(monkeypatch, tmp_path):
     assert "response-9-" in context
 
 
-def test_tool_summary_places_message_first_before_the_300_char_cut(monkeypatch, tmp_path):
+def test_tool_summary_places_message_first_before_the_length_cut(monkeypatch, tmp_path):
     monkeypatch.setattr(history, "DB_PATH", tmp_path / "conversation.sqlite3")
     turn_id = history.begin_turn("Check the result", "voice", "user")
 
     history.append_tool_summary(turn_id, "lookup", {"data": "x" * 1_000, "message": "The useful result", "error": "A short warning"})
 
     summary = _row(turn_id)["tool_summaries"].splitlines()[0]
-    assert len(summary) <= 300
+    assert len(summary) <= history.TOOL_SUMMARY_MAX_CHARS
     assert summary.startswith('lookup: {"message":"The useful result","error":"A short warning"')
 
 

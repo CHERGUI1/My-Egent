@@ -17,6 +17,8 @@ _REAPER_STARTED = False
 _ACTIVE_TOOL_TURNS: dict[int, float] = {}
 _POST_TOOL_GRACE_UNTIL: dict[int, float] = {}
 _MAX_ACTIVE_TOOL_SECONDS = 600.0
+# Outcomes such as "request sent to site X, awaiting reply" were cut off at 300 characters.
+TOOL_SUMMARY_MAX_CHARS = 800
 
 
 def _connect() -> sqlite3.Connection:
@@ -127,7 +129,7 @@ def append_tool_summary(turn_id: int | None, tool_name: str, result: Any) -> Non
         payload = json.dumps(result, ensure_ascii=False, default=str, separators=(",", ":"))
     except Exception:
         payload = str(result)
-    summary = _redact_tool_summary(f"{str(tool_name or 'tool')}: {payload}")[:300]
+    summary = _redact_tool_summary(f"{str(tool_name or 'tool')}: {payload}")[:TOOL_SUMMARY_MAX_CHARS]
     if not summary:
         return
     clean_id = int(turn_id)
@@ -299,6 +301,134 @@ def combine_contexts(persistent_context: str, dialogue_context: str, max_chars: 
     remaining = usable - persistent_limit - dialogue_limit
     persistent_limit += min(remaining, len(persistent) - persistent_limit)
     return persistent[:persistent_limit] + "\n\n" + dialogue[-dialogue_limit:]
+
+
+_ARABIC_MARKS_RE = re.compile(r"[\u064b-\u065f\u0670\u0640]")
+_WORD_RE = re.compile(r"[\w]+", re.UNICODE)
+_STOP_WORDS = {
+    "هل", "ما", "ماذا", "عن", "في", "على", "من", "الى", "إلى", "هو", "هي", "كان", "كنا", "تذكر", "تتذكر",
+    "لي", "قلت", "قلنا", "تحدثنا", "البارحة", "امس", "أمس", "اليوم", "the", "and", "you", "did", "what",
+    "about", "that", "this", "est", "les", "des", "une", "que", "qui", "for", "with",
+    "واش", "شنو", "علاش", "ديال", "فين", "كيفاش", "ذكر",
+}
+
+
+def normalize_search_text(value: str) -> str:
+    """Casefold and fold Arabic spelling variants so 'أمس'/'امس' and 'مشروع'/'المشروع' can match."""
+    text = _ARABIC_MARKS_RE.sub("", str(value or "")).casefold()
+    for source, target in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ى", "ي"), ("ة", "ه"), ("ؤ", "و"), ("ئ", "ي")):
+        text = text.replace(source, target)
+    return text
+
+
+def _query_terms(query: str) -> list[str]:
+    terms: list[str] = []
+    for word in _WORD_RE.findall(normalize_search_text(query)):
+        if word in _STOP_WORDS or len(word) < 2:
+            continue
+        stem = word[2:] if word.startswith("ال") and len(word) > 4 else word
+        if stem not in terms:
+            terms.append(stem)
+    return terms
+
+
+def _local_day_bounds(day: str | None, now: float | None = None) -> tuple[float, float] | None:
+    """Resolve 'today', 'yesterday' or YYYY-MM-DD to local-time [start, end) epoch bounds."""
+    value = str(day or "").strip().casefold()
+    if not value:
+        return None
+    current = datetime.fromtimestamp(time.time() if now is None else float(now))
+    midnight = current.replace(hour=0, minute=0, second=0, microsecond=0)
+    offsets = {"today": 0, "اليوم": 0, "yesterday": 1, "امس": 1, "أمس": 1, "البارحة": 1, "البارحه": 1}
+    if value in offsets:
+        start = midnight.timestamp() - offsets[value] * 86_400
+    else:
+        try:
+            start = datetime.strptime(value[:10], "%Y-%m-%d").timestamp()
+        except ValueError:
+            return None
+    # Use calendar arithmetic through datetime so DST days stay exact.
+    start_dt = datetime.fromtimestamp(start)
+    end_dt = datetime.fromtimestamp(start + 90_000).replace(hour=0, minute=0, second=0, microsecond=0)
+    return start_dt.timestamp(), end_dt.timestamp()
+
+
+def _clip_around(text: str, terms: list[str], width: int) -> str:
+    clean = " ".join(str(text or "").split())
+    if len(clean) <= width:
+        return clean
+    folded = normalize_search_text(clean)
+    positions = [folded.find(term) for term in terms if folded.find(term) >= 0]
+    start = max(0, (min(positions) if positions else 0) - width // 4)
+    piece = clean[start:start + width]
+    return ("…" if start else "") + piece + ("…" if start + width < len(clean) else "")
+
+
+def search_history(
+    query: str = "",
+    day: str | None = None,
+    days_back: int = 30,
+    limit: int = 6,
+    *,
+    now: float | None = None,
+    max_chars: int = 6_000,
+) -> dict[str, Any]:
+    """Search the durable transcript. Without a query, summarize what the user said on one day."""
+    current = time.time() if now is None else float(now)
+    bounds = _local_day_bounds(day, current)
+    if day and bounds is None:
+        return {"ok": False, "error": "day must be today, yesterday, or YYYY-MM-DD."}
+    if bounds is None:
+        horizon = max(1, min(int(days_back or 30), 365))
+        bounds = (current - horizon * 86_400, current + 1)
+    count = max(1, min(int(limit or 6), 12))
+    terms = _query_terms(query)
+    with _LOCK, _connect() as conn:
+        rows = conn.execute(
+            "SELECT id, created_at, status, user_text, assistant_text, tool_summaries FROM conversation_turns "
+            "WHERE source='user' AND created_at>=? AND created_at<? AND status!='in_progress' ORDER BY id DESC LIMIT 4000",
+            bounds,
+        ).fetchall()
+    if str(query or "").strip() and not terms:
+        terms = [normalize_search_text(query).strip()]
+    stamp = lambda ts: datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M")  # noqa: E731
+    if not terms:
+        lines: list[str] = []
+        used = 0
+        for row in reversed(rows):
+            line = f"{stamp(row['created_at'])} — {_clip_around(row['user_text'], [], 160)}"
+            if used + len(line) > max_chars:
+                break
+            lines.append(line)
+            used += len(line) + 1
+        return {"ok": True, "mode": "day_overview", "count": len(lines), "user_requests": lines[:60]}
+    scored: list[tuple[float, int, sqlite3.Row]] = []
+    for row in rows:
+        user_text = normalize_search_text(row["user_text"])
+        other_text = normalize_search_text(f"{row['assistant_text']} {row['tool_summaries']}")
+        hits = sum(2 for term in terms if term in user_text) + sum(1 for term in terms if term in other_text)
+        if hits:
+            matched = sum(1 for term in terms if term in user_text or term in other_text)
+            scored.append((matched * 10 + hits, int(row["id"]), row))
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    results: list[dict[str, Any]] = []
+    used = 0
+    for _score, _id, row in scored[:count]:
+        item = {
+            "id": _id,
+            "when": stamp(row["created_at"]),
+            "user": _clip_around(row["user_text"], terms, 320),
+            "jarvis": _clip_around(row["assistant_text"], terms, 420),
+        }
+        if row["tool_summaries"]:
+            item["tools"] = _clip_around(row["tool_summaries"], terms, 200)
+        size = sum(len(str(value)) for value in item.values())
+        if results and used + size > max_chars:
+            break
+        results.append(item)
+        used += size
+    results.sort(key=lambda item: item["id"])
+    return {"ok": True, "mode": "search", "terms": terms, "count": len(results), "results": results}
 
 
 def import_legacy_tasks(tasks: list[dict[str, Any]]) -> int:
