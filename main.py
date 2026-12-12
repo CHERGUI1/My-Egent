@@ -96,6 +96,15 @@ from conversation_history import (
 )
 from task_controller import TaskController, RETRYABLE_TOOLS, verify_result
 from agent_core import TaskLedger
+from modules.core.conversation_digest import (
+    digest_context,
+    digest_enabled,
+    gemini_generate as digest_generate,
+    log_usage as log_digest_usage,
+    pending_now_context,
+    update_digest,
+)
+from modules.core.live_keepalive import IdleKeepAlive, keepalive_interval
 
 
 _WORK_DIR = Path(os.environ.get("JARVIS_WORK_DIR") or Path(__file__).resolve().parent / "work").expanduser().resolve()
@@ -284,6 +293,7 @@ Vocal Persona & Accent:
 - Turn-taking & Patience: Wait patiently and allow the user to complete their sentences and thoughts fully. If the user pauses briefly to think or breathe, do not cut them off prematurely.
 
 - Conversation focus: maintain an active task for the current conversation. Resolve its steps, verify the result, and give a final outcome before treating it as complete. Do not abandon it because of an incidental detail or a new thought. If the user clearly interrupts with a new request, acknowledge the interruption and keep the previous task in memory to resume afterward.
+- Past conversations: when the user asks whether you remember something from earlier (this morning, yesterday, last week) or asks what you said about a topic, call search_conversation_history BEFORE answering (use `day` for 'yesterday'/'today'; try both Arabic and Latin spellings of names). Use the CONVERSATION DIGEST in LOCAL CONTEXT for the gist of recent talk and for what is still pending (what the user awaits from you, what you await from the user, replies awaited from outside). Never invent details of a past conversation; if neither the digest nor the search shows it, say you cannot find it.
 - Persistent memory: durable profile facts and preferences must survive Live session reconnects. When the user explicitly asks you to remember something, or clearly states stable profile information such as their name or preferred form of address, immediately call remember_fact and verify success. Save the user's name under key 'user_name', kind 'profile', importance 100. When a new session starts, use LOCAL CONTEXT as reliable memory; if the name is not present, ask once rather than inventing it. Never store secrets or credentials.
 - Voice/task separation: use this order: (1) call a direct local tool for the requested action; (2) use sandbox code only for calculations, conversions, and processing content when needed; (3) use the screen as a last resort. Always use manage_file, manage_file_batch, read_text_file, list_files, or search_files for user-file creation, reading, editing, listing, or searching. For a multi-file change, or creating a folder before moving/copying files into it, call manage_file_batch once with all exact operations and paths; include deletes explicitly and never split one batch into repeated manage_file calls. Never use generated code to perform user-file operations. Direct Chained Fast-Path: execute all everyday actions that have direct tools in your Live session (`launch_application`, `close_application`, `adjust_system_volume`, `mute_system_volume`, `media_control`, `manage_file`, `manage_file_batch`, `read_text_file`, `list_files`, `search_files`, `read_pdf_document`, `open_file`, `take_screenshot`, `analyze_screen`, `search_web`, `open_url`, `get_current_time`, `get_weather`, WhatsApp & Discord direct tools, reminders, commitments, memory, routines, interests, and direct video tools) DIRECTLY without calling `delegate_task` — even when the user chains 2 to 5 simple actions in a single sentence (e.g. "close Riot and Edge, open Discord, save a note on Desktop, and message X": call each direct tool in sequence immediately!). Reserve `delegate_task` ONLY for specialist workflows whose tools are not in your direct Live toolset (such as multi-channel Discord server engineering, in-page `browser_control` clicking/YouTube controls, `universal_input` UI typing, Android ADB screen tapping, or codebase refactoring). Never claim you lack a tool or lack permission.
 - Question vs Action Rule: When the user asks an informational "how-to" or explanation question (e.g. "كيف أغير اختصار Alt+Z؟", "how do I change...", "وريني الطريقة فقط"), answer verbally with clear, concise steps and do NOT execute tools or attempt to modify system/app settings unless the user explicitly asks you to perform the action.
@@ -410,8 +420,20 @@ async def send_microphone(session: object, audio: AudioManager, sound_fx: SoundF
     noise_floor = threshold / 3.0
     calibration_until = time.monotonic() + float(os.getenv("JARVIS_VAD_CALIBRATION_SECONDS", "1.2"))
     _last_settings_check = 0.0
+    idle_interval = 0.0 if _is_manual_ptt_enabled() else keepalive_interval()
+    keepalive = IdleKeepAlive(idle_interval, time.monotonic())
+    if idle_interval:
+        print(f"[live] idle keepalive every {idle_interval:.0f}s (server closes silent sessions after ~120s)")
 
     async for chunk in audio.microphone_chunks():
+        # While the user is silent nothing reaches the server, which then closes the session with
+        # 1008 'client inactivity'. A tiny stream-end signal keeps it open without producing audio.
+        _now_for_keepalive = time.monotonic()
+        if streaming:
+            keepalive.note_sent(_now_for_keepalive)
+        elif keepalive.due(_now_for_keepalive, streaming=False):
+            await session.send_realtime_input(audio_stream_end=True)
+            keepalive.note_sent(_now_for_keepalive)
 
         if microphone_is_muted():
             # Keep the capture device alive, but send absolutely no microphone
@@ -1234,6 +1256,27 @@ async def watch_pending_decisions() -> None:
             await asyncio.sleep(1)
 
 
+async def digest_update_loop() -> None:
+    """Fold finished dialogue into the stored digest in the background (cheap text model, off the voice path)."""
+    failures = 0
+    while True:
+        await asyncio.sleep(60 if failures == 0 else min(600, 60 * (2 ** failures)))
+        try:
+            result = await asyncio.to_thread(update_digest, digest_generate)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        if result.get("updated"):
+            failures = 0
+            log_digest_usage(_WORK_DIR, result)
+            print(f"[digest] updated from {result.get('folded_turns')} turn(s), {result.get('chars')} chars")
+        elif not result.get("ok", True):
+            failures += 1
+            log_digest_usage(_WORK_DIR, result)
+            print(f"[digest] update failed ({result.get('error')}); retrying later")
+
+
 async def run_session(
     client: genai.Client,
     config: types.LiveConnectConfig,
@@ -1363,6 +1406,8 @@ async def run() -> None:
         if diagnostics:
             asyncio.create_task(report_audio_diagnostics(audio), name="audio-diagnostics")
         asyncio.create_task(daily_health_report_loop(), name="daily-health-report")
+        if digest_enabled():
+            asyncio.create_task(digest_update_loop(), name="conversation-digest")
 
         attempt = 0
         model_idx = 0
@@ -1394,6 +1439,20 @@ async def run() -> None:
                     else recent_dialogue_context(limit=10, max_chars=12_000)
                 )
                 local_context = combine_contexts(persistent_context, dialogue_context, max_chars=12_000)
+                # The digest keeps the gist of older talk (and what is pending) even when the server
+                # session or its sliding window has lost it; it is injected on resumed sessions too.
+                digest_block = digest_context() if digest_enabled() else ""
+                pending_block = pending_now_context()
+                extra_blocks = "\n\n".join(block for block in (digest_block, pending_block) if block)
+                local_context = combine_contexts(
+                    persistent_context, dialogue_context, max_chars=max(4_000, 12_000 - len(extra_blocks) - 2)
+                )
+                if extra_blocks:
+                    local_context = extra_blocks + "\n\n" + local_context if local_context else extra_blocks
+                print(
+                    f"[live] context injected: digest={len(digest_block)} pending={len(pending_block)} "
+                    f"memory+dialogue={len(local_context) - len(extra_blocks)} resumed={resume_handle_sent}"
+                )
                 try:
                     from tools_system import get_installed_apps_summary
 
