@@ -146,6 +146,23 @@ def test_file_organization_tasks_expose_batch_tool(task):
     assert any(item["name"] == "manage_file_batch" for item in declarations)
 
 
+def test_general_knowledge_requests_send_no_tool_catalog():
+    declarations, allowed = orchestrator._selected_tool_declarations("اشرح الفرق بين TCP وUDP في جملتين.")
+
+    assert declarations == []
+    assert allowed == set()
+
+
+def test_desktop_file_read_exposes_only_file_read_tools():
+    declarations, allowed = orchestrator._selected_tool_declarations(
+        "اقرأ ملف معلومات_التداول_بالمغرب.txt من سطح المكتب ولخصه."
+    )
+
+    assert allowed <= {"list_files", "search_files", "read_text_file", "open_file"}
+    assert "read_text_file" in allowed
+    assert not {"browser_control", "universal_input", "manage_file", "manage_file_batch"} & allowed
+
+
 @pytest.mark.parametrize("provider", ["Gemini", "OpenRouter"])
 def test_a_change_request_with_only_read_tools_is_no_effect(monkeypatch, provider):
     turns = [

@@ -38,6 +38,7 @@ def test_groq_model_discovery_uses_only_models_returned_for_account(monkeypatch,
                 "data": [
                     {"id": "canopylabs/orpheus-v1-english"},
                     {"id": "canopylabs/orpheus-arabic-saudi"},
+                    {"id": "allam-2-7b"},
                     {"id": "whisper-large-v3"},
                     {"id": "llama-3.1-8b-instant"},
                     {"id": "llama-4-scout"},
@@ -50,6 +51,7 @@ def test_groq_model_discovery_uses_only_models_returned_for_account(monkeypatch,
     models, error = key_pool.discover_groq_models("gsk_fake_key_123456", force_refresh=True)
     assert models == ["llama-3.1-8b-instant", "llama-4-scout", "qwen/qwen3-32b"]
     assert not any("orpheus" in model for model in models)
+    assert "allam-2-7b" not in models
     assert error is None
     assert json.loads((tmp_path / "groq_models_cache.json").read_text())["models"] == models
 
@@ -73,7 +75,7 @@ def test_groq_cached_audio_models_are_filtered_before_routing(monkeypatch, tmp_p
     cache_path = tmp_path / "groq_models_cache.json"
     cache_path.write_text(json.dumps({
         "fetched_at": key_pool.time.time(),
-        "models": ["canopylabs/orpheus-v1-english", "openai/gpt-oss-120b"],
+        "models": ["canopylabs/orpheus-v1-english", "allam-2-7b", "openai/gpt-oss-120b"],
     }), encoding="utf-8")
     monkeypatch.setattr(key_pool, "_GROQ_MODEL_CACHE", cache_path)
 

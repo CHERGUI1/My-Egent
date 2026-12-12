@@ -380,6 +380,14 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
         term in value for term in desktop_app_names
     )
     groups: list[set[str]] = []
+    if any(term in value for term in ("time", "what time", "clock", "الوقت", "الساعة", "كم الساعة")):
+        groups.append({"get_current_time"})
+    if any(term in value for term in ("weather", "temperature", "forecast", "الطقس", "الحرارة")):
+        groups.append({"get_weather"})
+    if any(term in value for term in ("remind", "reminder", "timer", "alarm", "تذكير", "مؤقت", "منبه")):
+        groups.append({"local_timer_reminder", "schedule_voice_reminder", "list_voice_reminders", "cancel_voice_reminder"})
+    if any(term in value for term in ("system status", "system health", "حالة النظام", "حالة الجهاز")):
+        groups.append({"get_system_status"})
     if any(word in value for word in (
         "youtube", "video", "film", "skip ad", "advert", "browser", "chrome", "firefox",
         "web", "website", "webpage", "site", "article", "news", "leak", "leaks", "url", "link", "http", "online", "clip", "clips",
@@ -387,13 +395,23 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
         "ارتيكل", "أرتيكل", "مقال", "المقال", "خبر", "أخبار", "تسريب", "تسريبات", "موقع", "الموقع", "صفحة", "رابط", "الرابط", "لقطة", "لقطات",
     )):
         groups.append({"browser_control", "search_web", "open_url", "get_active_window"})
-    if any(word in value for word in (
+    file_request = any(word in value for word in (
         "file", "folder", "document", "photo", "image", "txt", "pdf", "cours", "course", "lecture",
         "td", "tp", "examen", "exam", "exercice", "organize", "organise", "sort", "tidy", "clean up", "cleanup",
         "ملف", "مجلد", "صورة", "انقل", "نقل", "احذف", "حذف", "انسخ", "نظف", "تنظيف", "رتب", "ترتيب",
         "فرز", "محاضرة", "محاضرات", "درس", "تمارين", "تمرين", "امتحان", "فصل", "صفحة", "صفحات",
-    )):
-        groups.append({"manage_file", "manage_file_batch", "list_files", "search_files", "read_text_file", "open_file", "prepare_attachment"})
+    ))
+    if file_request:
+        file_tools = {"list_files", "search_files", "read_text_file", "open_file"}
+        file_mutation_cues = (
+            "create", "write", "edit", "delete", "remove", "move", "copy", "organize", "organise", "sort", "tidy", "clean up", "cleanup",
+            "أنشئ", "انشئ", "اكتب", "عدّل", "عدل", "احذف", "انقل", "انسخ", "رتب", "نظم", "نظف",
+        )
+        if any(cue in value for cue in file_mutation_cues):
+            file_tools.update({"manage_file", "manage_file_batch"})
+        if any(cue in value for cue in ("attach", "attachment", "send file", "مرفق", "أرفق", "ارفق")):
+            file_tools.add("prepare_attachment")
+        groups.append(file_tools)
     if any(word in value for word in ("pdf", "course", "cours", "lecture", "محاضرة", "محاضرات", "pdf")):
         groups.append({"read_pdf_document"})
     if any(word in value for word in ("code", "project", "website", "unishaire", "كود", "مشروع", "برمج", "موقع", "خطأ", "اصلح", "أصلح")):
@@ -416,6 +434,7 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
             "get_whatsapp_group_digest", "manage_whatsapp_watched_groups", "inspect_whatsapp_study_image",
             "save_contact", "list_contacts",
             "send_phone_chat_message", "schedule_voice_reminder", "list_voice_reminders", "cancel_voice_reminder",
+            "local_timer_reminder", "open_url",
         )})
     if any(word in value for word in ("script", "video script", "content", "سكربت", "سيناريو", "محتوى", "فيديو")):
         groups.append({"generate_video_script", "list_saved_scripts", "save_research_report"})
@@ -462,8 +481,8 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
         groups.append({"check_phone_inbox"})
     if any(word in value for word in (
         "open app", "launch", "volume", "fullscreen", "full screen", "notepad", "notebook", "notes app", "text editor",
-        "write in", "type in", "type into", "type text", "keyboard", "desktop",
-        "صوت", "افتح تطبيق", "شغل تطبيق", "سطح المكتب", "الشاشة", "شاشتي", "المفكرة", "مفكرة", "دفتر الملاحظات", "نوت باد", "نوتباد", "محرر النصوص",
+        "write in", "type in", "type into", "type text", "keyboard",
+        "صوت", "افتح تطبيق", "شغل تطبيق", "الشاشة", "شاشتي", "المفكرة", "مفكرة", "دفتر الملاحظات", "نوت باد", "نوتباد", "محرر النصوص",
         "اكتب في", "اكتب داخل", "اكتب على الشاشة", "لوحة المفاتيح",
     )):
         groups.append({"browser_control", "launch_application", "search_installed_apps", "list_available_apps", "get_active_window", "get_system_status", "media_control", "adjust_system_volume", "mute_system_volume", "universal_input", "find_open_desktop_windows", "activate_open_desktop_window", "inspect_desktop_controls", "activate_desktop_control"})
@@ -482,15 +501,14 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
             })
 
     if groups:
-        from modules.core.routing_manager import OPENROUTER_ROUTINE_TOOLS, _PRIVATE_TOOLS
+        from modules.core.routing_manager import _PRIVATE_TOOLS
 
         allowed = set().union(*groups)
-        # Always include non-private core utilities so compound requests (e.g.
-        # "close Edge, lower volume, and open Valorant" or "read PDF and set a
-        # timer" or "search article and open URL") are never starved of tools,
-        # without falsely marking routine tasks privacy_sensitive.
-        allowed.update(OPENROUTER_ROUTINE_TOOLS - ({"get_system_status"} if desktop_app_action else set()))
-        if allowed & _PRIVATE_TOOLS:
+        private_chat_tools = {
+            "check_whatsapp_notifications", "read_whatsapp_chat", "send_whatsapp_message", "get_whatsapp_group_digest",
+            "send_discord_message", "check_discord_messages", "search_discord_messages",
+        }
+        if allowed & private_chat_tools:
             allowed.update({
                 "acknowledge_reminder", "save_commitment", "update_commitment", "get_companion_briefing",
                 "learn_correction",
@@ -507,18 +525,9 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
             if item.get("name") in allowed
         ]
     else:
-        from modules.core.routing_manager import _PRIVATE_TOOLS
-
-        non_private_mcp = [
-            item for item in mcp_declarations
-            if not str(item.get("name", "")).startswith("mcp_memory_")
-        ]
-        declarations = [
-            item for item in [*all_declarations, *non_private_mcp]
-            if item.get("name") not in _PRIVATE_TOOLS
-        ]
-        if existing_app_window:
-            declarations = [item for item in declarations if item.get("name") not in DESKTOP_LAUNCH_TOOLS]
+        # A general knowledge/answer request needs no local tools. Do not send
+        # the entire tool catalog to external providers for an ordinary reply.
+        declarations = []
     return declarations, {str(item["name"]) for item in declarations if item.get("name")}
 
 
