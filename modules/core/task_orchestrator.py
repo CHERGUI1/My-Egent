@@ -582,6 +582,62 @@ def _redact_provider_text(value: str) -> str:
     return clean
 
 
+def _safe_groq_error(value: str) -> str:
+    """Keep a short provider error useful for diagnosis without credential values."""
+    clean = _redact_provider_text(str(value or "").replace("\x00", " "))
+    clean = re.sub(r"(?i)\bBearer\s+\S+", "Bearer [REDACTED]", clean)
+    clean = re.sub(r"\b(?:gsk|sk-or-v1|AIza)[A-Za-z0-9_-]{12,}\b", "[REDACTED_KEY]", clean)
+    clean = re.sub(
+        r"(?i)(\b(?:api[_ -]?key|authorization|token|secret)\b\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|\S+)",
+        r"\1[REDACTED]",
+        clean,
+    )
+    return " ".join(clean.split())[:500]
+
+
+def _groq_rate_limit_headers(response: Any) -> dict[str, str]:
+    headers = getattr(response, "headers", {}) or {}
+    return {
+        str(name).lower(): str(value)[:120]
+        for name, value in headers.items()
+        if str(name).lower().startswith("x-ratelimit-")
+    }
+
+
+def _groq_usage_counts(payload: dict[str, Any]) -> tuple[int | None, int | None]:
+    usage = payload.get("usage") if isinstance(payload, dict) else None
+    if not isinstance(usage, dict):
+        return None, None
+    input_tokens = usage.get("prompt_tokens", usage.get("input_tokens"))
+    output_tokens = usage.get("completion_tokens", usage.get("output_tokens"))
+    return (
+        input_tokens if isinstance(input_tokens, int) and not isinstance(input_tokens, bool) else None,
+        output_tokens if isinstance(output_tokens, int) and not isinstance(output_tokens, bool) else None,
+    )
+
+
+def _confirmation_log_details(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Describe the gated action while omitting message bodies and credential fields."""
+    body_keys = {"text", "message", "content", "body", "code", "prompt", "outbound_text_preview", "context_snapshot"}
+    hidden_keys = {"password", "secret", "api_key", "token", "credential"}
+
+    def clean(key: str, value: Any) -> Any:
+        lowered = key.casefold()
+        if any(marker in lowered for marker in hidden_keys):
+            return "[redacted]"
+        if lowered in body_keys:
+            return "[omitted from routing log]"
+        if isinstance(value, dict):
+            return {str(k): clean(str(k), v) for k, v in list(value.items())[:20]}
+        if isinstance(value, list):
+            return [clean(key, item) for item in value[:10]]
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            return _redact_provider_text(str(value))[:180] if value is not None else None
+        return type(value).__name__
+
+    return {"tool": str(name)[:100], "arguments": {str(k): clean(str(k), v) for k, v in list(arguments.items())[:30]}}
+
+
 def _provider_messages(task: str, context: str, allowed: set[str]) -> list[dict[str, str]]:
     safe_task = _redact_provider_text(task)
     safe_context = _redact_provider_text(context)
@@ -929,7 +985,7 @@ def _run_gemini(
             if name == "configure_discord_server" and last_result.get("ok") and not last_result.get("confirmation_required"):
                 completed_discord_batch = True
             if last_result.get("confirmation_required") or last_result.get("awaiting_approval"):
-                return {**last_result, "provider": route.provider, "model": route.model, "steps": executed, "outcome": "awaiting_approval", "message": "بانتظار قرار المستخدم. في انتظار قرار المستخدم، لا تجرّب طريقاً آخر ولا تولّد كوداً لنفس المهمة."}
+                return {**last_result, "provider": route.provider, "model": route.model, "steps": executed, "outcome": "awaiting_approval", "_routing_confirmation_action": _confirmation_log_details(name, arguments), "message": "بانتظار قرار المستخدم. في انتظار قرار المستخدم، لا تجرّب طريقاً آخر ولا تولّد كوداً لنفس المهمة."}
             if name == "manage_file_batch" and not last_result.get("ok"):
                 return {**last_result, "provider": route.provider, "model": route.model, "steps": executed}
             function_responses.append(types.Part.from_function_response(name=name, response=last_result))
@@ -958,6 +1014,7 @@ def _run_openai_compatible(
     allow_all_selected_tools: bool = False,
     allow_emergency_tools: bool = False,
     timeout_s: float,
+    on_provider_call: Any = None,
 ) -> dict[str, Any]:
     tools = _openrouter_tools(
         declarations,
@@ -993,6 +1050,18 @@ def _run_openai_compatible(
                 timeout=timeout_s,
             )
         except Exception as exc:
+            if on_provider_call:
+                try:
+                    on_provider_call({
+                        "call_index": step + 1,
+                        "http_status": None,
+                        "rate_limit_headers": {},
+                        "input_tokens": None,
+                        "output_tokens": None,
+                        "error_detail": _safe_groq_error(str(exc)),
+                    })
+                except Exception:
+                    pass
             rate_limited = _is_rate_limit(exc)
             try:
                 from api_usage_tracker import record_api_call
@@ -1008,6 +1077,18 @@ def _run_openai_compatible(
                 }
             raise
         if response.status_code != 200:
+            if on_provider_call:
+                try:
+                    on_provider_call({
+                        "call_index": step + 1,
+                        "http_status": response.status_code,
+                        "rate_limit_headers": _groq_rate_limit_headers(response),
+                        "input_tokens": None,
+                        "output_tokens": None,
+                        "error_detail": _safe_groq_error(response.text) if response.status_code == 429 else None,
+                    })
+                except Exception:
+                    pass
             rate_limited = response.status_code == 429 or "rate" in response.text.lower()
             try:
                 from api_usage_tracker import record_api_call
@@ -1025,11 +1106,37 @@ def _run_openai_compatible(
             setattr(err, "status_code", response.status_code)
             raise err
         try:
+            response_payload = response.json()
+            input_tokens, output_tokens = _groq_usage_counts(response_payload)
+            if on_provider_call:
+                on_provider_call({
+                    "call_index": step + 1,
+                    "http_status": response.status_code,
+                    "rate_limit_headers": _groq_rate_limit_headers(response),
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "error_detail": None,
+                })
+        except Exception as exc:
+            if on_provider_call:
+                try:
+                    on_provider_call({
+                        "call_index": step + 1,
+                        "http_status": response.status_code,
+                        "rate_limit_headers": _groq_rate_limit_headers(response),
+                        "input_tokens": None,
+                        "output_tokens": None,
+                        "error_detail": _safe_groq_error(str(exc)),
+                    })
+                except Exception:
+                    pass
+            raise
+        try:
             from api_usage_tracker import record_api_call
             record_api_call(provider_name, route.model, success=True)
         except Exception:
             pass
-        choice = (response.json().get("choices") or [{}])[0]
+        choice = (response_payload.get("choices") or [{}])[0]
         message = choice.get("message") or {}
         calls = message.get("tool_calls") or []
         if not calls:
@@ -1116,7 +1223,7 @@ def _run_openai_compatible(
             if name == "configure_discord_server" and last_result.get("ok") and not last_result.get("confirmation_required"):
                 completed_discord_batch = True
             if last_result.get("confirmation_required") or last_result.get("awaiting_approval"):
-                return {**last_result, "provider": route.provider, "model": route.model, "steps": executed, "outcome": "awaiting_approval", "message": "بانتظار قرار المستخدم. في انتظار قرار المستخدم، لا تجرّب طريقاً آخر ولا تولّد كوداً لنفس المهمة."}
+                return {**last_result, "provider": route.provider, "model": route.model, "steps": executed, "outcome": "awaiting_approval", "_routing_confirmation_action": _confirmation_log_details(name, arguments), "message": "بانتظار قرار المستخدم. في انتظار قرار المستخدم، لا تجرّب طريقاً آخر ولا تولّد كوداً لنفس المهمة."}
             if name == "manage_file_batch" and not last_result.get("ok"):
                 return {**last_result, "provider": route.provider, "model": route.model, "steps": executed}
             messages.append({
@@ -1168,6 +1275,8 @@ def _run_groq(
     context: str,
     declarations: list[dict[str, Any]],
     allowed: set[str],
+    *,
+    on_provider_call: Any = None,
 ) -> dict[str, Any]:
     return _run_openai_compatible(
         route,
@@ -1183,6 +1292,7 @@ def _run_groq(
         },
         allow_all_selected_tools=True,
         timeout_s=15.0,
+        on_provider_call=on_provider_call,
     )
 
 
@@ -1321,7 +1431,22 @@ def run_task(
                     allow_emergency_tools=True,
                 )
             elif route.provider == "Groq":
-                result = _run_groq(route, request, context, declarations, allowed)
+                def log_groq_call(details: dict[str, Any]) -> None:
+                    qm.log_route_event(
+                        purpose="task",
+                        classification=classification,
+                        provider="Groq",
+                        model=route.model,
+                        key_index=route.key_index,
+                        outcome="api_call",
+                        reason=classification.reason,
+                        groq_call=details,
+                    )
+
+                result = _run_groq(
+                    route, request, context, declarations, allowed,
+                    on_provider_call=log_groq_call,
+                )
             else:
                 fallback_candidates = [
                     candidate for candidate in routes[index + 1:]
@@ -1364,10 +1489,12 @@ def run_task(
                 continue
             state = "awaiting_confirmation" if result.get("confirmation_required") or result.get("awaiting_approval") else ("completed" if result.get("ok") else "failed")
             if result.get("confirmation_required") or result.get("awaiting_approval"):
+                confirmation_action = result.pop("_routing_confirmation_action", None)
                 qm.log_route_event(
                     purpose="task", classification=classification, provider=route.provider,
                     model=route.model, key_index=route.key_index, outcome="awaiting_confirmation",
                     reason=classification.reason, latency_ms=latency_ms,
+                    confirmation_action=confirmation_action,
                 )
                 result.setdefault("provider", route.provider)
                 result.setdefault("model", route.model)

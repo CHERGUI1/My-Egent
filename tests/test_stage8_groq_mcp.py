@@ -200,6 +200,11 @@ def test_run_task_uses_groq_and_logs_real_success(monkeypatch, tmp_path):
             or SimpleNamespace(
                 status_code=200,
                 text="",
+            headers={
+                "x-ratelimit-limit-requests": "30",
+                "x-ratelimit-remaining-requests": "29",
+                "x-ratelimit-reset-requests": "1m",
+            },
                 json=lambda: {"choices": [{"message": {"content": "The project plan has three stages."}}]},
             )
         ),
@@ -212,6 +217,112 @@ def test_run_task_uses_groq_and_logs_real_success(monkeypatch, tmp_path):
     assert sent and "We discussed the project yesterday." in sent[0]["messages"][0]["content"]
     rows = [json.loads(line) for line in (tmp_path / "routing_log.jsonl").read_text(encoding="utf-8").splitlines()]
     assert any(row["provider"] == "Groq" and row["outcome"] == "completed" for row in rows)
+    api_call = next(row["groq_call"] for row in rows if row.get("outcome") == "api_call")
+    assert api_call["input_tokens"] is None
+    assert api_call["output_tokens"] is None
+    assert api_call["rate_limit_headers"]["x-ratelimit-limit-requests"] == "30"
+
+
+def test_groq_success_logs_usage_and_429_logs_headers_without_keys(monkeypatch, tmp_path):
+    collected = []
+    monkeypatch.setattr(
+        orchestrator.httpx,
+        "post",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            status_code=200,
+            text="",
+            headers={"X-RateLimit-Limit-Tokens": "8000", "x-ratelimit-remaining-tokens": "1200", "x-ratelimit-reset-tokens": "2s"},
+            json=lambda: {"usage": {"prompt_tokens": 321, "completion_tokens": 17}, "choices": [{"message": {"content": "ok"}}]},
+        ),
+    )
+    route = orchestrator.Route("Groq", "openai/gpt-oss-20b", "gsk_fake", 0)
+    orchestrator._run_groq(route, "Explain TCP.", "", [], set(), on_provider_call=collected.append)
+    assert collected[0]["input_tokens"] == 321
+    assert collected[0]["output_tokens"] == 17
+    assert collected[0]["rate_limit_headers"]["x-ratelimit-reset-tokens"] == "2s"
+
+    monkeypatch.setattr(
+        orchestrator.httpx,
+        "post",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            status_code=429,
+            text='{"error":"rate limit for gsk_fake_groq_secret_123456"}',
+            headers={"x-ratelimit-limit-requests": "30", "x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": "45s"},
+            json=lambda: {},
+        ),
+    )
+    with pytest.raises(RuntimeError):
+        orchestrator._run_groq(route, "Explain TCP.", "", [], set(), on_provider_call=collected.append)
+    failed = collected[-1]
+    assert failed["http_status"] == 429
+    assert failed["rate_limit_headers"]["x-ratelimit-remaining-requests"] == "0"
+    assert "rate limit" in failed["error_detail"]
+    assert "gsk_fake_groq_secret_123456" not in failed["error_detail"]
+
+
+def test_awaiting_confirmation_route_log_identifies_gated_tool(monkeypatch, tmp_path):
+    import tools
+
+    monkeypatch.setattr(routing, "ROUTING_LOG_FILE", tmp_path / "routing_log.jsonl")
+    monkeypatch.setattr(routing, "TASK_PROVIDER_ORDER", ("auto",))
+    quota = routing.QuotaManager(state_file=tmp_path / "quota.json")
+    monkeypatch.setattr(routing, "_QUOTA_MANAGER", quota)
+    monkeypatch.setattr(routing, "get_api_keys", lambda: [])
+    monkeypatch.setattr(routing, "get_groq_api_keys", lambda: ["gsk_fake_groq_key"])
+    monkeypatch.setattr(routing, "get_openrouter_api_keys", lambda: [])
+    monkeypatch.setattr(orchestrator, "get_api_keys", lambda: [])
+    monkeypatch.setattr(orchestrator, "get_groq_api_keys", lambda: ["gsk_fake_groq_key"])
+    monkeypatch.setattr(orchestrator, "get_openrouter_api_keys", lambda: [])
+    monkeypatch.setattr(key_pool, "discover_groq_models", lambda *_args, **_kwargs: (["llama-4-scout"], None))
+    monkeypatch.setattr(
+        routing,
+        "classify_task",
+        lambda *_args, **_kwargs: routing.TaskClassification(
+            tier=routing.TaskTier.GENERAL, privacy_sensitive=False,
+            allow_openrouter=False, reason="test", allow_groq=True,
+        ),
+    )
+    monkeypatch.setattr(
+        orchestrator,
+        "_selected_tool_declarations",
+        lambda _task: ([{"name": "manage_file", "parameters": {}}], {"manage_file"}),
+    )
+    monkeypatch.setattr(orchestrator, "recent_context", lambda **_kwargs: "")
+    monkeypatch.setattr(orchestrator, "recent_dialogue_context", lambda **_kwargs: "")
+    monkeypatch.setattr(
+        tools,
+        "execute_tool",
+        lambda *_args, **_kwargs: {
+            "ok": False,
+            "confirmation_required": True,
+            "confirmation_token": "fake-token",
+            "message": "Review in the panel.",
+        },
+    )
+    monkeypatch.setattr(
+        orchestrator.httpx,
+        "post",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            status_code=200,
+            text="",
+            headers={"x-ratelimit-remaining-requests": "29"},
+            json=lambda: {
+                "usage": {"prompt_tokens": 120, "completion_tokens": 8},
+                "choices": [{"message": {"tool_calls": [{
+                    "id": "call-1",
+                    "function": {"name": "manage_file", "arguments": json.dumps({"action": "write", "path": "notes.txt", "text": "private body"})},
+                }]}}],
+            },
+        ),
+    )
+
+    result = orchestrator.run_task("Write notes.txt")
+    assert result["confirmation_required"] is True
+    rows = [json.loads(line) for line in (tmp_path / "routing_log.jsonl").read_text(encoding="utf-8").splitlines()]
+    pending = next(row for row in rows if row["outcome"] == "awaiting_confirmation")
+    assert pending["confirmation_action"]["tool"] == "manage_file"
+    assert pending["confirmation_action"]["arguments"]["action"] == "write"
+    assert pending["confirmation_action"]["arguments"]["text"] == "[omitted from routing log]"
 
 
 def test_groq_failure_is_logged_and_disclosed_when_gemini_completes(monkeypatch, tmp_path):

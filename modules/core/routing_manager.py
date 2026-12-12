@@ -549,6 +549,8 @@ class QuotaManager:
         outcome: str,
         reason: str = "",
         latency_ms: float | None = None,
+        groq_call: dict[str, Any] | None = None,
+        confirmation_action: dict[str, Any] | None = None,
     ) -> None:
         """Append one non-secret routing event to work/routing_log.jsonl (never logs task text or API keys)."""
         try:
@@ -565,6 +567,10 @@ class QuotaManager:
                 "reason": str(reason)[:240],
                 "latency_ms": round(latency_ms, 1) if latency_ms is not None else None,
             }
+            if groq_call is not None:
+                row["groq_call"] = groq_call
+            if confirmation_action is not None:
+                row["confirmation_action"] = confirmation_action
             with open(ROUTING_LOG_FILE, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
         except Exception:
