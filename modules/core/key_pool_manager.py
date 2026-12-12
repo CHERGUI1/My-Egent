@@ -35,6 +35,7 @@ _ROOT_DIR = Path(__file__).resolve().parents[2]
 _WORK_DIR = Path(os.environ.get("JARVIS_WORK_DIR") or _ROOT_DIR / "work").expanduser().resolve()
 _GROQ_MODEL_CACHE = _WORK_DIR / "groq_models_cache.json"
 _GROQ_MODEL_CACHE_TTL = 15 * 60
+_GROQ_NON_CHAT_MODEL_MARKERS = ("audio", "whisper", "orpheus", "guard", "tts", "embed", "transcribe")
 
 
 def mask_key(raw: str) -> str:
@@ -204,7 +205,14 @@ def _read_cached_groq_models() -> tuple[bool, list[str], str | None]:
             models = cached.get("models")
             if isinstance(models, list):
                 error = cached.get("error")
-                return True, [str(model) for model in models if isinstance(model, str)], str(error) if error else None
+                chat_models = [
+                    str(model) for model in models
+                    if isinstance(model, str)
+                    and not any(marker in model.casefold() for marker in _GROQ_NON_CHAT_MODEL_MARKERS)
+                ]
+                if not chat_models and not error:
+                    error = "no_chat_models"
+                return True, chat_models, str(error) if error else None
     except (OSError, ValueError, TypeError, AttributeError):
         pass
     return False, [], None
@@ -238,10 +246,9 @@ def discover_groq_models(raw_key: str, *, force_refresh: bool = False) -> tuple[
             for row in rows
             if isinstance(row, dict) and row.get("id")
         ]
-        excluded = ("audio", "whisper", "guard", "tts", "embed", "transcribe")
         discovered = list(dict.fromkeys(
             model for model in candidates
-            if not any(term in model.casefold() for term in excluded)
+            if not any(term in model.casefold() for term in _GROQ_NON_CHAT_MODEL_MARKERS)
         ))
     except httpx.HTTPStatusError as exc:
         discovery_error = f"http_{exc.response.status_code}"

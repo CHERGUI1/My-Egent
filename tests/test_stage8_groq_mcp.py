@@ -36,6 +36,8 @@ def test_groq_model_discovery_uses_only_models_returned_for_account(monkeypatch,
             raise_for_status=lambda: None,
             json=lambda: {
                 "data": [
+                    {"id": "canopylabs/orpheus-v1-english"},
+                    {"id": "canopylabs/orpheus-arabic-saudi"},
                     {"id": "whisper-large-v3"},
                     {"id": "llama-3.1-8b-instant"},
                     {"id": "llama-4-scout"},
@@ -47,6 +49,7 @@ def test_groq_model_discovery_uses_only_models_returned_for_account(monkeypatch,
     )
     models, error = key_pool.discover_groq_models("gsk_fake_key_123456", force_refresh=True)
     assert models == ["llama-3.1-8b-instant", "llama-4-scout", "qwen/qwen3-32b"]
+    assert not any("orpheus" in model for model in models)
     assert error is None
     assert json.loads((tmp_path / "groq_models_cache.json").read_text())["models"] == models
 
@@ -64,6 +67,20 @@ def test_groq_model_discovery_never_falls_back_to_hardcoded_models(monkeypatch, 
     models, error = key_pool.discover_groq_models("gsk_fake_key_123456", force_refresh=True)
     assert models == []
     assert error == "no_chat_models"
+
+
+def test_groq_cached_audio_models_are_filtered_before_routing(monkeypatch, tmp_path):
+    cache_path = tmp_path / "groq_models_cache.json"
+    cache_path.write_text(json.dumps({
+        "fetched_at": key_pool.time.time(),
+        "models": ["canopylabs/orpheus-v1-english", "openai/gpt-oss-120b"],
+    }), encoding="utf-8")
+    monkeypatch.setattr(key_pool, "_GROQ_MODEL_CACHE", cache_path)
+
+    models, error = key_pool.discover_groq_models("gsk_fake_key_123456")
+
+    assert models == ["openai/gpt-oss-120b"]
+    assert error is None
 
 
 def test_groq_key_test_records_quota_and_returns_discovered_models(monkeypatch):
