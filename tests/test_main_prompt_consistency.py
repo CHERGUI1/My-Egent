@@ -26,3 +26,10 @@ def test_main_delegate_section_does_not_duplicate_direct_voice_tools():
 
     assert "ONE request = ONE path" in source
     assert "log_background_event(" in source
+
+
+def test_main_does_not_bypass_execute_tool_for_mcp():
+    source = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
+    assert "await mcp_bridge.call(" not in source
+    assert "When active `mcp_memory_*` Knowledge Graph tools are available" not in source
+

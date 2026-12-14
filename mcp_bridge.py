@@ -16,6 +16,7 @@ from typing import Any
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from modules.core.background_log import log_background_event
 from secret_store import get as get_secret
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -31,17 +32,6 @@ def _preset_definitions() -> dict[str, dict[str, Any]]:
     command = "npx.cmd" if os.name == "nt" else "npx"
     memory_file = str(WORK_DIR / "knowledge_graph.jsonl")
     playwright_args = ["-y", "@playwright/mcp@latest", "--browser", "chromium"]
-    brave = os.getenv("JARVIS_BRAVE_PATH", "").strip()
-    if not brave and os.name == "nt":
-        for candidate in (
-            os.path.join(os.getenv("PROGRAMFILES", r"C:\Program Files"), "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-            os.path.join(os.getenv("LOCALAPPDATA", ""), "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-        ):
-            if os.path.isfile(candidate):
-                brave = candidate
-                break
-    if brave:
-        playwright_args.extend(["--executable-path", brave])
     return {
         "memory": {
             "command": command,
@@ -598,8 +588,23 @@ class MCPBridge:
                     content.append({"data": item.data, "mimeType": getattr(item, "mimeType", None)})
                 else:
                     content.append(str(item))
-            return {"ok": not bool(getattr(result, "isError", False)), "server": server_name, "tool": original_name, "content": content}
+            ok = not bool(getattr(result, "isError", False))
+            log_background_event(
+                "mcp_bridge",
+                "mcp_tool_called",
+                ok=ok,
+                detail=f"{server_name}.{original_name}",
+                data={"server": server_name, "tool": original_name},
+            )
+            return {"ok": ok, "server": server_name, "tool": original_name, "content": content}
         except Exception as exc:
+            log_background_event(
+                "mcp_bridge",
+                "mcp_tool_failed",
+                ok=False,
+                detail=f"{server_name}.{original_name}: {type(exc).__name__}",
+                data={"server": server_name, "tool": original_name},
+            )
             return {"ok": False, "error": f"MCP {server_name}.{original_name} failed: {type(exc).__name__}: {exc}"}
 
     async def reload(self) -> dict[str, Any]:
