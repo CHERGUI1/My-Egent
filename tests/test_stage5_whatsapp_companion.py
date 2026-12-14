@@ -233,7 +233,8 @@ def test_private_routing_read_block_and_dashboard_controls():
     assert {"send_whatsapp_voice_note", "manage_whatsapp_vip", "manage_whatsapp_watched_groups"} <= _READ_ONLY_BLOCKED_TOOLS
     html = Path("desktop_pc_next.html").read_text(encoding="utf-8")
     assert "whatsappCompanionPanel" in html
-    assert "rادار كروبات الجامعة" in html or "رادار كروبات الجامعة" in html
+    assert "refreshWhatsAppGroups" in html
+    assert "University Radar" in html or "رادار كروبات الجامعة" in html
 
     bridge_js = Path("whatsapp-bridge/server.js").read_text(encoding="utf-8")
     assert ".toLower(" not in bridge_js
