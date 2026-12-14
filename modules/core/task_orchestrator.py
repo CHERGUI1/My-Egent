@@ -1223,6 +1223,98 @@ def _extract_text_tool_calls(text: str) -> tuple[list[tuple[str, dict[str, Any]]
     return [], False
 
 
+def _compact_groq_context(context: str, max_chars: int = 1_800) -> str:
+    """Keep Groq backup requests well under the 8,000 TPM free-tier limit.
+
+    Preserves any LEARNED USER RULES block at the top while keeping the most
+    recent lines from the remaining context.
+    """
+    text = str(context or "").strip()
+    if len(text) <= max_chars:
+        return text
+
+    rules_block = ""
+    remainder = text
+    marker = "LEARNED USER RULES"
+    idx = text.find(marker)
+    if idx != -1:
+        end_idx = text.find("\n\n", idx)
+        if end_idx == -1:
+            rules_block = text[idx:].strip()
+            remainder = text[:idx].strip()
+        else:
+            rules_block = text[idx:end_idx].strip()
+            remainder = (text[:idx].strip() + "\n\n" + text[end_idx + 2:].strip()).strip()
+        if len(rules_block) > max_chars - 200:
+            rules_block = rules_block[: max_chars - 200].rstrip()
+
+    if rules_block:
+        budget = max_chars - len(rules_block) - 2
+        if budget <= 0 or not remainder:
+            return rules_block[:max_chars]
+        tail = remainder[-budget:]
+        if len(remainder) > budget and "\n" in tail:
+            tail = tail.split("\n", 1)[1].strip()
+        return f"{rules_block}\n\n{tail}".strip()[:max_chars]
+
+    tail = text[-max_chars:]
+    if "\n" in tail:
+        tail = tail.split("\n", 1)[1].strip()
+    return tail[:max_chars]
+
+
+def _post_tool_summary_fallback(
+    *,
+    provider_name: str,
+    model: str,
+    task: str,
+    reason: str,
+    executed: int,
+    has_mutated_state: bool,
+    successful_mutation: bool,
+    pending_desktop_verification: str,
+    last_result: dict[str, Any] | None,
+    tool_failures: list[str],
+    step_results: list[tuple[str, dict[str, Any]]],
+) -> dict[str, Any] | None:
+    """When a post-tool summary call hits rate-limit after a single verified action, return the verified tool result."""
+    if not (
+        executed >= 1
+        and has_mutated_state
+        and successful_mutation
+        and not pending_desktop_verification
+        and not _is_complex_task(task)
+        and last_result
+        and last_result.get("ok")
+        and not last_result.get("confirmation_required")
+        and not last_result.get("awaiting_approval")
+        and not tool_failures
+    ):
+        return None
+    summary = _summarize_executed_steps(step_results)
+    message = str(last_result.get("message") or "").strip() or f"Completed: {summary}"
+    log_background_event(
+        "task_orchestrator",
+        "post_tool_summary_fallback",
+        ok=True,
+        detail=f"provider={provider_name} model={model} steps={executed} reason={reason[:120]}",
+        data={
+            "provider": provider_name,
+            "model": model,
+            "steps": executed,
+            "executed_tools": [name for name, _ in step_results],
+            "reason": reason[:200],
+        },
+    )
+    return {
+        "ok": True,
+        "steps": executed,
+        "executed_tools": [name for name, _ in step_results],
+        "summary_fallback": True,
+        "message": message,
+    }
+
+
 def _run_openai_compatible(
     route: Route,
     task: str,
@@ -1296,6 +1388,22 @@ def _run_openai_compatible(
             except Exception:
                 pass
             if executed and has_mutated_state:
+                if rate_limited:
+                    fallback = _post_tool_summary_fallback(
+                        provider_name=provider_name,
+                        model=route.model,
+                        task=task,
+                        reason=f"{type(exc).__name__}: {str(exc)[:180]}",
+                        executed=executed,
+                        has_mutated_state=has_mutated_state,
+                        successful_mutation=successful_mutation,
+                        pending_desktop_verification=pending_desktop_verification,
+                        last_result=last_result,
+                        tool_failures=tool_failures,
+                        step_results=step_results,
+                    )
+                    if fallback is not None:
+                        return fallback
                 return {
                     "ok": False,
                     "partial": True,
@@ -1323,6 +1431,22 @@ def _run_openai_compatible(
             except Exception:
                 pass
             if executed and has_mutated_state:
+                if rate_limited:
+                    fallback = _post_tool_summary_fallback(
+                        provider_name=provider_name,
+                        model=route.model,
+                        task=task,
+                        reason=f"HTTP {response.status_code}",
+                        executed=executed,
+                        has_mutated_state=has_mutated_state,
+                        successful_mutation=successful_mutation,
+                        pending_desktop_verification=pending_desktop_verification,
+                        last_result=last_result,
+                        tool_failures=tool_failures,
+                        step_results=step_results,
+                    )
+                    if fallback is not None:
+                        return fallback
                 return {
                     "ok": False,
                     "partial": True,
@@ -1558,10 +1682,11 @@ def _run_groq(
     *,
     on_provider_call: Any = None,
 ) -> dict[str, Any]:
+    compact_context = _compact_groq_context(context)
     return _run_openai_compatible(
         route,
         task,
-        context,
+        compact_context,
         declarations,
         allowed,
         endpoint_url="https://api.groq.com/openai/v1/chat/completions",

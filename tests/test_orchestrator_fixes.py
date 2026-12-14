@@ -143,3 +143,140 @@ def test_conversation_history_skips_poisoned_raw_tool_call_blobs(monkeypatch, tm
     assert "<tool_call>" not in dialogue
     assert "أهلاً محمد أمين" in dialogue
     assert all("<tool_call>" not in m["text"] for m in msgs)
+
+
+def test_gemini_primary_groq_backup_order(monkeypatch, tmp_path):
+    monkeypatch.setattr(routing, "ROUTING_LOG_FILE", tmp_path / "routing_log.jsonl")
+    monkeypatch.setattr(routing, "TASK_PROVIDER_ORDER", ("gemini", "groq"))
+    quota = routing.QuotaManager(state_file=tmp_path / "quota.json")
+    monkeypatch.setattr(routing, "get_api_keys", lambda: ["AIza_fake_gemini"])
+    monkeypatch.setattr(routing, "get_groq_api_keys", lambda: ["gsk_fake_groq_key"])
+    monkeypatch.setattr(routing, "get_openrouter_api_keys", lambda: [])
+    from modules.core import key_pool_manager as key_pool
+    monkeypatch.setattr(key_pool, "discover_groq_models", lambda *_a, **_kw: (["openai/gpt-oss-120b"], None))
+
+    classification = routing.classify_task("close notepad", selected_tools={"close_application"})
+    routes = quota.plan_routes(classification, purpose="task", max_routes_per_provider=2)
+    providers = [r.provider for r in routes]
+    assert "Gemini" in providers and "Groq" in providers
+    assert providers.index("Gemini") < providers.index("Groq")
+
+
+def test_compact_groq_context_preserves_learned_rules_and_caps_size():
+    rules = "LEARNED USER RULES (apply only if the condition matches):\n- [file] When adding a heading -> use prepend_text"
+    old_filler = "\n".join(f"Old line {i}: " + ("x" * 100) for i in range(60))
+    recent_tail = "Recent turn: user asked about Notepad."
+    huge_context = f"{rules}\n\n{old_filler}\n{recent_tail}"
+    assert len(huge_context) > 6_000
+
+    compacted = orchestrator._compact_groq_context(huge_context, max_chars=1_800)
+    assert len(compacted) <= 1_800
+    assert "LEARNED USER RULES" in compacted
+    assert "use prepend_text" in compacted
+    assert "Recent turn: user asked about Notepad." in compacted
+
+
+def test_groq_post_tool_429_returns_verified_tool_result_and_logs(monkeypatch, tmp_path):
+    monkeypatch.setenv("JARVIS_WORK_DIR", str(tmp_path))
+
+    class _FakeResp:
+        def __init__(self, status_code, payload=None, text=""):
+            self.status_code = status_code
+            self.headers = {}
+            self._payload = payload or {}
+            self.text = text
+
+        def json(self):
+            return self._payload
+
+    responses = iter([
+        _FakeResp(
+            200,
+            {
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "close_application", "arguments": '{"app_name": "Notepad"}'},
+                        }],
+                    }
+                }],
+                "usage": {"prompt_tokens": 1200, "completion_tokens": 25},
+            },
+        ),
+        _FakeResp(429, text='{"error":{"message":"Rate limit reached for TPM","code":"rate_limit_exceeded"}}'),
+    ])
+    monkeypatch.setattr(orchestrator.httpx, "post", lambda *_a, **_kw: next(responses))
+    monkeypatch.setattr(
+        orchestrator,
+        "_execute_local_tool",
+        lambda name, args, allowed, task: {"ok": True, "closed": ["notepad.exe"], "message": "Closed Notepad (1 process)."},
+    )
+    route = orchestrator.Route(provider="Groq", model="openai/gpt-oss-120b", key="gsk_fake", key_index=0)
+    res = orchestrator._run_groq(
+        route,
+        "jarvis close notepad",
+        "context " * 1000,
+        [{"name": "close_application", "description": "close app", "parameters": {"type": "OBJECT", "properties": {"app_name": {"type": "STRING"}}}}],
+        {"close_application"},
+    )
+    assert res["ok"] is True
+    assert res.get("summary_fallback") is True
+    assert "Closed Notepad" in res["message"]
+    assert res["steps"] == 1
+    events = read_recent_background_events(component="task_orchestrator", work_dir=tmp_path)
+    assert any(ev["event"] == "post_tool_summary_fallback" for ev in events)
+
+
+def test_groq_post_tool_429_on_complex_multistep_task_stays_partial(monkeypatch, tmp_path):
+    monkeypatch.setenv("JARVIS_WORK_DIR", str(tmp_path))
+
+    class _FakeResp:
+        def __init__(self, status_code, payload=None, text=""):
+            self.status_code = status_code
+            self.headers = {}
+            self._payload = payload or {}
+            self.text = text
+
+        def json(self):
+            return self._payload
+
+    responses = iter([
+        _FakeResp(
+            200,
+            {
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "close_application", "arguments": '{"app_name": "Notepad"}'},
+                        }],
+                    }
+                }],
+            },
+        ),
+        _FakeResp(429, text="rate_limit_exceeded"),
+    ])
+    monkeypatch.setattr(orchestrator.httpx, "post", lambda *_a, **_kw: next(responses))
+    monkeypatch.setattr(
+        orchestrator,
+        "_execute_local_tool",
+        lambda name, args, allowed, task: {"ok": True, "message": "Closed Notepad."},
+    )
+    route = orchestrator.Route(provider="Groq", model="openai/gpt-oss-120b", key="gsk_fake", key_index=0)
+    res = orchestrator._run_groq(
+        route,
+        "close notepad and then open discord",
+        "",
+        [{"name": "close_application", "description": "close app", "parameters": {"type": "OBJECT", "properties": {"app_name": {"type": "STRING"}}}}],
+        {"close_application"},
+    )
+    assert res["ok"] is False
+    assert res.get("partial") is True
+
