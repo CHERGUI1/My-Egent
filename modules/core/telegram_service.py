@@ -28,6 +28,7 @@ from config import (
     get_api_keys,
     get_telegram_allowed_chat_ids,
     get_telegram_bot_token,
+    get_telegram_learn_bot_token,
 )
 from modules.core.background_log import log_background_event, read_recent_background_events
 
@@ -41,6 +42,8 @@ _STATE_LOCK = threading.RLock()
 _STOP_EVENT = threading.Event()
 _THREAD: threading.Thread | None = None
 _RUNNING = False
+_LEARN_THREAD: threading.Thread | None = None
+_LEARN_RUNNING = False
 
 
 def _work_dir(work_dir: Path | None = None) -> Path:
@@ -50,12 +53,13 @@ def _work_dir(work_dir: Path | None = None) -> Path:
     return Path(env_dir).expanduser().resolve() if env_dir else (_ROOT_DIR / "work").resolve()
 
 
-def _offset_file(work_dir: Path | None = None) -> Path:
-    return _work_dir(work_dir) / "telegram_state.json"
+def _offset_file(work_dir: Path | None = None, *, role: str = "combined") -> Path:
+    filename = "telegram_learn_state.json" if role == "learning" else "telegram_state.json"
+    return _work_dir(work_dir) / filename
 
 
-def load_offset(work_dir: Path | None = None) -> int:
-    path = _offset_file(work_dir)
+def load_offset(work_dir: Path | None = None, *, role: str = "combined") -> int:
+    path = _offset_file(work_dir, role=role)
     if not path.is_file():
         return 0
     try:
@@ -65,8 +69,8 @@ def load_offset(work_dir: Path | None = None) -> int:
         return 0
 
 
-def save_offset(last_update_id: int, work_dir: Path | None = None) -> None:
-    path = _offset_file(work_dir)
+def save_offset(last_update_id: int, work_dir: Path | None = None, *, role: str = "combined") -> None:
+    path = _offset_file(work_dir, role=role)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
@@ -388,6 +392,31 @@ def _format_quiz_payload(quiz: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     return "\n".join(lines), {"inline_keyboard": rows}
 
 
+def _default_learning_bot_token() -> str:
+    return get_telegram_learn_bot_token() or get_telegram_bot_token()
+
+
+def _clear_inline_keyboard(
+    token: str,
+    chat_id: str,
+    message_id: int | None,
+    *,
+    client: httpx.Client | None = None,
+) -> None:
+    if not token or not chat_id or not message_id:
+        return
+    try:
+        _api_call(
+            token,
+            "editMessageReplyMarkup",
+            {"chat_id": chat_id, "message_id": int(message_id), "reply_markup": {"inline_keyboard": []}},
+            timeout=8.0,
+            client=client,
+        )
+    except Exception:
+        pass
+
+
 def send_lesson_card_to_telegram(
     lesson: dict[str, Any],
     chat_id: str | int | None = None,
@@ -397,11 +426,12 @@ def send_lesson_card_to_telegram(
     client: httpx.Client | None = None,
     work_dir: Path | None = None,
 ) -> dict[str, Any]:
+    effective_token = token if token is not None else _default_learning_bot_token()
     text, markup = _format_lesson_payload(lesson, work_dir=work_dir)
     return send_telegram_message(
         text,
         chat_id,
-        token=token,
+        token=effective_token,
         allowed_chat_ids=allowed_chat_ids,
         client=client,
         work_dir=work_dir,
@@ -421,11 +451,12 @@ def send_quiz_to_telegram(
 ) -> dict[str, Any]:
     from modules.core import learning_engine as le
 
+    effective_token = token if token is not None else _default_learning_bot_token()
     text, markup = _format_quiz_payload(quiz)
     sent = send_telegram_message(
         text,
         chat_id,
-        token=token,
+        token=effective_token,
         allowed_chat_ids=allowed_chat_ids,
         client=client,
         work_dir=work_dir,
@@ -437,9 +468,26 @@ def send_quiz_to_telegram(
     return sent
 
 
-def _handle_slash_command(command: str, *, work_dir: Path | None = None) -> str | None:
+def _handle_slash_command(command: str, *, work_dir: Path | None = None, role: str = "combined") -> str | None:
     cmd = command.strip().split()[0].casefold()
     if cmd in {"/start", "/help"}:
+        if role == "learning":
+            return (
+                "📚 مرحباً! أنا بوت التعلّم والمراجعة المتباعدة الخاص بـ جارفيس.\n"
+                "• /topics — عرض المجالات والمستوى والبطاقات المستحقة\n"
+                "• /learn [المجال] — معلومة جديدة دقيقة الآن\n"
+                "• /review — مراجعة بطاقة مستحقة اليوم\n"
+                "• /add المجال | المعلومة — إضافة بطاقة يدوياً\n"
+                "• /cancel — إنهاء السؤال النشط\n"
+                "• /status — حالة الاتصال ونسخة الكود"
+            )
+        if role == "assistant":
+            return (
+                "مرحباً! أنا جارفيس على حاسوبك (محادثة الأوامر فقط).\n"
+                "• أرسل أي رسالة نصية أو صوتية وسأنفّذها على الحاسوب وأردّ عليك هنا.\n"
+                "• القواعد والنظام: /rules — /delrule <رقم> — /status — /logs\n"
+                "• (الدروس والمراجعة المتباعدة تعمل في بوت التعلّم المستقل.)"
+            )
         return (
             "مرحباً! أنا جارفيس على حاسوبك.\n"
             "• أرسل أي رسالة نصية أو صوتية وسأنفّذها على الحاسوب وأردّ عليك هنا.\n"
@@ -459,10 +507,12 @@ def _handle_slash_command(command: str, *, work_dir: Path | None = None) -> str 
             pending_count = 0
         recent = read_recent_background_events(limit=50, work_dir=work_dir)
         version = _current_code_version()
+        role_label = {"learning": "بوت التعلّم", "assistant": "بوت جارفيس (أوامر)", "combined": "جارفيس"}[role] if role in {"learning", "assistant", "combined"} else role
+        learn_bot_line = f"\n• بوت التعلّم المستقل: {'متصل ✅' if _LEARN_RUNNING else 'غير مفعّل'}" if role != "learning" else ""
         return (
-            f"✅ جارفيس متصل من حاسوبك (نسخة الكود: {version}).\n"
+            f"✅ {role_label} متصل من حاسوبك (نسخة الكود: {version}).\n"
             f"• طلبات موافقة معلّقة في اللوحة: {pending_count}\n"
-            f"• آخر أحداث الخلفية المسجَّلة: {len(recent)}"
+            f"• آخر أحداث الخلفية المسجَّلة: {len(recent)}{learn_bot_line}"
         )
     if cmd == "/logs":
         events = read_recent_background_events(limit=8, work_dir=work_dir)
@@ -507,6 +557,7 @@ def _process_callback_query(
 
     cb_id = str(callback.get("id") or "")
     msg = callback.get("message") or {}
+    msg_id = msg.get("message_id")
     chat_id = str((msg.get("chat") or {}).get("id") or (callback.get("from") or {}).get("id") or "").strip()
     data = str(callback.get("data") or "").strip()
     if cb_id:
@@ -515,9 +566,21 @@ def _process_callback_query(
         log_background_event("telegram", "unauthorized_callback_blocked", ok=False, detail=f"chat_id={chat_id}", work_dir=work_dir)
         return {"ok": False, "action": "unauthorized_blocked", "chat_id": chat_id, "update_id": update_id}
 
+    log_background_event(
+        "telegram",
+        "callback_received",
+        ok=True,
+        detail=f"data={data[:40]} msg_id={msg_id}",
+        data={"chat_id": chat_id, "update_id": update_id, "data": data[:60], "message_id": msg_id},
+        work_dir=work_dir,
+    )
+
     if data == "lrn:skip":
         le.clear_active_session(chat_id, work_dir=work_dir)
-        sender("⏭️ تم تخطي السؤال الحالي. يمكنك إرسال أي طلب عادي أو /review لاحقاً.", chat_id)
+        if msg_id:
+            le.mark_quiz_message_answered(chat_id, message_id=int(msg_id), work_dir=work_dir)
+            _clear_inline_keyboard(token, chat_id, int(msg_id), client=client)
+        sender("⏭️ تم تخطي السؤال الحالي. يمكنك استخدام /review لاحقاً.", chat_id)
         return {"ok": True, "action": "learning_skipped", "update_id": update_id}
 
     if data.startswith("lrn:quiz:"):
@@ -552,8 +615,22 @@ def _process_callback_query(
 
     if data.startswith("lrn:opt:"):
         opt_idx = int(data.split(":", 2)[2])
+        bound = le.resolve_callback_quiz_session(chat_id, int(msg_id) if msg_id else None, work_dir=work_dir)
+        if not bound.get("ok"):
+            if msg_id:
+                _clear_inline_keyboard(token, chat_id, int(msg_id), client=client)
+            sender(str(bound.get("error") or "انتهت صلاحية هذا السؤال."), chat_id)
+            return {
+                "ok": False,
+                "action": "learning_already_answered" if bound.get("already_answered") else "learning_quiz_expired",
+                "update_id": update_id,
+            }
         _api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=8.0, client=client)
         ev = le.evaluate_answer(chat_id, "", selected_option_index=opt_idx, generate=learn_generate_fn, work_dir=work_dir)
+        if ev.get("ok") and msg_id:
+            _clear_inline_keyboard(token, chat_id, int(msg_id), client=client)
+            if ev.get("finished"):
+                le.mark_quiz_message_answered(chat_id, ev.get("card_id"), message_id=int(msg_id), work_dir=work_dir)
         reply = ev.get("reply") if ev.get("ok") else f"❌ {ev.get('error', 'تعذّر التقييم')}"
         markup = {"inline_keyboard": [[{"text": "⏭️ تخطي السؤال", "callback_data": "lrn:skip"}]]} if (ev.get("ok") and not ev.get("finished")) else None
         sent = sender(str(reply), chat_id, reply_markup=markup, parse_html=True)
@@ -588,6 +665,7 @@ def process_update(
     *,
     token: str,
     allowed_chat_ids: set[str],
+    role: str = "combined",
     run_task_fn: Callable[[str], dict[str, Any]] | None = None,
     transcribe_fn: Callable[[bytes, str], dict[str, Any]] | None = None,
     download_fn: Callable[[str, str], tuple[bytes | None, str, str]] | None = None,
@@ -743,7 +821,10 @@ def process_update(
     if text.startswith("/"):
         cmd = text.strip().split()[0].casefold()
         arg = text.strip()[len(cmd):].strip()
-        if cmd == "/delrule":
+        learning_enabled = role in {"learning", "combined"}
+        assistant_enabled = role in {"assistant", "combined"}
+
+        if cmd == "/delrule" and assistant_enabled:
             import context_store as store
             if not arg:
                 sent = sender("صيغة الحذف: /delrule <رقم القاعدة>", chat_id)
@@ -751,12 +832,15 @@ def process_update(
             res = store.delete_learned_rule(arg)
             sent = sender(f"🗑️ {res['message']}" if res.get("ok") else f"❌ {res.get('error')}", chat_id)
             return {"ok": bool(res.get("ok")), "action": "rule_deleted", "sent": sent}
-        if cmd == "/cancel":
+        if cmd in {"/learn", "/review", "/topics", "/add", "/cancel"} and not learning_enabled:
+            sent = sender("📚 الدروس والمراجعة تعمل الآن في بوت التعلّم المستقل حتى تبقى محادثة جارفيس نقية لأوامر الحاسوب فقط.", chat_id)
+            return {"ok": True, "action": "redirected_to_learning_bot", "command": cmd, "sent": sent}
+        if cmd == "/cancel" and learning_enabled:
             from modules.core import learning_engine as le
             le.clear_active_session(chat_id, work_dir=work_dir)
-            sent = sender("تم إلغاء جلسة السؤال النشطة. تفضّل بأي طلب آخر.", chat_id)
+            sent = sender("تم إلغاء جلسة السؤال النشطة. يمكنك استخدام /learn أو /review في أي وقت.", chat_id)
             return {"ok": bool(sent.get("ok")), "action": "learning_cancelled", "sent": sent}
-        if cmd == "/learn":
+        if cmd == "/learn" and learning_enabled:
             from modules.core import learning_engine as le
             _api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=8.0, client=client)
             lesson = le.generate_new_lesson(arg, generate=learn_generate_fn, work_dir=work_dir)
@@ -766,7 +850,7 @@ def process_update(
             l_text, l_markup = _format_lesson_payload(lesson, work_dir=work_dir)
             sent = sender(l_text, chat_id, reply_markup=l_markup, parse_html=True)
             return {"ok": bool(sent.get("ok")), "action": "learning_lesson_sent", "card_id": lesson["card_id"], "sent": sent}
-        if cmd == "/review":
+        if cmd == "/review" and learning_enabled:
             from modules.core import learning_engine as le
             _api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=8.0, client=client)
             due = le.select_due_cards(limit=1, work_dir=work_dir)
@@ -782,7 +866,7 @@ def process_update(
             if sent.get("ok") and sent.get("message_id"):
                 le.register_quiz_message(chat_id, int(sent["message_id"]), work_dir=work_dir)
             return {"ok": bool(sent.get("ok")), "action": "learning_quiz_started", "card_id": quiz["card_id"], "sent": sent}
-        if cmd == "/add":
+        if cmd == "/add" and learning_enabled:
             from modules.core import learning_engine as le
             if "|" not in arg:
                 sent = sender("صيغة الإضافة:\n/add المجال | المعلومة التي تريد مراجعتها", chat_id)
@@ -791,29 +875,39 @@ def process_update(
             added = le.add_card(dom_part, content_part[:60], content_part, quiz_delay_hours=0.0, state="review", work_dir=work_dir)
             sent = sender(f"✅ {added['message']}" if added.get("ok") else f"❌ {added.get('error')}", chat_id)
             return {"ok": bool(added.get("ok")), "action": "learning_card_added", "sent": sent}
-        slash_reply = _handle_slash_command(text, work_dir=work_dir)
+        slash_reply = _handle_slash_command(text, work_dir=work_dir, role=role)
         if slash_reply is not None:
             sent = sender(slash_reply, chat_id)
             return {"ok": bool(sent.get("ok")), "action": "slash_command", "command": cmd, "sent": sent}
 
-    # If the user replied directly to an earlier quiz message (even after the 15-min TTL expired),
-    # restore that quiz session; otherwise check for an active unexpired quiz session.
-    from modules.core import learning_engine as le
-    reply_to_id = (message.get("reply_to_message") or {}).get("message_id")
-    active_quiz = (
-        le.restore_session_from_reply(chat_id, int(reply_to_id), work_dir=work_dir)
-        if reply_to_id
-        else None
-    ) or le.get_active_session(chat_id, work_dir=work_dir)
-    if active_quiz is not None:
-        _api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=8.0, client=client)
-        ev = le.evaluate_answer(chat_id, text, generate=learn_generate_fn, work_dir=work_dir)
-        reply = ev.get("reply") if ev.get("ok") else f"❌ {ev.get('error', 'تعذّر التقييم')}"
-        markup = {"inline_keyboard": [[{"text": "⏭️ تخطي السؤال", "callback_data": "lrn:skip"}]]} if (ev.get("ok") and not ev.get("finished")) else None
-        sent = sender(heard_prefix + str(reply), chat_id, reply_markup=markup, parse_html=True)
-        if sent.get("ok") and sent.get("message_id") and not ev.get("finished"):
-            le.register_quiz_message(chat_id, int(sent["message_id"]), work_dir=work_dir)
-        return {"ok": bool(ev.get("ok")), "action": "learning_evaluated", "verdict": ev.get("verdict"), "finished": ev.get("finished"), "sent": sent}
+    if role in {"learning", "combined"}:
+        # If the user replied directly to an earlier quiz message (even after the 15-min TTL expired),
+        # restore that quiz session; otherwise check for an active unexpired quiz session.
+        from modules.core import learning_engine as le
+        reply_to_id = (message.get("reply_to_message") or {}).get("message_id")
+        active_quiz = (
+            le.restore_session_from_reply(chat_id, int(reply_to_id), work_dir=work_dir)
+            if reply_to_id
+            else None
+        ) or le.get_active_session(chat_id, work_dir=work_dir)
+        if active_quiz is not None:
+            _api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=8.0, client=client)
+            ev = le.evaluate_answer(chat_id, text, generate=learn_generate_fn, work_dir=work_dir)
+            reply = ev.get("reply") if ev.get("ok") else f"❌ {ev.get('error', 'تعذّر التقييم')}"
+            markup = {"inline_keyboard": [[{"text": "⏭️ تخطي السؤال", "callback_data": "lrn:skip"}]]} if (ev.get("ok") and not ev.get("finished")) else None
+            sent = sender(heard_prefix + str(reply), chat_id, reply_markup=markup, parse_html=True)
+            if sent.get("ok") and sent.get("message_id") and not ev.get("finished"):
+                le.register_quiz_message(chat_id, int(sent["message_id"]), work_dir=work_dir)
+            return {"ok": bool(ev.get("ok")), "action": "learning_evaluated", "verdict": ev.get("verdict"), "finished": ev.get("finished"), "sent": sent}
+
+    if role == "learning":
+        sent = sender(
+            heard_prefix
+            + "📚 هذه محادثة التعلّم والمراجعة فقط (لأوامر الحاسوب استخدم محادثة جارفيس الرئيسية).\n"
+            + "للبدء: /learn [المجال] — /review — /topics — أو اضغط Reply على أي سؤال سابق للإجابة عليه.",
+            chat_id,
+        )
+        return {"ok": bool(sent.get("ok")), "action": "learning_idle_hint", "sent": sent}
 
     _api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=8.0, client=client)
 
@@ -867,10 +961,10 @@ def run_learning_scheduler_tick(
     from modules.core import learning_engine as le
 
     chat_id = sorted(allowed_chat_ids)[0]
-    if le.get_active_session(chat_id, work_dir=work_dir) is not None:
+    ts = time.time() if now is None else float(now)
+    if le.get_active_session(chat_id, now=ts, work_dir=work_dir) is not None:
         return {"ok": True, "action": "quiz_already_active"}
 
-    ts = time.time() if now is None else float(now)
     local_dt = datetime.fromtimestamp(ts)
     today_key = local_dt.strftime("%Y-%m-%d")
 
@@ -878,7 +972,7 @@ def run_learning_scheduler_tick(
     due_all = le.select_due_cards(limit=3, now=ts, work_dir=work_dir, include_taught=True)
     due_taught = [c for c in due_all if c.get("state") == "taught"]
     if due_taught:
-        quiz = le.create_quiz_for_card(int(due_taught[0]["id"]), chat_id=chat_id, generate=learn_generate_fn, work_dir=work_dir)
+        quiz = le.create_quiz_for_card(int(due_taught[0]["id"]), chat_id=chat_id, generate=learn_generate_fn, now=ts, work_dir=work_dir)
         if quiz.get("ok"):
             sent = send_quiz_to_telegram(quiz, chat_id, token=token, allowed_chat_ids=allowed_chat_ids, client=client, work_dir=work_dir)
             log_background_event("learning", "scheduled_quiz_sent", ok=bool(sent.get("ok")), detail=f"card#{quiz['card_id']}", work_dir=work_dir)
@@ -899,7 +993,7 @@ def run_learning_scheduler_tick(
     due_reviews = [c for c in due_all if c.get("state") != "taught"]
     if local_dt.hour >= evening_hour and due_reviews and le.get_meta("last_evening_review_date", work_dir=work_dir) != today_key:
         le.set_meta("last_evening_review_date", today_key, work_dir=work_dir)
-        quiz = le.create_quiz_for_card(int(due_reviews[0]["id"]), chat_id=chat_id, generate=learn_generate_fn, work_dir=work_dir)
+        quiz = le.create_quiz_for_card(int(due_reviews[0]["id"]), chat_id=chat_id, generate=learn_generate_fn, now=ts, work_dir=work_dir)
         if quiz.get("ok"):
             sent = send_quiz_to_telegram(quiz, chat_id, token=token, allowed_chat_ids=allowed_chat_ids, client=client, work_dir=work_dir)
             log_background_event("learning", "evening_review_sent", ok=bool(sent.get("ok")), detail=f"card#{quiz['card_id']}", work_dir=work_dir)
@@ -908,29 +1002,33 @@ def run_learning_scheduler_tick(
     return {"ok": True, "action": "idle"}
 
 
-def _poll_loop(token: str) -> None:
-    global _RUNNING
-    _RUNNING = True
-    offset = load_offset()
+def _poll_loop(token: str, *, role: str = "combined") -> None:
+    global _RUNNING, _LEARN_RUNNING
+    if role == "learning":
+        _LEARN_RUNNING = True
+    else:
+        _RUNNING = True
+    offset = load_offset(role=role)
     backoff = 2.0
     last_learn_tick = 0.0
     allowed = set(get_telegram_allowed_chat_ids())
     version = _current_code_version()
+    run_scheduler = role in {"learning", "combined"}
     log_background_event(
         "telegram",
         "service_started",
         ok=True,
-        detail=f"Long polling active (version={version}, allowed_chats={len(allowed)}, offset={offset})",
-        data={"version": version, "allowed_chat_count": len(allowed), "offset": offset},
+        detail=f"Long polling active (role={role}, version={version}, allowed_chats={len(allowed)}, offset={offset})",
+        data={"role": role, "version": version, "allowed_chat_count": len(allowed), "offset": offset},
     )
-    print(f"[telegram] Bot polling started (version={version}, allowed_chats={len(allowed)}).")
+    print(f"[telegram] Bot polling started (role={role}, version={version}, allowed_chats={len(allowed)}).")
     try:
         with httpx.Client(timeout=float(_POLL_TIMEOUT_SECONDS + 10)) as client:
             while not _STOP_EVENT.is_set():
                 # Reload allowed chat IDs so updating .env/settings is reflected if desired.
                 allowed = set(get_telegram_allowed_chat_ids())
                 now_mono = time.monotonic()
-                if allowed and (now_mono - last_learn_tick) >= 300.0:
+                if run_scheduler and allowed and (now_mono - last_learn_tick) >= 300.0:
                     last_learn_tick = now_mono
                     try:
                         run_learning_scheduler_tick(token=token, allowed_chat_ids=allowed, client=client)
@@ -944,7 +1042,7 @@ def _poll_loop(token: str) -> None:
                     payload["offset"] = offset + 1
                 res = _api_call(token, "getUpdates", payload, timeout=float(_POLL_TIMEOUT_SECONDS + 8), client=client)
                 if not res.get("ok"):
-                    log_background_event("telegram", "poll_error", ok=False, detail=str(res.get("error") or "poll error"))
+                    log_background_event("telegram", "poll_error", ok=False, detail=f"role={role} {res.get('error') or 'poll error'}")
                     _STOP_EVENT.wait(backoff)
                     backoff = min(60.0, backoff * 2.0)
                     continue
@@ -960,57 +1058,89 @@ def _poll_loop(token: str) -> None:
                     uid = int(update.get("update_id") or 0)
                     if uid > offset:
                         offset = uid
-                        save_offset(offset)
+                        save_offset(offset, role=role)
                     try:
-                        process_update(update, token=token, allowed_chat_ids=allowed, client=client)
+                        process_update(update, token=token, allowed_chat_ids=allowed, role=role, client=client)
                     except Exception as exc:
                         log_background_event(
                             "telegram",
                             "update_error",
                             ok=False,
-                            detail=f"update_id={uid} {type(exc).__name__}: {exc}",
+                            detail=f"role={role} update_id={uid} {type(exc).__name__}: {exc}",
                         )
     finally:
-        _RUNNING = False
-        log_background_event("telegram", "service_stopped", ok=True, detail="Telegram polling stopped")
-        print("[telegram] Bot polling stopped.")
+        if role == "learning":
+            _LEARN_RUNNING = False
+        else:
+            _RUNNING = False
+        log_background_event("telegram", "service_stopped", ok=True, detail=f"Telegram polling stopped (role={role})")
+        print(f"[telegram] Bot polling stopped (role={role}).")
 
 
 def start_telegram_service() -> bool:
-    """Start the Telegram Long-Polling background thread if TELEGRAM_BOT_TOKEN is configured."""
-    global _THREAD
-    token = get_telegram_bot_token()
-    if not token or token == "your_telegram_bot_token_here":
+    """Start the Telegram Long-Polling background thread(s) for main JARVIS and optional Learning bot."""
+    global _THREAD, _LEARN_THREAD
+    main_token = get_telegram_bot_token()
+    learn_token = get_telegram_learn_bot_token()
+    has_separate_learn_bot = bool(learn_token) and (learn_token != main_token)
+
+    if not main_token and not learn_token:
         log_background_event("telegram", "service_skipped", ok=True, detail="TELEGRAM_BOT_TOKEN not configured")
         print("[telegram] TELEGRAM_BOT_TOKEN is not configured in .env; skipping Telegram bot.")
         return False
+
+    started_any = False
     with _STATE_LOCK:
-        if _THREAD is not None and _THREAD.is_alive():
-            return True
         _STOP_EVENT.clear()
-        _THREAD = threading.Thread(target=_poll_loop, args=(token,), name="jarvis-telegram-bot", daemon=True)
-        _THREAD.start()
-        return True
+        if main_token:
+            if _THREAD is None or not _THREAD.is_alive():
+                main_role = "assistant" if has_separate_learn_bot else "combined"
+                _THREAD = threading.Thread(
+                    target=_poll_loop,
+                    args=(main_token,),
+                    kwargs={"role": main_role},
+                    name="jarvis-telegram-bot",
+                    daemon=True,
+                )
+                _THREAD.start()
+            started_any = True
+        if has_separate_learn_bot or (learn_token and not main_token):
+            if _LEARN_THREAD is None or not _LEARN_THREAD.is_alive():
+                _LEARN_THREAD = threading.Thread(
+                    target=_poll_loop,
+                    args=(learn_token,),
+                    kwargs={"role": "learning"},
+                    name="jarvis-telegram-learn-bot",
+                    daemon=True,
+                )
+                _LEARN_THREAD.start()
+            started_any = True
+    return started_any
 
 
 def stop_telegram_service() -> None:
-    """Signal the Telegram background thread to stop gracefully."""
-    global _THREAD
+    """Signal all Telegram background polling threads to stop gracefully."""
+    global _THREAD, _LEARN_THREAD
     _STOP_EVENT.set()
     with _STATE_LOCK:
-        thread = _THREAD
+        threads = [t for t in (_THREAD, _LEARN_THREAD) if t is not None]
         _THREAD = None
-    if thread is not None and thread.is_alive():
-        thread.join(timeout=3.0)
+        _LEARN_THREAD = None
+    for thread in threads:
+        if thread.is_alive():
+            thread.join(timeout=3.0)
 
 
 def get_telegram_status() -> dict[str, Any]:
     token = get_telegram_bot_token()
+    learn_token = get_telegram_learn_bot_token()
     allowed = get_telegram_allowed_chat_ids()
     return {
         "ok": True,
-        "configured": bool(token and token != "your_telegram_bot_token_here"),
+        "configured": bool(token),
         "running": bool(_RUNNING and _THREAD is not None and _THREAD.is_alive()),
+        "learning_bot_configured": bool(learn_token and learn_token != token),
+        "learning_bot_running": bool(_LEARN_RUNNING and _LEARN_THREAD is not None and _LEARN_THREAD.is_alive()),
         "allowed_chat_count": len(allowed),
-        "pairing_mode": bool(token) and not bool(allowed),
+        "pairing_mode": bool(token or learn_token) and not bool(allowed),
     }

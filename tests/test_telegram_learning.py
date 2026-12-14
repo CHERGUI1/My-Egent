@@ -277,3 +277,215 @@ def test_quiz_session_expires_after_ttl_and_reply_to_old_quiz_restores_it(monkey
         learn_generate_fn=lambda _p: json.dumps({"verdict": "mastered", "feedback": "ممتاز!", "followup_question": ""}, ensure_ascii=False),
     )
     assert r_reply["ok"] is True and r_reply["action"] == "learning_evaluated" and r_reply["verdict"] == "mastered"
+
+
+def test_expired_quiz_snoozes_card_and_does_not_spam_every_15_minutes(monkeypatch, tmp_path):
+    monkeypatch.setenv("JARVIS_LEARN_AUTOPILOT", "1")
+    monkeypatch.setenv("JARVIS_LEARN_MORNING_HOUR", "23")
+    monkeypatch.setenv("JARVIS_LEARN_EVENING_HOUR", "23")
+    monkeypatch.setenv("JARVIS_LEARN_SNOOZE_HOURS", "4")
+    token = "123456789:AAH_abcdefghijklmnopqrstuvwxyz12345"
+    allowed = {"8660453656"}
+    http = _FakeClient()
+
+    base_ts = datetime(2026, 12, 14, 15, 0).timestamp()
+    added = le.add_card("علي بابا", "DDP vs FOB", "في DDP يتحمل المورد الشحن والديوانة.", quiz_delay_hours=0.0, now=base_ts, work_dir=tmp_path)
+
+    # First scheduler tick sends the quiz once
+    tick1 = tg.run_learning_scheduler_tick(
+        token=token,
+        allowed_chat_ids=allowed,
+        now=base_ts + 60,
+        client=http,
+        work_dir=tmp_path,
+        learn_generate_fn=lambda _p: json.dumps({
+            "question": "أي شرط يشمل الديوانة؟",
+            "options": ["FOB", "DDP", "EXW", "CIF"],
+            "correct_index": 1,
+            "correct_answer": "DDP",
+        }, ensure_ascii=False),
+    )
+    assert tick1["action"] == "scheduled_quiz_sent"
+    assert tick1["card_id"] == added["card_id"]
+
+    # 20 minutes later: active session expires -> card MUST be snoozed for 4 hours (NOT re-sent immediately!)
+    tick2 = tg.run_learning_scheduler_tick(
+        token=token,
+        allowed_chat_ids=allowed,
+        now=base_ts + 60 + 20 * 60,
+        client=http,
+        work_dir=tmp_path,
+        learn_generate_fn=lambda _p: (_ for _ in ()).throw(AssertionError("Must not generate a duplicate quiz after TTL expiry!")),
+    )
+    assert tick2["action"] == "idle"
+
+    # 3 hours later: still snoozed
+    tick3 = tg.run_learning_scheduler_tick(
+        token=token,
+        allowed_chat_ids=allowed,
+        now=base_ts + 60 + 3 * 3600,
+        client=http,
+        work_dir=tmp_path,
+    )
+    assert tick3["action"] == "idle"
+
+
+def test_mcq_button_binds_to_message_id_clears_keyboard_and_blocks_double_click(tmp_path):
+    token = "123456789:AAH_abcdefghijklmnopqrstuvwxyz12345"
+    allowed = {"8660453656"}
+    http = _FakeClient()
+
+    added = le.add_card("علي بابا", "DDP vs FOB", "DDP يشمل الشحن والديوانة.", quiz_delay_hours=0.0, work_dir=tmp_path)
+    # 1. Start an MCQ quiz and record its Telegram message_id
+    r_mcq = tg.process_update(
+        {"update_id": 50, "callback_query": {"id": "cb_m1", "message": {"chat": {"id": 8660453656}, "message_id": 500}, "data": f"lrn:quiz:{added['card_id']}"}},
+        token=token,
+        allowed_chat_ids=allowed,
+        client=http,
+        work_dir=tmp_path,
+        learn_generate_fn=lambda _p: json.dumps({
+            "question": "أي مصطلح يعني التسليم مع الديوانة؟",
+            "options": ["FOB", "DDP", "EXW", "CIF"],
+            "correct_index": 1,
+            "correct_answer": "DDP",
+        }, ensure_ascii=False),
+    )
+    mcq_msg_id = r_mcq["sent"]["message_id"]
+
+    # 2. Even if another fill_blank session overwrote active session, clicking B) DDP on mcq_msg_id grades mcq_msg_id deterministically (0 LLM calls!)
+    le.create_quiz_for_card(
+        added["card_id"],
+        chat_id="8660453656",
+        mode="fill_blank",
+        generate=lambda _p: json.dumps({"question": "أكمل الفراغ: ___", "options": [], "correct_answer": "DDP"}, ensure_ascii=False),
+        work_dir=tmp_path,
+    )
+    r_click = tg.process_update(
+        {
+            "update_id": 51,
+            "callback_query": {
+                "id": "cb_opt1",
+                "from": {"id": 8660453656},
+                "message": {"chat": {"id": 8660453656}, "message_id": mcq_msg_id},
+                "data": "lrn:opt:1",
+            },
+        },
+        token=token,
+        allowed_chat_ids=allowed,
+        client=http,
+        work_dir=tmp_path,
+        learn_generate_fn=lambda _p: (_ for _ in ()).throw(AssertionError("Deterministic MCQ match must not call LLM!")),
+    )
+    assert r_click["ok"] is True and r_click["verdict"] == "mastered" and r_click["finished"] is True
+    assert any(m == "editMessageReplyMarkup" and p.get("message_id") == mcq_msg_id for m, p in http.calls)
+
+    # 3. Clicking that same button a second time is rejected cleanly without calling LLM
+    r_double = tg.process_update(
+        {
+            "update_id": 52,
+            "callback_query": {
+                "id": "cb_opt2",
+                "from": {"id": 8660453656},
+                "message": {"chat": {"id": 8660453656}, "message_id": mcq_msg_id},
+                "data": "lrn:opt:1",
+            },
+        },
+        token=token,
+        allowed_chat_ids=allowed,
+        client=http,
+        work_dir=tmp_path,
+        learn_generate_fn=lambda _p: (_ for _ in ()).throw(AssertionError("Already-answered button must not call LLM!")),
+    )
+    assert r_double["ok"] is False and r_double["action"] == "learning_already_answered"
+
+
+def test_dedicated_learning_bot_and_assistant_bot_stay_strictly_isolated(monkeypatch, tmp_path):
+    monkeypatch.setattr(history, "DB_PATH", tmp_path / "conv.sqlite3")
+    main_tok = "111111111:AAH_main_bot_token_placeholder_1234"
+    learn_tok = "222222222:AAH_learn_bot_token_placeholder_567"
+    allowed = {"8660453656"}
+    http = _FakeClient()
+
+    # Separate offset files per role
+    tg.save_offset(100, work_dir=tmp_path, role="assistant")
+    tg.save_offset(999, work_dir=tmp_path, role="learning")
+    assert tg.load_offset(work_dir=tmp_path, role="assistant") == 100
+    assert tg.load_offset(work_dir=tmp_path, role="learning") == 999
+
+    # Active quiz exists in learning DB
+    added = le.add_card("علي بابا", "DDP", "شرح DDP", quiz_delay_hours=0.0, work_dir=tmp_path)
+    le.create_quiz_for_card(
+        added["card_id"],
+        chat_id="8660453656",
+        mode="fill_blank",
+        generate=lambda _p: json.dumps({"question": "أكمل: ___", "options": [], "correct_answer": "DDP"}, ensure_ascii=False),
+        work_dir=tmp_path,
+    )
+
+    # 1. Main bot (role="assistant") NEVER hijacks user commands for quizzes & redirects /learn
+    ran = []
+    r_main_cmd = tg.process_update(
+        {"update_id": 60, "message": {"chat": {"id": 8660453656}, "text": "افتح ديسكورد"}},
+        token=main_tok,
+        allowed_chat_ids=allowed,
+        role="assistant",
+        run_task_fn=lambda t: ran.append(t) or {"ok": True, "message": "تم فتح ديسكورد."},
+        client=http,
+        work_dir=tmp_path,
+    )
+    assert r_main_cmd["action"] == "task_executed" and ran == ["افتح ديسكورد"]
+
+    r_main_learn = tg.process_update(
+        {"update_id": 61, "message": {"chat": {"id": 8660453656}, "text": "/learn علي بابا"}},
+        token=main_tok,
+        allowed_chat_ids=allowed,
+        role="assistant",
+        client=http,
+        work_dir=tmp_path,
+    )
+    assert r_main_learn["action"] == "redirected_to_learning_bot"
+
+    # 2. Learning bot (role="learning") grades the active quiz cleanly...
+    r_learn_ans = tg.process_update(
+        {"update_id": 62, "message": {"chat": {"id": 8660453656}, "text": "DDP"}},
+        token=learn_tok,
+        allowed_chat_ids=allowed,
+        role="learning",
+        run_task_fn=lambda _t: (_ for _ in ()).throw(AssertionError("Learning bot must never execute PC tasks!")),
+        learn_generate_fn=lambda _p: json.dumps({"verdict": "mastered", "feedback": "ممتاز!", "followup_question": ""}, ensure_ascii=False),
+        client=http,
+        work_dir=tmp_path,
+    )
+    assert r_learn_ans["ok"] is True and r_learn_ans["action"] == "learning_evaluated" and r_learn_ans["finished"] is True
+
+    # 3. ...and idle chat in the learning bot NEVER runs PC commands!
+    r_learn_idle = tg.process_update(
+        {"update_id": 63, "message": {"chat": {"id": 8660453656}, "text": "أغلق النوتباد"}},
+        token=learn_tok,
+        allowed_chat_ids=allowed,
+        role="learning",
+        run_task_fn=lambda _t: (_ for _ in ()).throw(AssertionError("Learning bot must never execute PC tasks!")),
+        client=http,
+        work_dir=tmp_path,
+    )
+    assert r_learn_idle["ok"] is True and r_learn_idle["action"] == "learning_idle_hint"
+
+    # 4. Outbound lesson helper automatically chooses TELEGRAM_LEARN_BOT_TOKEN when configured
+    monkeypatch.setattr(tg, "get_telegram_bot_token", lambda: main_tok)
+    monkeypatch.setattr(tg, "get_telegram_learn_bot_token", lambda: learn_tok)
+    seen_urls = []
+
+    class _UrlCaptureClient(_FakeClient):
+        def post(self, url, json=None, timeout=None):
+            seen_urls.append(url)
+            return super().post(url, json=json, timeout=timeout)
+
+    tg.send_lesson_card_to_telegram(
+        {"card_id": added["card_id"], "domain": "علي بابا", "level": 1, "title": "DDP", "content": "شرح"},
+        "8660453656",
+        allowed_chat_ids=allowed,
+        client=_UrlCaptureClient(),
+        work_dir=tmp_path,
+    )
+    assert seen_urls and f"/bot{learn_tok}/sendMessage" in seen_urls[-1]
+

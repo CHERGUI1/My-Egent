@@ -90,6 +90,14 @@ def get_telegram_bot_token() -> str:
     return raw
 
 
+def get_telegram_learn_bot_token() -> str:
+    """Return the optional dedicated Learning Telegram Bot token, or empty string if unset."""
+    raw = get_secret("TELEGRAM_LEARN_BOT_TOKEN").strip()
+    if not raw or raw == "your_learning_bot_token_here":
+        return ""
+    return raw
+
+
 def get_telegram_allowed_chat_ids() -> tuple[str, ...]:
     """Return authorized Telegram chat IDs allowed to command JARVIS."""
     raw = get_setting("TELEGRAM_ALLOWED_CHAT_ID", "") or get_setting("TELEGRAM_ALLOWED_CHAT_IDS", "")
