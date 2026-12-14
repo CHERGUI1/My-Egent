@@ -50,6 +50,7 @@ DEFAULT_DOMAINS: tuple[dict[str, Any], ...] = (
 QUIZ_MODES = ("mcq", "fill_blank", "open")
 MAX_QUIZ_ATTEMPTS = 2
 DEFAULT_QUIZ_DELAY_HOURS = 4.0
+DEFAULT_SNOOZE_HOURS = 4.0
 DEFAULT_DAILY_REVIEW_CAP = 3
 DEFAULT_SESSION_TTL_MINUTES = 15.0
 
@@ -122,6 +123,7 @@ def _connect(work_dir: Path | None = None) -> sqlite3.Connection:
             question TEXT NOT NULL,
             options_json TEXT NOT NULL DEFAULT '[]',
             correct_answer TEXT NOT NULL DEFAULT '',
+            answered INTEGER NOT NULL DEFAULT 0,
             created_at REAL NOT NULL
         );
         CREATE TABLE IF NOT EXISTS learning_meta (
@@ -133,6 +135,9 @@ def _connect(work_dir: Path | None = None) -> sqlite3.Connection:
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(learning_sessions)")}
     if "expires_at" not in cols:
         conn.execute("ALTER TABLE learning_sessions ADD COLUMN expires_at REAL NOT NULL DEFAULT 0.0")
+    qcols = {row["name"] for row in conn.execute("PRAGMA table_info(learning_quiz_messages)")}
+    if "answered" not in qcols:
+        conn.execute("ALTER TABLE learning_quiz_messages ADD COLUMN answered INTEGER NOT NULL DEFAULT 0")
     return conn
 
 
@@ -713,6 +718,7 @@ def create_quiz_for_card(
     chat_id: str,
     mode: str | None = None,
     generate: TextGenerator | None = None,
+    now: float | None = None,
     work_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Generate a quiz (mcq / fill_blank / open) for a card and open an active session."""
@@ -756,17 +762,17 @@ def create_quiz_for_card(
     if not question:
         return {"ok": False, "error": "أعاد النموذج سؤالاً فارغاً."}
 
-    now = time.time()
-    expires_at = now + _session_ttl_seconds()
+    ts = time.time() if now is None else float(now)
+    expires_at = ts + _session_ttl_seconds()
     with _LOCK, _connect(work_dir) as conn:
-        conn.execute("UPDATE learning_cards SET last_quiz_mode=?, updated_at=? WHERE id=?", (quiz_mode, now, int(card_id)))
+        conn.execute("UPDATE learning_cards SET last_quiz_mode=?, updated_at=? WHERE id=?", (quiz_mode, ts, int(card_id)))
         conn.execute(
             """
             INSERT OR REPLACE INTO learning_sessions(
                 chat_id, card_id, quiz_mode, question, options_json, correct_answer, attempt, expires_at, created_at, updated_at
             ) VALUES(?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
             """,
-            (str(chat_id), int(card_id), quiz_mode, question, json.dumps(options, ensure_ascii=False), correct_answer, expires_at, now, now),
+            (str(chat_id), int(card_id), quiz_mode, question, json.dumps(options, ensure_ascii=False), correct_answer, expires_at, ts, ts),
         )
 
     log_background_event(
@@ -788,6 +794,14 @@ def create_quiz_for_card(
     }
 
 
+def _snooze_seconds() -> float:
+    try:
+        hours = float(os.getenv("JARVIS_LEARN_SNOOZE_HOURS", str(DEFAULT_SNOOZE_HOURS)))
+    except ValueError:
+        hours = DEFAULT_SNOOZE_HOURS
+    return max(0.25, hours) * 3_600.0
+
+
 def get_active_session(chat_id: str, *, now: float | None = None, work_dir: Path | None = None) -> dict[str, Any] | None:
     ts = time.time() if now is None else float(now)
     with _LOCK, _connect(work_dir) as conn:
@@ -799,13 +813,23 @@ def get_active_session(chat_id: str, *, now: float | None = None, work_dir: Path
         if expires_at <= 0.0:
             expires_at = float(item.get("updated_at") or 0.0) + _session_ttl_seconds()
         if ts >= expires_at:
+            snooze_s = _snooze_seconds()
+            snoozed_until = ts + snooze_s
             conn.execute("DELETE FROM learning_sessions WHERE chat_id=?", (str(chat_id),))
+            conn.execute(
+                "UPDATE learning_cards SET next_review_at = MAX(next_review_at, ?), updated_at = ? WHERE id = ?",
+                (snoozed_until, ts, int(item["card_id"])),
+            )
             log_background_event(
                 "learning",
                 "session_expired",
                 ok=True,
-                detail=f"Auto-closed unanswered quiz for card#{item['card_id']} after TTL",
-                data={"chat_id": str(chat_id), "card_id": int(item["card_id"])},
+                detail=f"Auto-closed unanswered quiz for card#{item['card_id']} after TTL (snoozed {snooze_s / 3600.0:.1f}h)",
+                data={
+                    "chat_id": str(chat_id),
+                    "card_id": int(item["card_id"]),
+                    "snooze_hours": round(snooze_s / 3600.0, 2),
+                },
                 work_dir=work_dir,
             )
             return None
@@ -817,7 +841,7 @@ def get_active_session(chat_id: str, *, now: float | None = None, work_dir: Path
 
 
 def register_quiz_message(chat_id: str, message_id: int | None, *, work_dir: Path | None = None) -> None:
-    """Remember a sent Telegram quiz message_id so swiping Reply on it works even after the TTL expires."""
+    """Remember a sent Telegram quiz message_id so swiping Reply or clicking buttons always binds to that exact quiz."""
     if not message_id:
         return
     session = get_active_session(chat_id, work_dir=work_dir)
@@ -827,8 +851,8 @@ def register_quiz_message(chat_id: str, message_id: int | None, *, work_dir: Pat
         conn.execute(
             """
             INSERT OR REPLACE INTO learning_quiz_messages(
-                message_id, chat_id, card_id, quiz_mode, question, options_json, correct_answer, created_at
-            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                message_id, chat_id, card_id, quiz_mode, question, options_json, correct_answer, answered, created_at
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, 0, ?)
             """,
             (
                 int(message_id),
@@ -843,8 +867,90 @@ def register_quiz_message(chat_id: str, message_id: int | None, *, work_dir: Pat
         )
 
 
+def mark_quiz_message_answered(
+    chat_id: str,
+    card_id: int | None = None,
+    *,
+    message_id: int | None = None,
+    work_dir: Path | None = None,
+) -> None:
+    """Mark quiz message(s) as answered so stale inline buttons cannot be re-evaluated."""
+    with _LOCK, _connect(work_dir) as conn:
+        if message_id is not None:
+            conn.execute(
+                "UPDATE learning_quiz_messages SET answered=1 WHERE message_id=? AND chat_id=?",
+                (int(message_id), str(chat_id)),
+            )
+        if card_id is not None:
+            conn.execute(
+                "UPDATE learning_quiz_messages SET answered=1 WHERE card_id=? AND chat_id=?",
+                (int(card_id), str(chat_id)),
+            )
+
+
+def resolve_callback_quiz_session(
+    chat_id: str,
+    message_id: int | None,
+    *,
+    work_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Bind an MCQ button click to the exact quiz message it belongs to, rejecting already-answered buttons."""
+    if message_id:
+        with _LOCK, _connect(work_dir) as conn:
+            row = conn.execute(
+                "SELECT * FROM learning_quiz_messages WHERE message_id=? AND chat_id=?",
+                (int(message_id), str(chat_id)),
+            ).fetchone()
+            if row:
+                if int(row["answered"] or 0) == 1:
+                    return {
+                        "ok": False,
+                        "already_answered": True,
+                        "card_id": int(row["card_id"]),
+                        "error": "تمت الإجابة على هذا السؤال مسبقاً ✅",
+                    }
+                existing = conn.execute(
+                    "SELECT * FROM learning_sessions WHERE chat_id=?",
+                    (str(chat_id),),
+                ).fetchone()
+                attempt = (
+                    int(existing["attempt"] or 1)
+                    if existing and int(existing["card_id"]) == int(row["card_id"]) and str(existing["question"]) == str(row["question"])
+                    else 1
+                )
+                now = time.time()
+                expires_at = now + _session_ttl_seconds()
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO learning_sessions(
+                        chat_id, card_id, quiz_mode, question, options_json, correct_answer, attempt, expires_at, created_at, updated_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(chat_id),
+                        int(row["card_id"]),
+                        str(row["quiz_mode"]),
+                        str(row["question"]),
+                        str(row["options_json"]),
+                        str(row["correct_answer"]),
+                        attempt,
+                        expires_at,
+                        now,
+                        now,
+                    ),
+                )
+        session = get_active_session(chat_id, work_dir=work_dir)
+        if session:
+            return {"ok": True, "session": session}
+
+    active = get_active_session(chat_id, work_dir=work_dir)
+    if active:
+        return {"ok": True, "session": active}
+    return {"ok": False, "error": "انتهت صلاحية هذا السؤال. استخدم /review لسؤال جديد."}
+
+
 def restore_session_from_reply(chat_id: str, reply_to_message_id: int | None, *, work_dir: Path | None = None) -> dict[str, Any] | None:
-    """If the user replied directly to an earlier quiz message, restore that quiz session to grade their answer."""
+    """If the user replied directly to an earlier unanswered quiz message, restore that quiz session to grade their answer."""
     if not reply_to_message_id:
         return None
     with _LOCK, _connect(work_dir) as conn:
@@ -852,7 +958,7 @@ def restore_session_from_reply(chat_id: str, reply_to_message_id: int | None, *,
             "SELECT * FROM learning_quiz_messages WHERE message_id=? AND chat_id=?",
             (int(reply_to_message_id), str(chat_id)),
         ).fetchone()
-        if not row:
+        if not row or int(row["answered"] or 0) == 1:
             return None
         now = time.time()
         expires_at = now + _session_ttl_seconds()
@@ -940,6 +1046,12 @@ def evaluate_answer(
     attempt = int(session["attempt"] or 1)
     quiz_mode = str(session["quiz_mode"])
 
+    if selected_option_index is not None and quiz_mode != "mcq":
+        return {
+            "ok": False,
+            "error": "هذا الزر يخص سؤالاً قديماً. أجب على السؤال الحالي بالكتابة أو الصوت، أو ابدأ سؤالاً جديداً بـ /review.",
+        }
+
     # Fast deterministic path for MCQ inline button clicks when the answer is right!
     if quiz_mode == "mcq" and selected_option_index is not None and "|" in str(session["correct_answer"]):
         correct_idx_str, correct_text = str(session["correct_answer"]).split("|", 1)
@@ -947,8 +1059,10 @@ def evaluate_answer(
         if int(selected_option_index) == correct_idx:
             sched = _apply_review_outcome(card, quality=5 if attempt == 1 else 4, work_dir=work_dir)
             clear_active_session(chat_id, work_dir=work_dir)
+            mark_quiz_message_answered(chat_id, int(card["id"]), work_dir=work_dir)
             return {
                 "ok": True,
+                "card_id": int(card["id"]),
                 "verdict": "mastered",
                 "finished": True,
                 "next_interval_days": sched["interval_days"],
@@ -997,8 +1111,10 @@ def evaluate_answer(
         quality = 5 if attempt == 1 else 4
         sched = _apply_review_outcome(card, quality=quality, work_dir=work_dir)
         clear_active_session(chat_id, work_dir=work_dir)
+        mark_quiz_message_answered(chat_id, int(card["id"]), work_dir=work_dir)
         return {
             "ok": True,
+            "card_id": int(card["id"]),
             "verdict": "mastered",
             "finished": True,
             "next_interval_days": sched["interval_days"],
@@ -1015,6 +1131,7 @@ def evaluate_answer(
             )
         return {
             "ok": True,
+            "card_id": int(card["id"]),
             "verdict": verdict,
             "finished": False,
             "followup_question": followup,
@@ -1025,9 +1142,11 @@ def evaluate_answer(
     quality = 3 if verdict == "partial" else 1
     sched = _apply_review_outcome(card, quality=quality, work_dir=work_dir)
     clear_active_session(chat_id, work_dir=work_dir)
+    mark_quiz_message_answered(chat_id, int(card["id"]), work_dir=work_dir)
     prefix = "👍 قريب جداً!" if verdict == "partial" else "📌 لا بأس، هذه خلاصة الفكرة:"
     return {
         "ok": True,
+        "card_id": int(card["id"]),
         "verdict": verdict,
         "finished": True,
         "next_interval_days": sched["interval_days"],
