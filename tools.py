@@ -1431,7 +1431,19 @@ TOOL_DECLARATIONS = [
 
                 "name": "take_screenshot",
 
-                "description": "Capture a screenshot of the PC screen and save it locally on this computer without sending the image to any AI provider. Execute directly when the user asks to take or save a screenshot.",
+                "description": "Capture a screenshot of the PC screen and save it locally on this computer without sending the image to any AI provider. Supports choosing a specific monitor ('1', '2', 'active_monitor', 'active_window', 'all') or using the user's panel default.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "monitor": {"type": "STRING", "description": "Optional target screen: 'active_monitor', 'active_window', '1', '2', or 'all'. Leave empty to use the user's panel setting."},
+
+                    },
+
+                },
 
             },
 
@@ -1449,13 +1461,15 @@ TOOL_DECLARATIONS = [
 
                         "request": {"type": "STRING", "description": "Exactly what to read or identify on the screen."},
 
-                        "region": {"type": "STRING", "description": "Optional crop as x,y,width,height pixels on the full desktop. Leave empty to capture only the foreground app window for clearer reading."},
+                        "region": {"type": "STRING", "description": "Optional crop as x,y,width,height pixels on the full desktop. Leave empty to capture the configured monitor or active screen."},
 
                         "translate_to": {"type": "STRING", "description": "Optional target language, for example English, French, or Arabic. Leave empty to preserve the visible language."},
 
                         "copy_to_clipboard": {"type": "BOOLEAN", "description": "Copy the returned transcription or translation to the PC clipboard when true."},
 
                         "copy_mode": {"type": "STRING", "description": "Optional clipboard mode: original, translation, both, or none. Use both to copy labelled source and translation."},
+
+                        "monitor": {"type": "STRING", "description": "Optional target screen: 'active_monitor', 'active_window', '1', '2', or 'all'. Leave empty to use the user's panel setting."},
 
                     },
 
@@ -4160,22 +4174,31 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             str(arguments.get("control_type", "")),
         ),
 
-        "take_screenshot": lambda: take_screenshot(reuse_last_capture=reuse_approved_capture),
+        "take_screenshot": lambda: (
+            take_screenshot(reuse_last_capture=reuse_approved_capture, monitor=str(arguments.get("monitor")).strip())
+            if str(arguments.get("monitor") or "").strip()
+            else take_screenshot(reuse_last_capture=reuse_approved_capture)
+        ),
 
-        "analyze_screen": lambda: analyze_screen(
-
-            str(arguments.get("request", "")),
-
-            str(arguments.get("region", "")),
-
-            str(arguments.get("translate_to", "")),
-
-            bool(arguments.get("copy_to_clipboard", False)),
-
-            str(arguments.get("copy_mode", "")),
-
-            reuse_approved_capture,
-
+        "analyze_screen": lambda: (
+            analyze_screen(
+                str(arguments.get("request", "")),
+                str(arguments.get("region", "")),
+                str(arguments.get("translate_to", "")),
+                bool(arguments.get("copy_to_clipboard", False)),
+                str(arguments.get("copy_mode", "")),
+                reuse_approved_capture,
+                monitor=str(arguments.get("monitor")).strip(),
+            )
+            if str(arguments.get("monitor") or "").strip()
+            else analyze_screen(
+                str(arguments.get("request", "")),
+                str(arguments.get("region", "")),
+                str(arguments.get("translate_to", "")),
+                bool(arguments.get("copy_to_clipboard", False)),
+                str(arguments.get("copy_mode", "")),
+                reuse_approved_capture,
+            )
         ),
 
         "inspect_screen_selection_or_cursor": lambda: inspect_screen_selection_or_cursor(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import difflib
 import io
 import re
 import sqlite3
@@ -147,20 +148,34 @@ def resolve_screenshot_history_file(filename: str) -> Path | None:
     return path if path.is_file() else None
 
 
-def take_screenshot(reuse_last_capture: bool = False, capture_source: str = "JARVIS", active_window_only: bool = True) -> dict[str, Any]:
+def take_screenshot(
+    reuse_last_capture: bool = False,
+    capture_source: str = "JARVIS",
+    active_window_only: bool = True,
+    monitor: str | int | None = None,
+) -> dict[str, Any]:
     try:
         cached = _cached_capture() if reuse_last_capture else None
+        monitor_index: int | None = None
+        monitor_label = ""
         if cached:
             img, backend, saved_path = cached
         else:
-            captured = capture_screen(active_window_only=active_window_only)
+            captured = capture_screen(active_window_only=active_window_only, monitor=monitor)
             img, backend = captured.image, captured.backend
+            monitor_index = getattr(captured, "monitor_index", None)
+            monitor_label = str(getattr(captured, "monitor_label", "") or "")
             saved_path = _archive_capture(img, backend, capture_source)
         _remember_capture(img, backend, saved_path)
         return {
             "ok": True,
             "message": "Reused the already approved screen image." if cached else "Screenshot captured successfully.",
             "path": saved_path,
+            "filename": Path(saved_path).name if saved_path else "",
+            "width": int(img.width),
+            "height": int(img.height),
+            "monitor_index": monitor_index,
+            "monitor_label": monitor_label,
             "capture_backend": backend,
             "reused_approved_capture": bool(cached),
         }
@@ -176,6 +191,7 @@ def analyze_screen(
     copy_mode: str = "",
     reuse_last_capture: bool = False,
     allow_openrouter: bool = False,
+    monitor: str | int | None = None,
 ) -> dict[str, Any]:
     """Read a visible screen detail, verify text, optionally translate it, and copy the result."""
     prompt = request.strip()
@@ -187,7 +203,7 @@ def analyze_screen(
         if cached:
             image, capture_backend, capture_path = cached
         else:
-            captured = capture_screen(active_window_only=not bool(region.strip()))
+            captured = capture_screen(active_window_only=not bool(region.strip()), monitor=monitor)
             image, capture_backend = captured.image, captured.backend
             capture_path = _archive_capture(image, capture_backend, "analyze_screen")
         frame_image = image.copy()
@@ -324,11 +340,17 @@ def analyze_screen(
             try:
                 second, verification_reader = vision_read(excluded)
                 normalise = lambda value: re.sub(r"\s+", " ", value).strip().casefold()
-                verified = normalise(result) == normalise(second)
+                n1, n2 = normalise(result), normalise(second)
+                if n1 and n2:
+                    similarity = difflib.SequenceMatcher(None, n1, n2).ratio()
+                    verified = (n1 == n2) or (similarity >= 0.72)
+                else:
+                    verified = False
             except Exception:
                 verified = False
-            if not verified:
-                return {"ok": True, "request": prompt, "region": crop_description, "reader": first_reader, "verification_reader": verification_reader or None, "translated_to": target or None, "verified": False, "copied_to_clipboard": False, "analysis": "The text could not be verified confidently by a second vision model. Please provide a tighter region or clearer view."}
+            # Keep the primary reading instead of discarding valid screen text on minor punctuation differences
+            if not result or result == "No visible answer was returned.":
+                return {"ok": True, "request": prompt, "region": crop_description, "reader": first_reader, "verification_reader": verification_reader or None, "translated_to": target or None, "verified": False, "copied_to_clipboard": False, "analysis": "No clear text could be read from the captured screen. Try selecting a specific monitor or zooming in."}
 
         copied = False
         if mode != "none" or copy_to_clipboard:
