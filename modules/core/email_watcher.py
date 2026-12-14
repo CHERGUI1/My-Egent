@@ -96,7 +96,8 @@ _SECURITY_SECONDARY_SIGNALS: tuple[str, ...] = (
 _HIGH_PRIORITY_TERMS: tuple[str, ...] = (
     "examen", "exam", "rattrapage", "contrôle", "controle", "emploi du temps",
     "fst", "université", "universite", "امتحان", "مباراة", "منحة", "مقابلة",
-    "interview", "entretien", "stage", "offre d'emploi",
+    "interview", "entretien", "stage", "offre d'emploi", "job offer",
+    "deadline", "due date", "date limite", "آخر أجل", "اخر اجل", "موعد نهائي",
     "alibaba", "invoice", "facture", "customs", "douane", "dhl", "fedex",
     "tracking", "shipment", "payment received", "virement", "banque",
     "جمارك", "شحنة", "فاتورة",
@@ -410,8 +411,10 @@ def run_email_watcher_tick(
 
     delivered = 0
     for item in alerts_to_send:
+        is_critical = item.get("priority") == "critical_security"
         msg = _format_alert_message(item)
         tg_ok = False
+        voice_ok = False
         try:
             if send_telegram_fn is not None:
                 res = send_telegram_fn(msg)
@@ -423,14 +426,27 @@ def run_email_watcher_tick(
         except Exception:
             tg_ok = False
 
-        try:
-            if enqueue_voice_fn is not None:
-                enqueue_voice_fn(msg)
-            else:
-                import proactive_engine
-                proactive_engine.enqueue_suggestion(msg)
-        except Exception:
-            pass
+        # Only CRITICAL security threats interrupt on PC voice + desktop toast;
+        # medium/high priority mail (deadlines, invoices, exams) goes quietly to Telegram only.
+        if is_critical:
+            spoken = (
+                f"تنبيه أمان عاجل في بريدك الإلكتروني من {str(item.get('from') or 'جهة غير معروفة')[:60]}: "
+                f"{str(item.get('subject') or '')[:140]}. راجع حسابك فوراً!"
+            )
+            try:
+                if enqueue_voice_fn is not None:
+                    enqueue_voice_fn(spoken)
+                else:
+                    import proactive_engine
+                    proactive_engine.enqueue_suggestion(spoken)
+                voice_ok = True
+            except Exception:
+                voice_ok = False
+            try:
+                from notifier import notify
+                notify("🔴 تنبيه أمان عاجل — JARVIS", f"{str(item.get('from') or '')[:50]}: {str(item.get('subject') or '')[:120]}")
+            except Exception:
+                pass
 
         delivered += 1
         _ALERTS_SENT += 1
@@ -438,11 +454,12 @@ def run_email_watcher_tick(
             "email_watcher",
             "urgent_email_alert",
             ok=True,
-            detail=f"priority={item.get('priority')} telegram={tg_ok} from={str(item.get('from', ''))[:60]}",
+            detail=f"priority={item.get('priority')} telegram={tg_ok} voice={voice_ok} from={str(item.get('from', ''))[:60]}",
             data={
                 "priority": item.get("priority"),
                 "reason": item.get("reason"),
                 "telegram_delivered": tg_ok,
+                "voice_alerted": voice_ok,
             },
             work_dir=work_dir,
         )

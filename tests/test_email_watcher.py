@@ -118,9 +118,20 @@ def test_email_watcher_redacts_otp_codes_deduplicates_uids_and_alerts_once(tmp_p
     )
     assert r3["ok"] is True and r3["alerts_sent"] == 1
     assert "إيميل مهم" in telegram_sent[-1]
+    # Critical security alerts speak on PC voice (1), while high_priority exam/invoice stays quiet on Telegram only!
+    assert len(voice_queued) == 1
 
     events = read_recent_background_events(component="email_watcher", work_dir=tmp_path)
     assert sum(1 for ev in events if ev["event"] == "urgent_email_alert") == 2
+
+
+def test_email_watcher_module_is_strictly_read_only_no_delete_no_send():
+    from pathlib import Path
+    src = (Path(__file__).resolve().parents[1] / "modules" / "core" / "email_watcher.py").read_text(encoding="utf-8")
+    assert 'select("INBOX", readonly=True)' in src
+    assert "BODY.PEEK" in src
+    for forbidden in ("smtplib", ".expunge(", ".store(", "readonly=False", "\\Deleted"):
+        assert forbidden not in src, f"Forbidden mutating/sending email operation found: {forbidden}"
 
 
 def test_email_tools_are_read_only_and_selected_for_arabic_and_english_queries():
