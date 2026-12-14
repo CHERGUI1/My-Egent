@@ -95,18 +95,36 @@ def _already_running(pid_file: Path, marker: str) -> bool:
     return False
 
 
-def _restart_service_if_stale(pid_file: Path, marker: str, sources: tuple[Path, ...]) -> None:
-    """Reload a managed service when its source changed after it started."""
+def _project_source_files(root: Path = ROOT) -> tuple[Path, ...]:
+    """Collect all runtime Python source files (root, modules/, dashboard/) and .env."""
+    files: list[Path] = []
+    for path in root.glob("*.py"):
+        if not path.name.startswith("test_"):
+            files.append(path)
+    for sub in ("modules", "dashboard"):
+        subdir = root / sub
+        if subdir.is_dir():
+            for path in subdir.rglob("*.py"):
+                if "__pycache__" not in path.parts:
+                    files.append(path)
+    env_file = root / ".env"
+    if env_file.is_file():
+        files.append(env_file)
+    return tuple(files)
+
+
+def _restart_service_if_stale(pid_file: Path, marker: str, sources: tuple[Path, ...]) -> bool:
+    """Reload a managed service when its source changed after it started. Returns True if restarted."""
     if not pid_file.is_file():
-        return
+        return False
     try:
         pid = int(pid_file.read_text(encoding="utf-8").strip())
         process = psutil.Process(pid)
         if not _matches_script(process.cmdline() or [], marker):
-            return
+            return False
         newest_source = max((path.stat().st_mtime for path in sources if path.is_file()), default=0)
         if newest_source <= process.create_time() + 1:
-            return
+            return False
         process.terminate()
         try:
             process.wait(timeout=4)
@@ -114,9 +132,15 @@ def _restart_service_if_stale(pid_file: Path, marker: str, sources: tuple[Path, 
             process.kill()
             process.wait(timeout=3)
         pid_file.unlink(missing_ok=True)
+        try:
+            from modules.core.background_log import log_background_event
+            log_background_event("launcher", "service_restarted_stale", ok=True, detail=f"Restarted stale {marker} (pid={pid})")
+        except Exception:
+            pass
+        return True
     except (OSError, ValueError, psutil.Error):
         # Let the normal stale-PID cleanup and process scan handle this case.
-        return
+        return False
 
 
 def main() -> None:
@@ -133,37 +157,15 @@ def main() -> None:
     flags = subprocess.CREATE_NO_WINDOW
     bg_env = {**os.environ, "JARVIS_BG": "1"}
 
+    watched_sources = _project_source_files(ROOT)
     for script, pid_file, marker in (
         ("main.py", PID_FILE, "main.py"),
         ("phone_dashboard.py", PHONE_PID_FILE, "phone_dashboard.py"),
         ("phone_live_bridge.py", LIVE_PID_FILE, "phone_live_bridge.py"),
         ("jarvis_pet.pyw", PET_PID_FILE, "jarvis_pet.pyw"),
     ):
-        if script == "phone_dashboard.py":
-            _restart_service_if_stale(pid_file, marker, (
-                ROOT / "phone_dashboard.py",
-                ROOT / "dashboard" / "routes.py",
-                ROOT / "dashboard" / "ai_handler.py",
-                ROOT / "dashboard" / "gemini_pool.py",
-                ROOT / "agent_core.py",
-                ROOT / "tools.py",
-                ROOT / "tools_vision.py",
-                ROOT / "secret_store.py",
-                ROOT / "mcp_bridge.py",
-                ROOT / "whatsapp_manager.py",
-                ROOT / "modules" / "core" / "key_pool_manager.py",
-                ROOT / "modules" / "whatsapp" / "companion.py",
-            ))
-        elif script == "main.py":
-            _restart_service_if_stale(pid_file, marker, (
-                ROOT / "main.py",
-                ROOT / "agent_core.py",
-                ROOT / "tools.py",
-                ROOT / "tools_vision.py",
-                ROOT / "config.py",
-                ROOT / "mcp_bridge.py",
-                ROOT / "secret_store.py",
-            ))
+        if script in ("phone_dashboard.py", "main.py"):
+            _restart_service_if_stale(pid_file, marker, watched_sources)
         if not _already_running(pid_file, marker):
             process = subprocess.Popen(
                 [executable, "-u", str(ROOT / script)],

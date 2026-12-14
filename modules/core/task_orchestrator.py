@@ -1310,7 +1310,7 @@ def _run_openai_compatible(
                         "rate_limit_headers": _groq_rate_limit_headers(response),
                         "input_tokens": None,
                         "output_tokens": None,
-                        "error_detail": _safe_groq_error(response.text) if response.status_code == 429 else None,
+                        "error_detail": _safe_groq_error(response.text) if response.status_code >= 400 else None,
                     })
                 except Exception:
                     pass

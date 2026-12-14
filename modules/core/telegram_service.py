@@ -270,6 +270,27 @@ def _format_task_reply(result: dict[str, Any]) -> tuple[str, str]:
     return f"❌ تعذّر التنفيذ: {err}", "failed"
 
 
+def _current_code_version(root: Path = _ROOT_DIR) -> str:
+    """Read the short git commit SHA directly from .git without spawning a subprocess."""
+    try:
+        head = (root / ".git" / "HEAD").read_text(encoding="utf-8").strip()
+        if head.startswith("ref: "):
+            ref_path = root / ".git" / head[5:].strip()
+            if ref_path.is_file():
+                return ref_path.read_text(encoding="utf-8").strip()[:7]
+            packed = root / ".git" / "packed-refs"
+            if packed.is_file():
+                target = head[5:].strip()
+                for line in packed.read_text(encoding="utf-8").splitlines():
+                    if line.endswith(f" {target}"):
+                        return line.split()[0][:7]
+        elif len(head) >= 7:
+            return head[:7]
+    except OSError:
+        pass
+    return "unknown"
+
+
 def _handle_slash_command(command: str, *, work_dir: Path | None = None) -> str | None:
     cmd = command.strip().split()[0].casefold()
     if cmd in {"/start", "/help"}:
@@ -285,8 +306,9 @@ def _handle_slash_command(command: str, *, work_dir: Path | None = None) -> str 
         except Exception:
             pending_count = 0
         recent = read_recent_background_events(limit=50, work_dir=work_dir)
+        version = _current_code_version()
         return (
-            f"✅ جارفيس متصل من حاسوبك.\n"
+            f"✅ جارفيس متصل من حاسوبك (نسخة الكود: {version}).\n"
             f"• طلبات موافقة معلّقة في اللوحة: {pending_count}\n"
             f"• آخر أحداث الخلفية المسجَّلة: {len(recent)}"
         )
@@ -467,14 +489,15 @@ def _poll_loop(token: str) -> None:
     offset = load_offset()
     backoff = 2.0
     allowed = set(get_telegram_allowed_chat_ids())
+    version = _current_code_version()
     log_background_event(
         "telegram",
         "service_started",
         ok=True,
-        detail=f"Long polling active (allowed_chats={len(allowed)}, offset={offset})",
-        data={"allowed_chat_count": len(allowed), "offset": offset},
+        detail=f"Long polling active (version={version}, allowed_chats={len(allowed)}, offset={offset})",
+        data={"version": version, "allowed_chat_count": len(allowed), "offset": offset},
     )
-    print(f"[telegram] Bot polling started (allowed_chats={len(allowed)}).")
+    print(f"[telegram] Bot polling started (version={version}, allowed_chats={len(allowed)}).")
     try:
         with httpx.Client(timeout=float(_POLL_TIMEOUT_SECONDS + 10)) as client:
             while not _STOP_EVENT.is_set():

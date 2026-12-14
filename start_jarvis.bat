@@ -1,5 +1,6 @@
 @echo off
 setlocal
+cd /d "%~dp0"
 title Starting J.A.R.V.I.S. AI System...
 color 0B
 

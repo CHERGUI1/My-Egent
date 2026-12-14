@@ -39,12 +39,20 @@ def _kill_pid(pid_file: Path, name: str) -> bool:
                 pass
 
     # Clean search across all running python/pythonw/node processes
+    current_pid = os.getpid()
     for proc in psutil.process_iter(["pid", "name"]):
         try:
+            if proc.pid == current_pid:
+                continue
             if proc.info["name"] and proc.info["name"].lower() in ("python.exe", "pythonw.exe", "node.exe"):
                 cmd = " ".join(proc.cmdline()).lower()
                 if name.lower() in cmd:
                     proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except psutil.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
                     killed = True
         except (psutil.Error, OSError):
             continue
@@ -56,12 +64,23 @@ def main() -> None:
     import sys
     keep_dashboard = "--keep-dashboard" in sys.argv
 
+    launcher_killed = _kill_pid(WORK / "jarvis-launcher.pid", "launcher.pyw")
     main_killed = _kill_pid(PID_FILE, "main.py")
     phone_killed = False if keep_dashboard else _kill_pid(PHONE_PID_FILE, "phone_dashboard.py")
     live_killed = _kill_pid(LIVE_PID_FILE, "phone_live_bridge.py")
     pet_killed = _kill_pid(PET_PID_FILE, "jarvis_pet.pyw")
     whatsapp_killed = False if keep_dashboard else _kill_pid(WHATSAPP_PID_FILE, "server.js")
-    if main_killed or phone_killed or live_killed or pet_killed or whatsapp_killed:
+    if launcher_killed or main_killed or phone_killed or live_killed or pet_killed or whatsapp_killed:
+        try:
+            from modules.core.background_log import log_background_event
+            log_background_event(
+                "stop_jarvis",
+                "services_stopped",
+                ok=True,
+                detail=f"main={main_killed} phone={phone_killed} launcher={launcher_killed}",
+            )
+        except Exception:
+            pass
         if keep_dashboard:
             notify("Jarvis Assistant Paused", "Voice assistant and background processes stopped; dashboard remains active.")
             print("Jarvis voice assistant stopped (dashboard kept alive).")
