@@ -28,6 +28,7 @@ from config import (
 from context_store import recent_context
 from conversation_history import combine_contexts, recent_dialogue_context, redact_sensitive_text
 from model_activity import set_active_model
+from modules.core.background_log import log_background_event
 
 MAX_TOOL_STEPS = max(1, min(int(os.getenv("JARVIS_TASK_MAX_STEPS", "8")), 16))
 MAX_ROUTE_ATTEMPTS_PER_PROVIDER = 6
@@ -371,11 +372,15 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
     existing_app_window = _requests_existing_app_window(value)
     app_action_verbs = (
         "open", "launch", "start", "close", "quit", "exit", "terminate", "kill",
-        "افتح", "فتح", "شغل", "شغّل", "اغلق", "أغلق", "اقفل", "أقفل", "سكر", "سد",
+        "افتح", "تفتح", "فتح", "شغل", "شغّل", "تشغل", "تشغّل",
+        "اغلق", "أغلق", "تغلق", "غلق", "اقفل", "أقفل", "تقفل", "قفل",
+        "سكر", "تسكر", "سد", "تسد", "طفي", "تطفي",
     )
     desktop_app_names = (
         "edge", "microsoft edge", "discord", "roblox", "valorant", "notepad", "calculator",
-        "chrome", "brave", "firefox", "spotify", "steam", "whatsapp",
+        "chrome", "brave", "firefox", "spotify", "steam", "whatsapp", "capcut", "obs", "vscode",
+        "ديسكورد", "واتساب", "كروم", "بريف", "ايدج", "إيدج", "سبوتيفاي", "ستيم", "فالورانت",
+        "روبلوكس", "نوتباد", "المفكرة", "الحاسبة", "تطبيق", "برنامج", "لعبة", "app", "program", "game",
     )
     desktop_app_action = any(term in value for term in app_action_verbs) and any(
         term in value for term in desktop_app_names
@@ -387,8 +392,12 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
         groups.append({"get_weather"})
     if any(term in value for term in ("remind", "reminder", "timer", "alarm", "تذكير", "مؤقت", "منبه")):
         groups.append({"local_timer_reminder", "schedule_voice_reminder", "list_voice_reminders", "cancel_voice_reminder"})
-    if any(term in value for term in ("system status", "system health", "حالة النظام", "حالة الجهاز")):
-        groups.append({"get_system_status"})
+    if any(term in value for term in (
+        "system status", "system health", "running apps", "open apps", "open windows", "running programs",
+        "حالة النظام", "حالة الجهاز", "التطبيقات الشغالة", "التطبيقات المفتوحة", "البرامج الشغالة",
+        "البرامج المفتوحة", "شغال في الحاسوب", "مفتوح في الحاسوب", "النوافذ المفتوحة",
+    )):
+        groups.append({"get_system_status", "find_open_desktop_windows", "get_active_window"})
     if any(word in value for word in (
         "youtube", "video", "film", "skip ad", "advert", "browser", "chrome", "firefox",
         "web", "website", "webpage", "site", "article", "news", "leak", "leaks", "url", "link", "http", "online", "clip", "clips",
@@ -1004,6 +1013,37 @@ def _run_gemini(
     return _step_limit_result(step_results, executed, successful_mutation)
 
 
+_TEXT_TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*(?:</tool_call>|$)", re.DOTALL | re.IGNORECASE)
+
+
+def _extract_text_tool_calls(text: str) -> tuple[list[tuple[str, dict[str, Any]]], bool]:
+    """Detect and parse raw `<tool_call>` or bare JSON tool-call payloads emitted as plain text."""
+    stripped = str(text or "").strip()
+    if not stripped:
+        return [], False
+    extracted: list[tuple[str, dict[str, Any]]] = []
+    has_tag = "<tool_call>" in stripped.lower()
+    for match in _TEXT_TOOL_CALL_TAG_RE.finditer(stripped):
+        try:
+            obj = json.loads(match.group(1))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("name"), str) and obj["name"].strip():
+            args = obj.get("arguments")
+            extracted.append((obj["name"].strip(), args if isinstance(args, dict) else {}))
+    if extracted or has_tag:
+        return extracted, True
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            return [], False
+        if isinstance(obj, dict) and isinstance(obj.get("name"), str) and "arguments" in obj:
+            args = obj.get("arguments")
+            return [(obj["name"].strip(), args if isinstance(args, dict) else {})], True
+    return [], False
+
+
 def _run_openai_compatible(
     route: Route,
     task: str,
@@ -1147,6 +1187,41 @@ def _run_openai_compatible(
             if isinstance(answer, list):
                 answer = "".join(str(part.get("text", "")) for part in answer if isinstance(part, dict))
             answer = str(answer).strip()
+            recovered_calls, looks_raw_tool_call = _extract_text_tool_calls(answer)
+            if looks_raw_tool_call:
+                executable = [
+                    {
+                        "id": f"recovered_{step}_{idx}",
+                        "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+                    }
+                    for idx, (name, args) in enumerate(recovered_calls)
+                    if name in allowed
+                ]
+                if executable:
+                    log_background_event(
+                        "task_orchestrator",
+                        "text_tool_call_recovered",
+                        ok=True,
+                        detail=f"Recovered {len(executable)} text tool call(s) from {route.provider}/{route.model}",
+                        data={"tools": [c["function"]["name"] for c in executable]},
+                    )
+                    calls = executable
+                    message = {"role": "assistant", "content": "", "tool_calls": calls}
+                else:
+                    log_background_event(
+                        "task_orchestrator",
+                        "raw_tool_call_blocked",
+                        ok=False,
+                        detail=f"Blocked raw text tool_call leak from {route.provider}/{route.model}",
+                        data={"extracted": [name for name, _ in recovered_calls]},
+                    )
+                    return {
+                        "ok": False,
+                        "raw_tool_call_blocked": True,
+                        "error": "حاول النموذج استدعاء أداة بصيغة نصية غير صالحة ومنعتُ عرضها. أعد صياغة الطلب أو جرّب مرة أخرى.",
+                    }
+        if not calls:
             if (
                 not nudged_visible_open
                 and step < MAX_TOOL_STEPS
@@ -1537,7 +1612,14 @@ def run_task(
             if provider_failures:
                 notice = "تعذّر المسار الأساسي: " + "; ".join(provider_failures) + f" واكتملت المهمة عبر {route.provider}/{route.model}."
                 result["routing_notice"] = notice
-                result["message"] = f"{notice}\n{result.get('message', '')}".strip()
+                # Keep failover diagnostics in metadata and background logs instead of polluting the user's chat reply.
+                log_background_event(
+                    "task_orchestrator",
+                    "route_failover",
+                    ok=True,
+                    detail=notice,
+                    data={"provider": route.provider, "model": route.model, "failures": provider_failures[:4]},
+                )
             set_active_model(route.provider, route.model, "task planner", state)
             return result
         except Exception as exc:

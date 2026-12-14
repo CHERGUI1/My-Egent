@@ -229,6 +229,16 @@ def list_turns(limit: int = 100, before_id: int | None = None) -> dict[str, Any]
     return {"ok": True, "has_more": has_more, "turns": [dict(row) for row in reversed(rows)]}
 
 
+def _is_raw_tool_call_blob(text: str) -> bool:
+    """Skip leaked `<tool_call>` or raw JSON tool-call blobs so history never trains future turns to repeat them."""
+    stripped = str(text or "").strip()
+    if not stripped:
+        return False
+    if "<tool_call>" in stripped.lower():
+        return True
+    return stripped.startswith("{") and stripped.endswith("}") and '"name"' in stripped and '"arguments"' in stripped
+
+
 def recent_context_messages(limit: int = 12) -> list[dict[str, str]]:
     with _LOCK, _connect() as conn:
         rows = conn.execute(
@@ -239,7 +249,7 @@ def recent_context_messages(limit: int = 12) -> list[dict[str, str]]:
     for row in reversed(rows):
         if row["user_text"]:
             messages.append({"role": "user", "text": str(row["user_text"])[:2_000]})
-        if row["assistant_text"]:
+        if row["assistant_text"] and not _is_raw_tool_call_blob(row["assistant_text"]):
             messages.append({"role": "assistant", "text": str(row["assistant_text"])[:2_000]})
         if row["tool_summaries"]:
             messages.append({"role": "assistant", "text": "Tool outcomes: " + str(row["tool_summaries"])})
@@ -262,7 +272,7 @@ def recent_dialogue_context(limit: int = 10, max_chars: int = 12_000) -> str:
         pieces = []
         if row["user_text"]:
             pieces.append("User: " + str(row["user_text"]))
-        if row["assistant_text"]:
+        if row["assistant_text"] and not _is_raw_tool_call_blob(row["assistant_text"]):
             pieces.append("JARVIS: " + str(row["assistant_text"]))
         if row["tool_summaries"]:
             pieces.append("Tool outcomes: " + str(row["tool_summaries"]))
