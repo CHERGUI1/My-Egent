@@ -258,7 +258,22 @@ def _step_limit_result(
     return {"ok": False, "error": f"The task reached its {MAX_TOOL_STEPS}-step safety limit.", "steps": executed}
 
 
+_CLARIFICATION_FALSE_CLAIM_RE = re.compile(
+    r"(?i)\b(?:done|completed|finished|opened|closed|created|written|sent|deleted|moved|copied)\b"
+    r"|(?:تمّ|تم التنفيذ|تم فتح|تم إغلاق|تم إنشاء|تم إرسال|تم حذف|تم تعديل)"
+)
+
+
+def _is_clarifying_question(answer: str) -> bool:
+    text = str(answer or "").strip()
+    if not text or ("?" not in text and "؟" not in text):
+        return False
+    return not bool(_CLARIFICATION_FALSE_CLAIM_RE.search(text))
+
+
 def _no_tool_result(task: str, answer: str) -> dict[str, Any]:
+    if _is_clarifying_question(answer):
+        return {"ok": True, "needs_clarification": True, "message": answer, "steps": 0}
     if _task_requests_change(task):
         return _completion_result(task, answer, [], 0, False)
     if answer:
@@ -762,6 +777,147 @@ def _openrouter_tools(
     ]
 
 
+TOOL_CATEGORIES: dict[str, set[str]] = {
+    "apps_windows": {
+        "launch_application", "close_application", "find_open_desktop_windows", "activate_open_desktop_window",
+        "get_active_window", "inspect_desktop_controls", "activate_desktop_control", "universal_input",
+        "list_available_apps", "search_installed_apps", "launch_discovered_app",
+        "steam_control", "search_steam_games", "launch_steam_game",
+    },
+    "files": {
+        "list_files", "search_files", "read_text_file", "open_file",
+        "manage_file", "manage_file_batch", "read_pdf_document", "prepare_attachment", "save_research_report",
+    },
+    "web_browser": {
+        "search_web", "fetch_web_page", "open_url", "browser_control", "check_product_price",
+    },
+    "system_info": {
+        "get_current_time", "get_weather", "get_system_status", "get_system_specs",
+        "adjust_system_volume", "mute_system_volume", "media_control",
+        "run_allowed_command", "run_background_command", "get_background_command_status", "execute_autonomous_task",
+    },
+    "screen": {
+        "take_screenshot", "analyze_screen", "inspect_screen_selection_or_cursor",
+    },
+    "discord": {
+        "send_discord_message", "check_discord_messages", "get_discord_status", "list_discord_channels",
+        "get_discord_server_overview", "list_discord_voice_channels", "search_discord_messages", "discord_control",
+        "speak_discord_voice_channel", "start_discord_live_voice", "stop_discord_live_voice",
+        "manage_discord_message", "create_discord_poll", "create_discord_channel", "edit_discord_channel",
+        "create_discord_thread", "create_discord_category", "configure_discord_server",
+        "delete_discord_channel", "delete_discord_message", "create_discord_role", "assign_discord_role",
+    },
+    "whatsapp": {
+        "check_whatsapp_notifications", "read_whatsapp_chat", "send_whatsapp_message", "open_whatsapp_chat",
+        "play_whatsapp_voice_note", "transcribe_whatsapp_voice_note", "stop_whatsapp_voice_note",
+        "delete_whatsapp_voice_note", "send_whatsapp_voice_note", "manage_whatsapp_vip",
+        "get_whatsapp_group_digest", "manage_whatsapp_watched_groups", "inspect_whatsapp_study_image",
+        "save_contact", "list_contacts",
+    },
+    "telegram": {"send_telegram_message"},
+    "phone_android": {
+        "open_phone_app", "phone_read_screen", "translate_phone_screen", "phone_tap", "phone_type", "phone_scroll",
+        "set_android_alarm", "control_phone", "get_phone_status", "send_phone_notification",
+        "send_phone_chat_message", "send_phone_chat_attachment", "set_phone_timer",
+        "call_user", "schedule_phone_call", "check_phone_inbox",
+    },
+    "memory_reminders": {
+        "search_conversation_history", "local_timer_reminder", "acknowledge_reminder",
+        "save_commitment", "update_commitment", "get_companion_briefing",
+        "schedule_voice_reminder", "list_voice_reminders", "cancel_voice_reminder",
+        "save_routine", "list_routines", "run_routine", "delete_routine",
+        "track_interest", "list_interests", "check_interest_radar", "untrack_interest",
+    },
+    "code_video": {
+        "inspect_project_structure", "read_project_file", "search_project_code",
+        "diagnose_project", "prepare_project_change", "apply_code_edit", "deep_reasoning",
+        "generate_video_script", "list_saved_scripts",
+        "render_neon_video", "render_neon_preview", "render_athar_video",
+    },
+}
+
+_LOAD_TOOLS_DECLARATION: dict[str, Any] = {
+    "name": "load_tools",
+    "description": (
+        "Load schemas for additional JARVIS tool categories on demand when the user's request needs a tool "
+        "not yet in Allowed tools (works for any language/dialect). Pass 1-2 matching categories, then call the loaded tool."
+    ),
+    "parameters": {
+        "type": "OBJECT",
+        "properties": {
+            "categories": {
+                "type": "ARRAY",
+                "items": {"type": "STRING", "enum": sorted(TOOL_CATEGORIES)},
+                "description": "Tool categories to load (e.g. ['apps_windows'], ['files'], ['system_info']).",
+            }
+        },
+        "required": ["categories"],
+    },
+}
+
+
+def _resolve_dynamic_tools(
+    categories: Any,
+    *,
+    active_declarations: list[dict[str, Any]],
+    active_allowed: set[str],
+    block_private: bool = False,
+) -> dict[str, Any]:
+    """Add real tool declarations for requested categories into the active planner loop."""
+    from modules.core.routing_manager import _PRIVATE_TOOLS
+    from tools import TOOL_DECLARATIONS
+
+    if isinstance(categories, str):
+        requested = [categories.strip()]
+    elif isinstance(categories, list):
+        requested = [str(item).strip() for item in categories if str(item).strip()]
+    else:
+        requested = []
+
+    valid_cats = [cat for cat in requested if cat in TOOL_CATEGORIES]
+    if not valid_cats:
+        return {
+            "ok": False,
+            "error": f"Unknown tool categories. Choose from: {', '.join(sorted(TOOL_CATEGORIES))}.",
+        }
+
+    wanted_names: set[str] = set()
+    for cat in valid_cats:
+        wanted_names.update(TOOL_CATEGORIES[cat])
+    wanted_names -= {"delegate_task", "confirm_action"}
+    if block_private:
+        wanted_names -= set(_PRIVATE_TOOLS)
+
+    existing_names = {str(item.get("name", "")) for item in active_declarations}
+    loaded_now: list[str] = []
+    for group in TOOL_DECLARATIONS:
+        for decl in group.get("function_declarations", []):
+            tname = str(decl.get("name", ""))
+            if tname in wanted_names:
+                active_allowed.add(tname)
+                if tname not in existing_names:
+                    # Keep load_tools at the end so pre-selected tools preserve index 0.
+                    insert_at = max(0, len(active_declarations) - 1) if active_declarations and active_declarations[-1].get("name") == "load_tools" else len(active_declarations)
+                    active_declarations.insert(insert_at, decl)
+                    existing_names.add(tname)
+                    loaded_now.append(tname)
+
+    log_background_event(
+        "task_orchestrator",
+        "tools_loaded_dynamically",
+        ok=True,
+        detail=f"categories={valid_cats} loaded={len(loaded_now)}",
+        data={"categories": valid_cats, "loaded_tools": loaded_now[:20], "block_private": block_private},
+    )
+    return {
+        "ok": True,
+        "categories": valid_cats,
+        "loaded_tools": loaded_now,
+        "allowed_tools": sorted(active_allowed),
+        "message": f"Loaded tools for {', '.join(valid_cats)}. Now call the appropriate tool for the user's request.",
+    }
+
+
 def _system_prompt(task: str, context: str, allowed: set[str]) -> str:
     names = ", ".join(sorted(allowed))
     return f"""You are JARVIS Task Planner, a careful, bilingual executor for one user request.
@@ -793,6 +949,7 @@ RULES:
 - Do not retry the same failed mutation. If a mutation tool returns an error, report it clearly.
 - Do not use a different tool or alter a target to bypass a failed permission check.
 - When an app, contact, or folder lookup returns `needs_disambiguation=True` (for example, speech heard 'dust' and the closest app on this PC is 'Rust'), do NOT execute blindly: ask the user one short question to confirm if they meant the suggested target. Once confirmed, call `learn_correction` to save the mapping permanently and execute the confirmed target.
+- On-Demand Tool Loading & Honest Clarification: If you need a tool not yet listed in Allowed tools, call `load_tools(categories=[...])` first (categories: apps_windows, files, web_browser, system_info, screen, discord, whatsapp, telegram, phone_android, memory_reminders, code_video). If the user's request is unclear, ambiguous, or garbled (e.g. from dialect or voice transcription), do NOT guess blindly and do NOT emit raw errors — ask ONE brief, concrete clarifying question in the user's language (for example: "لم أفهم قصدك بالضبط — هل تقصد X أم Y؟").
 - Keep the plan bounded to this task; at most {MAX_TOOL_STEPS} tool steps. Report verified results and unresolved limitations only.
 - If the task result contains `routing_notice`, tell the user plainly which primary provider/model failed or was unavailable and which provider completed the task. Never omit this notice.
 - For an OpenRouter approval request, tell the user that nothing has been sent and that the panel is waiting for the Approve button. Do not read the full payload aloud; it is displayed in the approval card.
@@ -829,9 +986,13 @@ def _run_gemini(
     client = genai.Client(api_key=route.key)
     if route_state is not None:
         route_state[:] = [route]
-    tool_spec = [{"function_declarations": declarations}]
+    active_declarations = list(declarations)
+    active_allowed = set(allowed)
+    if not any(d.get("name") == "load_tools" for d in active_declarations):
+        active_declarations.append(_LOAD_TOOLS_DECLARATION)
+    tool_spec = [{"function_declarations": active_declarations}]
     config = types.GenerateContentConfig(
-        system_instruction=_system_prompt(task, context, allowed),
+        system_instruction=_system_prompt(task, context, active_allowed),
         tools=tool_spec,
         max_output_tokens=1_400,
         http_options=types.HttpOptions(timeout=15_000),
@@ -964,6 +1125,22 @@ def _run_gemini(
         for call in calls:
             name = str(call.name or "")
             arguments = dict(call.args or {})
+            if name == "load_tools":
+                loaded_res = _resolve_dynamic_tools(
+                    arguments.get("categories"),
+                    active_declarations=active_declarations,
+                    active_allowed=active_allowed,
+                    block_private=False,
+                )
+                tool_spec = [{"function_declarations": active_declarations}]
+                config = types.GenerateContentConfig(
+                    system_instruction=_system_prompt(task, context, active_allowed),
+                    tools=tool_spec,
+                    max_output_tokens=1_400,
+                    http_options=types.HttpOptions(timeout=15_000),
+                )
+                function_responses.append(types.Part.from_function_response(name=name, response=loaded_res))
+                continue
             if name in DESKTOP_ACTION_TOOLS and not desktop_window_inspected:
                 rejection = {"ok": False, "error": "Inspect the target Windows app window first (with get_active_window, find_open_desktop_windows, or inspect_desktop_controls) before sending UI or keyboard actions."}
                 executed += 1
@@ -973,7 +1150,7 @@ def _run_gemini(
             if pending_desktop_verification and name not in DESKTOP_OBSERVATION_TOOLS and name not in DESKTOP_ACTION_TOOLS:
                 return {"ok": False, "partial": True, "verification_required": True, "steps": executed, "error": f"JARVIS paused before another desktop action because the previous {pending_desktop_verification.replace('_', ' ')} input has not been checked on screen."}
             _progress(f"{route.provider} / {route.model}: executing {name.replace('_', ' ')}")
-            last_result = _execute_local_tool(name, arguments, allowed, task)
+            last_result = _execute_local_tool(name, arguments, active_allowed, task)
             executed += 1
             if not _is_read_only_tool(name):
                 has_mutated_state = True
@@ -1059,12 +1236,17 @@ def _run_openai_compatible(
     timeout_s: float,
     on_provider_call: Any = None,
 ) -> dict[str, Any]:
+    active_declarations = list(declarations)
+    active_allowed = set(allowed)
+    dynamic_loading_enabled = bool(allow_all_selected_tools)
+    if dynamic_loading_enabled and not any(d.get("name") == "load_tools" for d in active_declarations):
+        active_declarations.append(_LOAD_TOOLS_DECLARATION)
     tools = _openrouter_tools(
-        declarations,
+        active_declarations,
         allow_emergency_tools=allow_emergency_tools,
         allow_all_selected_tools=allow_all_selected_tools,
     )
-    messages: list[dict[str, Any]] = _provider_messages(task, context, allowed)
+    messages: list[dict[str, Any]] = _provider_messages(task, context, active_allowed)
     executed = 0
     has_mutated_state = False
     completed_discord_batch = False
@@ -1196,7 +1378,7 @@ def _run_openai_compatible(
                         "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
                     }
                     for idx, (name, args) in enumerate(recovered_calls)
-                    if name in allowed
+                    if name in active_allowed or (dynamic_loading_enabled and name == "load_tools")
                 ]
                 if executable:
                     log_background_event(
@@ -1270,6 +1452,24 @@ def _run_openai_compatible(
                 arguments = {}
             if not isinstance(arguments, dict):
                 arguments = {}
+            if dynamic_loading_enabled and name == "load_tools":
+                loaded_res = _resolve_dynamic_tools(
+                    arguments.get("categories"),
+                    active_declarations=active_declarations,
+                    active_allowed=active_allowed,
+                    block_private=(provider_name == "Groq"),
+                )
+                tools = _openrouter_tools(
+                    active_declarations,
+                    allow_emergency_tools=allow_emergency_tools,
+                    allow_all_selected_tools=allow_all_selected_tools,
+                )
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": str(call.get("id") or ""),
+                    "content": json.dumps(loaded_res, ensure_ascii=False),
+                })
+                continue
             if name in DESKTOP_ACTION_TOOLS and not desktop_window_inspected:
                 rejection = {"ok": False, "error": "Inspect the target Windows app window first (with get_active_window, find_open_desktop_windows, or inspect_desktop_controls) before sending UI or keyboard actions."}
                 executed += 1
@@ -1279,7 +1479,7 @@ def _run_openai_compatible(
             if pending_desktop_verification and name not in DESKTOP_OBSERVATION_TOOLS and name not in DESKTOP_ACTION_TOOLS:
                 return {"ok": False, "partial": True, "verification_required": True, "steps": executed, "error": f"JARVIS paused before another desktop action because the previous {pending_desktop_verification.replace('_', ' ')} input has not been checked on screen."}
             _progress(f"{route.provider} / {route.model}: executing {name.replace('_', ' ')}")
-            last_result = _execute_local_tool(name, arguments, allowed, task)
+            last_result = _execute_local_tool(name, arguments, active_allowed, task)
             executed += 1
             if not _is_read_only_tool(name):
                 has_mutated_state = True
