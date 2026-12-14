@@ -888,7 +888,7 @@ def run_learning_scheduler_tick(
     morning_hour = int(os.getenv("JARVIS_LEARN_MORNING_HOUR", "10") or "10")
     if local_dt.hour >= morning_hour and le.get_meta("last_daily_lesson_date", work_dir=work_dir) != today_key:
         le.set_meta("last_daily_lesson_date", today_key, work_dir=work_dir)
-        lesson = le.generate_new_lesson("", generate=learn_generate_fn, work_dir=work_dir)
+        lesson = le.generate_new_lesson("", generate=learn_generate_fn, now=ts, work_dir=work_dir)
         if lesson.get("ok"):
             sent = send_lesson_card_to_telegram(lesson, chat_id, token=token, allowed_chat_ids=allowed_chat_ids, client=client, work_dir=work_dir)
             log_background_event("learning", "daily_lesson_sent", ok=bool(sent.get("ok")), detail=f"card#{lesson['card_id']}", work_dir=work_dir)

@@ -589,6 +589,7 @@ def generate_new_lesson(
     source_path: str = "",
     generate: TextGenerator | None = None,
     quiz_delay_hours: float | None = None,
+    now: float | None = None,
     work_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Generate and persist ONE deep, concrete micro-lesson (never generic fluff)."""
@@ -638,6 +639,7 @@ def generate_new_lesson(
         source_ref=source_label,
         quiz_delay_hours=quiz_delay_hours,
         state="taught",
+        now=now,
         work_dir=work_dir,
     )
     if not saved.get("ok"):
