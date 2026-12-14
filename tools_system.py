@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import datetime as dt
+import json
 import os
 import platform
 import re
@@ -14,6 +15,7 @@ from typing import Any
 
 import psutil
 from config import BROWSER_PATH
+from modules.core.background_log import log_background_event
 
 # Windows Virtual Key Codes
 VK_VOLUME_MUTE = 0xAD
@@ -28,6 +30,8 @@ MAX_RESULTS = 15
 APPLICATION_INDEX_TTL_SECONDS = 300
 _application_index: dict[str, Path] = {}
 _application_index_built_at = 0.0
+_start_apps_index: dict[str, str] = {}
+_start_apps_built_at = 0.0
 
 RIOT_CLIENT = r"C:\Riot Games\Riot Client\RiotClientServices.exe"
 VALORANT_PROTOCOL = "riotclient://launch-product/valorant?launch-patchline=live"
@@ -192,9 +196,127 @@ def _start_menu_roots() -> list[Path]:
     ]
     unique: list[Path] = []
     for root in roots:
-        if root.is_dir() and root.resolve() not in unique:
-            unique.append(root.resolve())
+        try:
+            if root.is_dir():
+                resolved = root.resolve()
+                if resolved not in unique:
+                    unique.append(resolved)
+        except OSError:
+            continue
     return unique
+
+
+_SKIP_USER_EXE_TOKENS = ("unins", "update", "updater", "setup", "install", "crash", "helper", "daemon", "service")
+
+
+def _scan_user_exe_candidates() -> dict[str, Path]:
+    """Discover per-user desktop executables that do not always create Start Menu shortcuts."""
+    discovered: dict[str, Path] = {}
+    app_data = os.getenv("APPDATA", "")
+    local_app_data = os.getenv("LOCALAPPDATA", "")
+    direct_candidates = [
+        Path(app_data) / "Telegram Desktop" / "Telegram.exe" if app_data else None,
+        Path(local_app_data) / "Telegram Desktop" / "Telegram.exe" if local_app_data else None,
+    ]
+    for candidate in direct_candidates:
+        if candidate is None:
+            continue
+        try:
+            if candidate.is_file():
+                discovered.setdefault(candidate.stem.strip().casefold(), candidate.resolve())
+        except OSError:
+            continue
+
+    if local_app_data:
+        programs_dir = Path(local_app_data) / "Programs"
+        try:
+            if programs_dir.is_dir():
+                for child in programs_dir.iterdir():
+                    try:
+                        if not child.is_dir():
+                            continue
+                        for exe in child.glob("*.exe"):
+                            stem_low = exe.stem.strip().casefold()
+                            if not stem_low or any(tok in stem_low for tok in _SKIP_USER_EXE_TOKENS):
+                                continue
+                            if exe.is_file():
+                                discovered.setdefault(stem_low, exe.resolve())
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+    return discovered
+
+
+def _discover_start_apps() -> dict[str, str]:
+    """Query Windows Get-StartApps (Store/UWP + registered Start apps) with TTL caching."""
+    global _start_apps_index, _start_apps_built_at
+    if os.name != "nt":
+        return {}
+    if _start_apps_built_at > 0.0 and (time.monotonic() - _start_apps_built_at) < APPLICATION_INDEX_TTL_SECONDS:
+        return _start_apps_index
+
+    indexed: dict[str, str] = {}
+    try:
+        completed = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-StartApps | ConvertTo-Json -Compress",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=6,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        raw = (completed.stdout or "").strip()
+        if completed.returncode == 0 and raw:
+            parsed = json.loads(raw)
+            items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("Name") or "").strip()
+                app_id = str(item.get("AppID") or "").strip()
+                if name and app_id:
+                    indexed.setdefault(name.casefold(), app_id)
+            log_background_event(
+                "tools_system",
+                "start_apps_indexed",
+                ok=True,
+                detail=f"count={len(indexed)}",
+                data={"count": len(indexed)},
+            )
+    except Exception as exc:
+        log_background_event(
+            "tools_system",
+            "start_apps_index_failed",
+            ok=False,
+            detail=f"{type(exc).__name__}: {str(exc)[:180]}",
+        )
+        return dict(_start_apps_index)
+
+    _start_apps_index = indexed
+    _start_apps_built_at = time.monotonic()
+    return indexed
+
+
+def _packaged_applications(shortcuts: dict[str, Path] | None = None) -> dict[str, str]:
+    """Merge discovered Windows StartApps with built-in packaged fallbacks.
+
+    Shortcuts take precedence over generic StartApps entries when the exact same
+    name already exists in the shortcut index.
+    """
+    merged: dict[str, str] = dict(PACKAGED_APPLICATIONS)
+    shortcut_keys = {k.casefold() for k in (shortcuts or {})}
+    for name, app_id in _discover_start_apps().items():
+        if name in shortcut_keys and "!" not in app_id:
+            continue
+        merged.setdefault(name, app_id)
+    return merged
 
 
 def _build_application_index() -> dict[str, Path]:
@@ -213,6 +335,8 @@ def _build_application_index() -> dict[str, Path]:
                 if path.suffix.lower() in {".lnk", ".url", ".appref-ms"}:
                     name = path.stem.strip()
                     indexed.setdefault(name.casefold(), path)
+    for exe_name, exe_path in _scan_user_exe_candidates().items():
+        indexed.setdefault(exe_name, exe_path)
     _application_index = indexed
     _application_index_built_at = time.monotonic()
     return indexed
@@ -222,32 +346,43 @@ def search_installed_apps(query: str) -> dict[str, Any]:
     search = query.strip().casefold()
     if not search:
         return {"ok": False, "error": "Provide an application name."}
+    shortcuts = _build_application_index()
+    packaged = _packaged_applications(shortcuts)
     matches = [
         {"name": path.stem, "source": str(path)}
-        for name, path in _build_application_index().items()
+        for name, path in shortcuts.items()
         if search in name
     ]
-    for app in {*APPLICATIONS, *PACKAGED_APPLICATIONS}:
+    for app in {*APPLICATIONS, *packaged}:
         if search in app and not any(m["name"].casefold() == app for m in matches):
-            matches.append({"name": app.title(), "source": "Approved Desktop Application"})
+            source = "Windows Store / Start App" if app in packaged else "Approved Desktop Application"
+            matches.append({"name": app.title(), "source": source})
     matches = matches[:MAX_RESULTS]
     return {"ok": True, "matches": matches, "truncated": len(matches) >= MAX_RESULTS}
 
 
 def refresh_shortcut_index() -> dict[str, Any]:
-    global _application_index_built_at
+    global _application_index_built_at, _start_apps_built_at
     _application_index_built_at = 0.0
+    _start_apps_built_at = 0.0
     indexed = _build_application_index()
-    return {"ok": True, "shortcuts_indexed": len(indexed), "locations": [str(path) for path in _start_menu_roots()]}
+    start_apps = _discover_start_apps()
+    return {
+        "ok": True,
+        "shortcuts_indexed": len(indexed),
+        "start_apps_indexed": len(start_apps),
+        "locations": [str(path) for path in _start_menu_roots()],
+    }
 
 
 def launch_discovered_app(app_name: str) -> dict[str, Any]:
     clean_name = app_name.strip().casefold()
     if clean_name in {"chrome", "google chrome", "brave", "brave browser", "browser", "web browser"}:
         return launch_application(clean_name)
-    if clean_name in {*APPLICATIONS, *PACKAGED_APPLICATIONS}:
-        return launch_application(clean_name)
     indexed = _build_application_index()
+    packaged = _packaged_applications(indexed)
+    if clean_name in {*APPLICATIONS, *packaged}:
+        return launch_application(clean_name)
     shortcut = indexed.get(clean_name)
     if shortcut is None:
         return {"ok": False, "error": "Application was not found. Search installed apps first and use an exact returned name."}
@@ -317,10 +452,11 @@ def launch_steam_game(game_name: str) -> dict[str, Any]:
 def get_installed_apps_summary(limit: int = 35) -> str:
     from modules.desktop.app_resolver import installed_apps_context_summary
 
+    shortcuts = _build_application_index()
     return installed_apps_context_summary(
-        _build_application_index(),
+        shortcuts,
         _steam_games(),
-        {*APPLICATIONS, *PACKAGED_APPLICATIONS},
+        {*APPLICATIONS, *_packaged_applications(shortcuts)},
         limit=limit,
     )
 
@@ -360,11 +496,12 @@ def launch_application(app_name: str) -> dict[str, Any]:
         except Exception as exc:
             return {"ok": False, "error": f"Could not open the persistent JARVIS browser: {type(exc).__name__}: {exc}"}
 
+    shortcuts = _build_application_index()
     resolved = resolve_installed_app_to_launch(
         app_name,
-        shortcuts=_build_application_index(),
+        shortcuts=shortcuts,
         steam_games=_steam_games(),
-        packaged_apps=PACKAGED_APPLICATIONS,
+        packaged_apps=_packaged_applications(shortcuts),
         core_apps=APPLICATIONS,
     )
     if not resolved.get("ok"):
@@ -391,9 +528,10 @@ def launch_application(app_name: str) -> dict[str, Any]:
 
 
 def list_available_apps() -> dict[str, Any]:
+    shortcuts = _build_application_index()
     return {
         "ok": True,
-        "applications": sorted({*APPLICATIONS, *PACKAGED_APPLICATIONS, *_steam_games().keys()}),
+        "applications": sorted({*APPLICATIONS, *_packaged_applications(shortcuts), *_steam_games().keys()}),
     }
 
 

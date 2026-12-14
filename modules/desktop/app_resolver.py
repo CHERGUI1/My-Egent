@@ -91,11 +91,14 @@ def score_query_against_label(query: str, label: str) -> float:
     if q_tokens and l_tokens and q_tokens[0] == l_tokens[0] and len(q_tokens[0]) >= 4:
         return 0.90
 
-    # Consonant skeleton match for Arabic transliterations (e.g. "راست" -> "rast" -> "rst" == "rust" -> "rst")
+    # Consonant skeleton match for Arabic transliterations (e.g. "راست" -> "rst" == "rust"; "تيليجرام" j/g loanword -> "tlgrm")
     has_arabic = any("\u0600" <= ch <= "\u06ff" for ch in q_clean)
     q_skel = _consonant_skeleton(q_lat)
     l_skel = _consonant_skeleton(l_lat)
-    if has_arabic and len(q_skel) >= 3 and q_skel == l_skel:
+    if has_arabic and (
+        (len(q_skel) >= 3 and q_skel == l_skel)
+        or (len(q_skel) >= 4 and q_skel.replace("j", "g") == l_skel.replace("j", "g"))
+    ):
         return 0.92
 
     # Character & phonetic fuzzy ratio (e.g. "dust" vs "rust" -> 0.75; "rio game" vs "riot games" -> 0.86 -> disambiguate first!)
