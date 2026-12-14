@@ -74,3 +74,46 @@ def test_matcher_respects_max_3_rules_and_keeps_alias_compatibility(monkeypatch,
     # Rule via unified learn_correction works too
     rule = store.learn_correction("schedule", when_trigger="دعوة سبت مسائية", do_action="اعتذر لأني مرتبط")
     assert rule["ok"] is True and rule["scope"] == "schedule"
+
+
+def test_rules_wire_into_tools_orchestrator_and_telegram_commands(monkeypatch, tmp_path):
+    import tools
+    from modules.core import telegram_service as tg
+
+    monkeypatch.setenv("JARVIS_WORK_DIR", str(tmp_path))
+
+    saved = tools.execute_tool(
+        "learn_correction",
+        {
+            "action": "save_rule",
+            "domain": "discord",
+            "when_trigger": "تيكت استفسار عن الباقات والأسعار",
+            "do_action": "أرسل جدول الباقات المختصر فقط",
+            "verify_check": "تأكد من عدم ذكر أسعار قديمة",
+        },
+    )
+    assert saved["ok"] is True
+    rid = saved["rule_id"]
+
+    # Telegram /rules lists it without running orchestrator
+    sent = []
+    r_list = tg.process_update(
+        {"update_id": 90, "message": {"chat": {"id": 8660453656}, "text": "/rules"}},
+        token="123456789:AAH_abcdefghijklmnopqrstuvwxyz12345",
+        allowed_chat_ids={"8660453656"},
+        send_fn=lambda txt, cid, allow_pairing=False: sent.append(txt) or {"ok": True, "message_id": 1},
+        work_dir=tmp_path,
+    )
+    assert r_list["action"] == "slash_command"
+    assert f"#{rid}" in sent[-1] and "جدول الباقات" in sent[-1]
+
+    # Telegram /delrule deletes it
+    r_del = tg.process_update(
+        {"update_id": 91, "message": {"chat": {"id": 8660453656}, "text": f"/delrule {rid}"}},
+        token="123456789:AAH_abcdefghijklmnopqrstuvwxyz12345",
+        allowed_chat_ids={"8660453656"},
+        send_fn=lambda txt, cid, allow_pairing=False: sent.append(txt) or {"ok": True, "message_id": 2},
+        work_dir=tmp_path,
+    )
+    assert r_del["ok"] is True and r_del["action"] == "rule_deleted"
+    assert store.list_learned_rules() == []

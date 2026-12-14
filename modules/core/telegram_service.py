@@ -449,7 +449,7 @@ def _handle_slash_command(command: str, *, work_dir: Path | None = None) -> str 
             "  /review — مراجعة بطاقة مستحقة اليوم\n"
             "  /add المجال | المعلومة — إضافة بطاقة يدوياً\n"
             "  /cancel — إنهاء السؤال النشط\n"
-            "• أوامر النظام: /status — /logs"
+            "• القواعد والنظام: /rules — /delrule <رقم> — /status — /logs"
         )
     if cmd == "/status":
         try:
@@ -478,6 +478,17 @@ def _handle_slash_command(command: str, *, work_dir: Path | None = None) -> str 
     if cmd == "/topics":
         from modules.core import learning_engine as le
         return le.format_topics_summary(work_dir=work_dir)
+    if cmd == "/rules":
+        import context_store as store
+        rules = store.list_learned_rules(limit=20)
+        if not rules:
+            return "📋 لا توجد قواعد سلوكية محفوظة بعد.\nعلّمني بالصوت: «عند كذا افعل كذا» وسأؤكد معك قبل الحفظ."
+        lines = [f"📋 القواعد السلوكية المحفوظة ({len(rules)}):"]
+        for r in rules:
+            mark = "✓" if r.get("status") == "verified" else "•"
+            lines.append(f"{mark} #{r['id']} [{r['scope']}] متى: {r['when_trigger']} ← افعل: {r['do_action']} (مرات:{r['hits']})")
+        lines.append("\nلحذف قاعدة: /delrule <الرقم>")
+        return "\n".join(lines)
     return None
 
 
@@ -732,6 +743,14 @@ def process_update(
     if text.startswith("/"):
         cmd = text.strip().split()[0].casefold()
         arg = text.strip()[len(cmd):].strip()
+        if cmd == "/delrule":
+            import context_store as store
+            if not arg:
+                sent = sender("صيغة الحذف: /delrule <رقم القاعدة>", chat_id)
+                return {"ok": False, "action": "rule_delete_usage", "sent": sent}
+            res = store.delete_learned_rule(arg)
+            sent = sender(f"🗑️ {res['message']}" if res.get("ok") else f"❌ {res.get('error')}", chat_id)
+            return {"ok": bool(res.get("ok")), "action": "rule_deleted", "sent": sent}
         if cmd == "/cancel":
             from modules.core import learning_engine as le
             le.clear_active_session(chat_id, work_dir=work_dir)

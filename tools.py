@@ -2293,16 +2293,20 @@ TOOL_DECLARATIONS = [
             },
             {
                 "name": "learn_correction",
-                "description": "Permanently teach JARVIS a user correction, speech-mishearing mapping, personal nickname, or behavioral preference across any domain ('app', 'contact', 'folder', 'whatsapp_group', 'discord', 'behavior', 'general'). Call this immediately whenever the user confirms a disambiguation (e.g. heard 'dust' -> meant 'Rust') or corrects a mistake ('no, when I say X I mean Y') so JARVIS never repeats the mistake.",
+                "description": "Permanently teach JARVIS either (1) a phonetic/name alias ('dust' -> 'Rust'), OR (2) a scoped behavioral rule ('when' -> 'do' -> optional 'check'), OR list/delete saved rules. For behavioral rules (e.g. 'when X happens, do Y' or 'I am busy on Wednesday and Saturday'), ALWAYS confirm the exact one-line rule with the user first ('فهمتُ: عند X ← أفعل Y. أحفظها؟') before calling action='save_rule'.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
-                        "domain": {"type": "STRING", "description": "Category: 'app', 'contact', 'folder', 'whatsapp_group', 'discord', 'behavior', or 'general'."},
-                        "heard_or_alias": {"type": "STRING", "description": "The misheard word, shorthand, or trigger phrase (e.g. 'dust', 'فالو', 'مجلد الكلية')."},
-                        "canonical": {"type": "STRING", "description": "The true target name, path, or rule the user actually means (e.g. 'Rust', 'Valorant')."},
-                        "note": {"type": "STRING", "description": "Optional context note explaining the correction."}
+                        "action": {"type": "STRING", "enum": ["save_alias", "save_rule", "list_rules", "delete_rule"], "description": "Optional: defaults to save_rule if when_trigger+do_action are provided, otherwise save_alias."},
+                        "domain": {"type": "STRING", "description": "Scope: 'files', 'discord', 'whatsapp', 'apps', 'telegram', 'schedule', 'browser', 'general' (or legacy 'app', 'contact', 'folder')."},
+                        "heard_or_alias": {"type": "STRING", "description": "For save_alias: misheard word or alias (e.g. 'dust', 'فالو')."},
+                        "canonical": {"type": "STRING", "description": "For save_alias: true target name/path (e.g. 'Rust', 'Valorant')."},
+                        "note": {"type": "STRING", "description": "Optional context note for save_alias."},
+                        "when_trigger": {"type": "STRING", "description": "For save_rule: specific situation/condition when this rule applies (or rule ID/text for delete_rule)."},
+                        "do_action": {"type": "STRING", "description": "For save_rule: exact behavior JARVIS should perform."},
+                        "verify_check": {"type": "STRING", "description": "For save_rule: optional verification step to confirm before replying."}
                     },
-                    "required": ["domain", "heard_or_alias", "canonical"]
+                    "required": ["domain"]
                 }
             },
             {
@@ -4424,6 +4428,10 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             str(arguments.get("heard_or_alias") or ""),
             str(arguments.get("canonical") or ""),
             str(arguments.get("note") or ""),
+            when_trigger=str(arguments.get("when_trigger") or ""),
+            do_action=str(arguments.get("do_action") or ""),
+            verify_check=str(arguments.get("verify_check") or ""),
+            action=str(arguments.get("action") or ""),
         ),
         "recall_memory": lambda: recall_memory(str(arguments.get("query", ""))),
         "manage_learning": lambda: __import__("modules.core.learning_engine", fromlist=["manage_learning_action"]).manage_learning_action(

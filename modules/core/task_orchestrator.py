@@ -25,7 +25,7 @@ from config import (
     get_groq_api_keys,
     get_openrouter_api_keys,
 )
-from context_store import recent_context
+from context_store import format_rules_for_prompt, match_learned_rules, recent_context
 from conversation_history import combine_contexts, recent_dialogue_context, redact_sensitive_text
 from model_activity import set_active_model
 from modules.core.background_log import log_background_event
@@ -824,7 +824,7 @@ TOOL_CATEGORIES: dict[str, set[str]] = {
         "call_user", "schedule_phone_call", "check_phone_inbox",
     },
     "memory_reminders": {
-        "search_conversation_history", "manage_learning", "local_timer_reminder", "acknowledge_reminder",
+        "search_conversation_history", "manage_learning", "learn_correction", "local_timer_reminder", "acknowledge_reminder",
         "save_commitment", "update_commitment", "get_companion_briefing",
         "schedule_voice_reminder", "list_voice_reminders", "cancel_voice_reminder",
         "save_routine", "list_routines", "run_routine", "delete_routine",
@@ -1622,6 +1622,11 @@ def run_task(
         return {"ok": False, "error": "OpenRouter remains blocked for private messages, screen content, credentials, and protected paths."}
 
     context = _task_context() if not allow_approved_openrouter or approved_context is None else approved_context
+    if not allow_approved_openrouter:
+        matched_rules = match_learned_rules(request, selected_tools=allowed)
+        if matched_rules:
+            rules_block = format_rules_for_prompt(matched_rules)
+            context = f"{rules_block}\n\n{context}" if context else rules_block
     groq_keys = get_groq_api_keys()
     groq_models: list[str] = []
     groq_discovery_error: str | None = None
