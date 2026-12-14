@@ -462,7 +462,9 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
             "local_timer_reminder", "open_url",
         )})
     if any(word in value for word in ("telegram", "تليجرام", "تيليجرام", "تلغرام")):
-        groups.append({"send_telegram_message"})
+        groups.append({"send_telegram_message", "manage_learning"})
+    if any(word in value for word in ("مراجعة", "اختبار", "اختبارات", "مجال", "مجالات", "ارفع المستوى", "تعلم", "تعلّم", "بطاقة", "quiz", "spaced repetition", "learning")):
+        groups.append({"manage_learning", "read_pdf_document"})
     if any(word in value for word in ("script", "video script", "content", "سكربت", "سيناريو", "محتوى", "فيديو")):
         groups.append({"generate_video_script", "list_saved_scripts", "save_research_report"})
     if any(term in value for term in (
@@ -822,7 +824,7 @@ TOOL_CATEGORIES: dict[str, set[str]] = {
         "call_user", "schedule_phone_call", "check_phone_inbox",
     },
     "memory_reminders": {
-        "search_conversation_history", "local_timer_reminder", "acknowledge_reminder",
+        "search_conversation_history", "manage_learning", "local_timer_reminder", "acknowledge_reminder",
         "save_commitment", "update_commitment", "get_companion_briefing",
         "schedule_voice_reminder", "list_voice_reminders", "cancel_voice_reminder",
         "save_routine", "list_routines", "run_routine", "delete_routine",

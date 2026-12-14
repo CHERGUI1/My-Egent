@@ -133,3 +133,17 @@ def test_lesson_quiz_dynamic_followup_and_mastery_lifecycle(tmp_path):
     events = read_recent_background_events(component="learning", work_dir=tmp_path)
     names = [e["event"] for e in events]
     assert "card_added" in names and "quiz_started" in names and "review_recorded" in names
+
+
+def test_manage_learning_tool_is_registered_for_voice_and_dispatches(monkeypatch, tmp_path):
+    import tools
+
+    monkeypatch.setenv("JARVIS_WORK_DIR", str(tmp_path))
+    voice_names = {d["name"] for group in tools.VOICE_TOOL_DECLARATIONS for d in group["function_declarations"]}
+    assert "manage_learning" in voice_names
+
+    added = tools.execute_tool("manage_learning", {"action": "add_domain", "domain": "مقاومة المواد", "level": 3})
+    assert added["ok"] is True and added["level"] == 3
+
+    listed = tools.execute_tool("manage_learning", {"action": "list_domains"})
+    assert listed["ok"] is True and "مقاومة المواد" in listed["message"]

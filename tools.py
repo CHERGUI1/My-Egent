@@ -2315,6 +2315,24 @@ TOOL_DECLARATIONS = [
                 }
             },
             {
+                "name": "manage_learning",
+                "description": "Manage Sir's personal active-learning & spaced-repetition system (shared between PC voice and Telegram). Use this when Sir asks by voice or text to add a learning domain ('أضف مجال كذا للاختبارات'), raise/lower difficulty level ('أعرف الأساسيات ارفع المستوى'), list domains, save a study card, or generate a lesson from a topic or PDF/code file and optionally push it to Telegram.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {"type": "STRING", "enum": ["list_domains", "add_domain", "raise_level", "lower_level", "add_card", "teach_now"]},
+                        "domain": {"type": "STRING", "description": "Domain name, e.g. 'ميكانيك الأجسام الصلبة', 'قراءة كود بايثون وجارفيس', 'الاستيراد والتجارة من علي بابا', or a new domain."},
+                        "level": {"type": "INTEGER", "description": "Optional explicit difficulty level 1..5."},
+                        "notes": {"type": "STRING", "description": "Optional focus notes (e.g. 'skip basics, focus on vectors and torseurs')."},
+                        "title": {"type": "STRING", "description": "Optional card title for add_card."},
+                        "content": {"type": "STRING", "description": "Card body for add_card."},
+                        "source_path": {"type": "STRING", "description": "Optional path to a course PDF or Python file to ground the lesson in."},
+                        "send_to_telegram": {"type": "BOOLEAN", "description": "If true on teach_now, also push the generated lesson card with quiz buttons to Sir's Telegram."}
+                    },
+                    "required": ["action"]
+                }
+            },
+            {
                 "name": "search_conversation_history",
                 "description": "Search the real saved transcript of past conversations with the user (earlier today, yesterday, last week). Call this BEFORE answering any question like 'do you remember...?', 'what did we say yesterday?', 'what was that project?'. Pass a few distinctive keywords in `query` (try both Arabic and Latin spellings of names, e.g. 'علي بابا' and 'alibaba'); or pass only `day` ('today', 'yesterday' or YYYY-MM-DD) with no query to list what the user asked on that day. Never claim to remember or not remember a past conversation without checking this first.",
                 "parameters": {
@@ -2592,7 +2610,7 @@ _VOICE_TOOL_NAMES = {
     # Persistent reminders, commitments, memory, routines, interests & video studio
     "local_timer_reminder", "acknowledge_reminder", "save_commitment",
     "update_commitment", "get_companion_briefing",
-    "remember_fact", "learn_correction", "recall_memory", "search_conversation_history", "list_memories", "delete_memory",
+    "remember_fact", "learn_correction", "recall_memory", "search_conversation_history", "manage_learning", "list_memories", "delete_memory",
     "save_routine", "list_routines", "run_routine", "delete_routine",
     "track_interest", "list_interests", "check_interest_radar", "untrack_interest",
     "render_neon_video", "render_neon_preview", "render_athar_video",
@@ -4408,6 +4426,16 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             str(arguments.get("note") or ""),
         ),
         "recall_memory": lambda: recall_memory(str(arguments.get("query", ""))),
+        "manage_learning": lambda: __import__("modules.core.learning_engine", fromlist=["manage_learning_action"]).manage_learning_action(
+            str(arguments.get("action") or ""),
+            domain=str(arguments.get("domain") or ""),
+            level=int(arguments["level"]) if arguments.get("level") is not None else None,
+            notes=str(arguments.get("notes") or ""),
+            content=str(arguments.get("content") or ""),
+            title=str(arguments.get("title") or ""),
+            source_path=str(arguments.get("source_path") or ""),
+            send_to_telegram=bool(arguments.get("send_to_telegram", False)),
+        ),
         "search_conversation_history": lambda: __import__("conversation_history").search_history(
             str(arguments.get("query") or ""),
             str(arguments.get("day") or "") or None,
