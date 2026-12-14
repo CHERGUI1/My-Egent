@@ -75,16 +75,124 @@ def get_current_time() -> dict[str, Any]:
     return {"ok": True, "local_time": now.isoformat(), "timezone": str(now.tzinfo)}
 
 
+_SPECS_HW_CACHE: dict[str, Any] = {}
+_SPECS_HW_CACHED_AT = 0.0
+_SPECS_HW_TTL_SECONDS = 600.0
+
+
+def _detect_cpu_name() -> str:
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+                val, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+                if str(val or "").strip():
+                    return " ".join(str(val).split())
+        except Exception:
+            pass
+    return platform.processor() or platform.machine()
+
+
+def _detect_gpus() -> list[dict[str, Any]]:
+    gpus: list[dict[str, Any]] = []
+    # Fast path: NVIDIA GPUs report exact VRAM via nvidia-smi (avoids 32-bit WMI 4GB cap)
+    try:
+        res = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            for line in res.stdout.strip().splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if parts and parts[0]:
+                    vram_gb = None
+                    if len(parts) >= 2:
+                        try:
+                            vram_gb = round(float(parts[1]) / 1024.0, 1)
+                        except ValueError:
+                            vram_gb = None
+                    gpus.append({"name": parts[0], "vram_gib": vram_gb})
+    except Exception:
+        pass
+
+    if not gpus and os.name == "nt":
+        try:
+            res = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM | ConvertTo-Json -Compress",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            raw = (res.stdout or "").strip()
+            if res.returncode == 0 and raw:
+                parsed = json.loads(raw)
+                items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get("Name") or "").strip()
+                    if not name:
+                        continue
+                    ram_bytes = item.get("AdapterRAM")
+                    vram_gb = round(float(ram_bytes) / (1024**3), 1) if isinstance(ram_bytes, (int, float)) and ram_bytes > 0 else None
+                    gpus.append({"name": name, "vram_gib": vram_gb})
+        except Exception:
+            pass
+    return gpus
+
+
+def _detect_disks() -> list[dict[str, Any]]:
+    disks: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    try:
+        for part in psutil.disk_partitions(all=False):
+            mount = str(part.mountpoint or "").strip()
+            if not mount or mount in seen or "cdrom" in str(part.opts or "").lower():
+                continue
+            seen.add(mount)
+            try:
+                usage = psutil.disk_usage(mount)
+                disks.append({
+                    "mount": mount,
+                    "total_gib": round(usage.total / 1024**3, 1),
+                    "free_gib": round(usage.free / 1024**3, 1),
+                })
+            except OSError:
+                continue
+    except Exception:
+        pass
+    return disks
+
+
 def get_system_specs() -> dict[str, Any]:
+    global _SPECS_HW_CACHE, _SPECS_HW_CACHED_AT
+    now_mono = time.monotonic()
+    if not _SPECS_HW_CACHE or (now_mono - _SPECS_HW_CACHED_AT) >= _SPECS_HW_TTL_SECONDS:
+        _SPECS_HW_CACHE = {
+            "cpu": _detect_cpu_name(),
+            "gpus": _detect_gpus(),
+        }
+        _SPECS_HW_CACHED_AT = now_mono
     memory = psutil.virtual_memory()
     return {
         "ok": True,
         "os": platform.platform(),
         "python": platform.python_version(),
-        "cpu": platform.processor() or platform.machine(),
+        "cpu": _SPECS_HW_CACHE.get("cpu") or platform.processor() or platform.machine(),
+        "gpus": _SPECS_HW_CACHE.get("gpus") or [],
         "physical_cores": psutil.cpu_count(logical=False),
         "logical_cores": psutil.cpu_count(logical=True),
         "memory_gib": round(memory.total / 1024**3, 1),
+        "disks": _detect_disks(),
     }
 
 

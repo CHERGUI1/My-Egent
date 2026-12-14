@@ -2624,9 +2624,10 @@ TOOL_DECLARATIONS += [
 
 _VOICE_TOOL_NAMES = {
     # Core execution & fallback orchestration
-    "delegate_task", "execute_autonomous_task",
-    # Direct apps, audio, media & screen
+    "delegate_task",
+    # Direct apps, audio, media, specs & screen
     "launch_application", "close_application",
+    "get_system_specs", "get_system_status",
     "adjust_system_volume", "mute_system_volume", "media_control",
     "take_screenshot", "analyze_screen",
     # Direct files, notes & PDF study
