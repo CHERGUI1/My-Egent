@@ -1639,6 +1639,11 @@ async def run() -> None:
             discord_service.stop_discord_service()
         except Exception:
             pass
+        try:
+            from modules.core import telegram_service
+            telegram_service.stop_telegram_service()
+        except Exception:
+            pass
 
 
 def main() -> None:
@@ -1665,6 +1670,11 @@ def main() -> None:
         discord_service.start_discord_service()
     except Exception as exc:
         print(f"[main] Discord service initialization error: {exc}")
+    try:
+        from modules.core import telegram_service
+        telegram_service.start_telegram_service()
+    except Exception as exc:
+        print(f"[main] Telegram service initialization error: {exc}")
     try:
         asyncio.run(run())
     except KeyboardInterrupt:

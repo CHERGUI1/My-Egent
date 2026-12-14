@@ -437,6 +437,8 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
             "send_phone_chat_message", "schedule_voice_reminder", "list_voice_reminders", "cancel_voice_reminder",
             "local_timer_reminder", "open_url",
         )})
+    if any(word in value for word in ("telegram", "تليجرام", "تيليجرام", "تلغرام")):
+        groups.append({"send_telegram_message"})
     if any(word in value for word in ("script", "video script", "content", "سكربت", "سيناريو", "محتوى", "فيديو")):
         groups.append({"generate_video_script", "list_saved_scripts", "save_research_report"})
     if any(term in value for term in (

@@ -227,3 +227,15 @@ def test_offset_persistence_round_trip(tmp_path):
     assert tg.load_offset(tmp_path) == 4242
     raw = json.loads((tmp_path / "telegram_state.json").read_text(encoding="utf-8"))
     assert raw["last_update_id"] == 4242
+
+
+def test_telegram_wired_into_main_and_voice_tools():
+    from pathlib import Path
+    import tools
+
+    main_src = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
+    assert "telegram_service.start_telegram_service()" in main_src
+    assert "telegram_service.stop_telegram_service()" in main_src
+
+    voice_names = {d["name"] for group in tools.VOICE_TOOL_DECLARATIONS for d in group["function_declarations"]}
+    assert "send_telegram_message" in voice_names
