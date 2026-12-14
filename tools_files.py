@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import datetime as dt
 import fnmatch
 import io
@@ -547,9 +548,79 @@ def remove_memory(key: str, kind: str = "fact") -> dict[str, Any]:
 # File Operations
 # ------------------------------------------------------------
 
+def _similar_entries(directory: Path, wanted_name: str, *, limit: int = 5) -> list[str]:
+    """Return the closest visible filenames inside an already-authorized directory."""
+    if not directory.is_dir():
+        return []
+    try:
+        entries = [
+            p.name for p in directory.iterdir()
+            if p.name.casefold() not in EXCLUDED_FILENAMES and p.name.casefold() not in EXCLUDED_DIRECTORIES
+        ]
+    except OSError:
+        return []
+    if not entries:
+        return []
+    norm = lambda s: re.sub(r"[\W_]+", " ", s.casefold()).strip()  # noqa: E731
+    wanted_norm = norm(wanted_name)
+    wanted_tokens = [t for t in wanted_norm.split() if len(t) >= 2]
+    scored: list[tuple[float, str]] = []
+    for name in entries:
+        n = norm(name)
+        ratio = difflib.SequenceMatcher(None, wanted_norm, n).ratio()
+        token_hits = sum(1 for tok in wanted_tokens if tok in n)
+        score = ratio + token_hits * 0.35
+        if score >= 0.45:
+            scored.append((score, name))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [name for _score, name in scored[:limit]]
+
+
+def _missing_inside_authorized_parent(raw_path: str | None, *, expect_dir: bool = False) -> dict[str, Any] | None:
+    """Distinguish 'folder IS granted but file/subfolder does not exist' from 'folder NOT granted'."""
+    target = _ungranted_target(raw_path)
+    if folder_policy._protected(target):
+        return None
+    if any(part.lower() in EXCLUDED_DIRECTORIES for part in target.parts) or target.name.lower() in EXCLUDED_FILENAMES:
+        return None
+    ancestor = target if target.exists() else target.parent
+    while not ancestor.exists() and ancestor != ancestor.parent:
+        ancestor = ancestor.parent
+    if not ancestor.exists() or folder_policy.authorize(ancestor, "read") is None:
+        return None
+    if not target.exists():
+        similar = _similar_entries(target.parent, target.name) if target.parent.is_dir() else []
+        hint = f" — ملفات مشابهة موجودة في المجلد: {', '.join(similar)}" if similar else ""
+        log_background_event(
+            "tools_files",
+            "file_not_found_in_granted_folder",
+            ok=False,
+            detail=f"Missing {target.name} in granted {ancestor.name}",
+            data={"path": str(target), "similar_files": similar},
+        )
+        return {
+            "ok": False,
+            "file_not_found": True,
+            "path": str(target),
+            "similar_files": similar,
+            "error": f"الملف أو المجلد غير موجود في المسار الممنوح: {target}{hint}",
+        }
+    if expect_dir and not target.is_dir():
+        return {
+            "ok": False,
+            "file_not_found": True,
+            "path": str(target),
+            "error": f"المسار ليس مجلداً: {target}",
+        }
+    return None
+
+
 def list_files(path: str = ".", pattern: str = "*") -> dict[str, Any]:
     directory = _resolve_approved_path(path)
     if directory is None or not directory.is_dir():
+        missing = _missing_inside_authorized_parent(path, expect_dir=True)
+        if missing is not None:
+            return missing
         return _ungranted_result(_ungranted_target(path), "read", "list_files", {"path": path, "pattern": pattern})
 
     selected = []
@@ -596,6 +667,9 @@ def list_files(path: str = ".", pattern: str = "*") -> dict[str, Any]:
 def search_files(query: str, path: str = ".") -> dict[str, Any]:
     directory = _resolve_approved_path(path)
     if directory is None or not directory.is_dir():
+        missing = _missing_inside_authorized_parent(path, expect_dir=True)
+        if missing is not None:
+            return missing
         return _ungranted_result(_ungranted_target(path), "read", "search_files", {"query": query, "path": path})
 
     try:
@@ -621,6 +695,9 @@ def search_files(query: str, path: str = ".") -> dict[str, Any]:
 def read_text_file(path: str) -> dict[str, Any]:
     file_path = _resolve_approved_path(path, must_be_file=True)
     if file_path is None:
+        missing = _missing_inside_authorized_parent(path, expect_dir=False)
+        if missing is not None:
+            return missing
         return _ungranted_result(_ungranted_target(path), "read", "read_text_file", {"path": path})
     if file_path.suffix.casefold() == ".pdf":
         return {
