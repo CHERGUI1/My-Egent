@@ -108,6 +108,8 @@ SAFE_READ_ONLY_TOOLS = {
     "list_routines",
     "list_interests",
     "check_interest_radar",
+    "check_recent_emails",
+    "get_email_watcher_status",
 }
 OUTPUT_ONLY_PHRASES_RE = re.compile(
     r"(?i)\b(?:write|send)\s+me\b[^.!?;]*|(?:اكتب|أرسل|ارسل)\s+لي\b[^؛.!؟]*"
@@ -461,6 +463,8 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
             "send_phone_chat_message", "schedule_voice_reminder", "list_voice_reminders", "cancel_voice_reminder",
             "local_timer_reminder", "open_url",
         )})
+    if any(word in value for word in ("email", "inbox", "gmail", "outlook", "hotmail", "إيميل", "ايميل", "بريد", "البريد", "رسائل البريد")):
+        groups.append({"check_recent_emails", "get_email_watcher_status"})
     if any(word in value for word in ("telegram", "تليجرام", "تيليجرام", "تلغرام")):
         groups.append({"send_telegram_message", "manage_learning"})
     if any(word in value for word in ("مراجعة", "اختبار", "اختبارات", "مجال", "مجالات", "ارفع المستوى", "تعلم", "تعلّم", "بطاقة", "quiz", "spaced repetition", "learning")):
@@ -817,6 +821,7 @@ TOOL_CATEGORIES: dict[str, set[str]] = {
         "save_contact", "list_contacts",
     },
     "telegram": {"send_telegram_message"},
+    "email": {"check_recent_emails", "get_email_watcher_status"},
     "phone_android": {
         "open_phone_app", "phone_read_screen", "translate_phone_screen", "phone_tap", "phone_type", "phone_scroll",
         "set_android_alarm", "control_phone", "get_phone_status", "send_phone_notification",

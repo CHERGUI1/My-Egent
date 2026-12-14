@@ -2577,6 +2577,21 @@ TOOL_DECLARATIONS += [
                 }
             },
             {
+                "name": "check_recent_emails",
+                "description": "Read-only check of recent inbox email headers (sender, subject, date, security/priority classification) via IMAP without marking them read or modifying the mailbox. Never exposes OTP codes or passwords.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "limit": {"type": "INTEGER", "description": "Maximum number of recent emails to list (1-20, default 10)."},
+                        "unread_only": {"type": "BOOLEAN", "description": "If true (default), inspect only unread emails; set false to see latest read and unread headers."},
+                    },
+                },
+            },
+            {
+                "name": "get_email_watcher_status",
+                "description": "Check whether JARVIS's background read-only email security & priority watcher is configured, running, and how many urgent alerts it has sent.",
+            },
+            {
                 "name": "execute_autonomous_task",
                 "description": (
                     "Run generated Python in the approval-gated sandbox for calculations, data or format conversion, "
@@ -2625,6 +2640,7 @@ _VOICE_TOOL_NAMES = {
     "stop_whatsapp_voice_note", "get_whatsapp_group_digest", "manage_whatsapp_watched_groups",
     "inspect_whatsapp_study_image",
     "send_discord_message", "check_discord_messages", "discord_control", "send_telegram_message",
+    "check_recent_emails", "get_email_watcher_status",
     # Persistent reminders, commitments, memory, routines, interests & video studio
     "local_timer_reminder", "acknowledge_reminder", "save_commitment",
     "update_commitment", "get_companion_briefing",
@@ -4467,6 +4483,11 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             source_path=str(arguments.get("source_path") or ""),
             send_to_telegram=bool(arguments.get("send_to_telegram", False)),
         ),
+        "check_recent_emails": lambda: __import__("modules.core.email_watcher", fromlist=["fetch_recent_emails"]).fetch_recent_emails(
+            limit=int(arguments.get("limit") or 10),
+            unread_only=bool(arguments.get("unread_only", True)),
+        ),
+        "get_email_watcher_status": lambda: __import__("modules.core.email_watcher", fromlist=["get_email_watcher_status"]).get_email_watcher_status(),
         "search_conversation_history": lambda: __import__("conversation_history").search_history(
             str(arguments.get("query") or ""),
             str(arguments.get("day") or "") or None,

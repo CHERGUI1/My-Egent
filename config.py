@@ -105,6 +105,30 @@ def get_telegram_allowed_chat_ids() -> tuple[str, ...]:
     return tuple(dict.fromkeys(ids))
 
 
+def get_email_watcher_config() -> dict[str, object]:
+    """Return read-only IMAP email security watcher configuration."""
+    address = get_setting("JARVIS_EMAIL_ADDRESS", "").strip()
+    app_password = get_secret("JARVIS_EMAIL_APP_PASSWORD").strip() if address else ""
+    if app_password in {"your_app_password_here", "your_email_app_password_here"}:
+        app_password = ""
+    imap_host = get_setting("JARVIS_EMAIL_IMAP_HOST", "").strip()
+    try:
+        imap_port = int(get_setting("JARVIS_EMAIL_IMAP_PORT", "993") or "993")
+    except ValueError:
+        imap_port = 993
+    try:
+        poll_seconds = int(get_setting("JARVIS_EMAIL_POLL_SECONDS", "180") or "180")
+    except ValueError:
+        poll_seconds = 180
+    return {
+        "address": address,
+        "app_password": app_password,
+        "imap_host": imap_host,
+        "imap_port": max(1, min(imap_port, 65535)),
+        "poll_seconds": max(0, min(poll_seconds, 3600)),
+    }
+
+
 def _model_list(value: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(item.strip() for item in value.split(",") if item.strip()))
 

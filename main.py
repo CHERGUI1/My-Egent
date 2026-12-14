@@ -1628,6 +1628,11 @@ async def run() -> None:
             telegram_service.stop_telegram_service()
         except Exception:
             pass
+        try:
+            from modules.core import email_watcher
+            email_watcher.stop_email_watcher()
+        except Exception:
+            pass
 
 
 def main() -> None:
@@ -1659,6 +1664,11 @@ def main() -> None:
         telegram_service.start_telegram_service()
     except Exception as exc:
         print(f"[main] Telegram service initialization error: {exc}")
+    try:
+        from modules.core import email_watcher
+        email_watcher.start_email_watcher()
+    except Exception as exc:
+        print(f"[main] Email watcher initialization error: {exc}")
     try:
         asyncio.run(run())
     except KeyboardInterrupt:

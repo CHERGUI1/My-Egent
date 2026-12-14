@@ -860,6 +860,11 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 except Exception:
                     tg_status = {"ok": False}
                 try:
+                    from modules.core import email_watcher as _ew
+                    ew_status = _ew.get_email_watcher_status()
+                except Exception:
+                    ew_status = {"ok": False, "configured": False, "running": False}
+                try:
                     rules = _cstore.list_learned_rules(limit=30)
                 except Exception:
                     rules = []
@@ -872,6 +877,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     "ok": True,
                     "monitors": list_monitors(),
                     "telegram": tg_status,
+                    "email_watcher": ew_status,
                     "learned_rules": rules,
                     "learning_domains": domains,
                     "background_events": list(reversed(events)),
