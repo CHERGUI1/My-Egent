@@ -38,8 +38,10 @@ from dashboard.gemini_pool import ClientPool, RequestLimiter
 from dashboard.settings import (
     DEFAULT_PROFILE, DEFAULT_TOOL_STATE, SETTINGS_FILE,
     PERMISSION_MODES, PROFILE_NAMES, PROFILE_PRESETS, INPUT_MODES, AVAILABLE_PTT_KEYS,
-    _save_settings, _settings_cipher,
+    BROWSER_CHANNELS, PROVIDER_ORDERS, HUD_ACCENTS, HUD_DENSITIES,
+    _customization_defaults, _save_settings, _settings_cipher,
 )
+from modules.core.background_log import log_background_event, read_recent_background_events
 from dashboard.devices import (
     _device_registry, _save_device_registry, _token_hash,
 )
@@ -806,10 +808,12 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 return
 
             if clean_path == "/api/settings" and self._authorized():
+                from modules.desktop.screen_capture import list_monitors
 
+                defaults = _customization_defaults()
                 in_mode = _JARVIS_SETTINGS.get("input_mode", os.getenv("JARVIS_INPUT_MODE", "both"))
                 pk = _JARVIS_SETTINGS.get("ptt_key", os.getenv("JARVIS_PTT_KEY", "capslock"))
-                self._respond(HTTPStatus.OK, {
+                payload = {
                     "ok": True,
                     "profile": _JARVIS_SETTINGS.get("profile", DEFAULT_PROFILE),
                     "permission_mode": _JARVIS_SETTINGS.get("permission_mode", "normal"),
@@ -822,9 +826,57 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     "available_permission_modes": sorted(list(PERMISSION_MODES)),
                     "available_ptt_keys": AVAILABLE_PTT_KEYS,
                     "available_input_modes": sorted(list(INPUT_MODES)),
+                    "available_monitors": list_monitors(),
+                    "available_browser_channels": sorted(list(BROWSER_CHANNELS)),
+                    "available_provider_orders": ["gemini,groq", "groq,gemini", "auto"],
+                    "available_hud_accents": ["violet", "cyan", "emerald", "amber", "crimson"],
+                    "available_hud_densities": ["comfortable", "compact"],
                     "encrypted": SETTINGS_FILE.is_file(),
-                })
+                }
+                for k, v in defaults.items():
+                    payload[k] = _JARVIS_SETTINGS.get(k, v)
+                self._respond(HTTPStatus.OK, payload)
 
+                return
+
+            if clean_path == "/api/monitors" and self._authorized():
+                from modules.desktop.screen_capture import configured_screenshot_monitor, list_monitors
+
+                self._respond(HTTPStatus.OK, {
+                    "ok": True,
+                    "monitors": list_monitors(),
+                    "selected": _JARVIS_SETTINGS.get("screenshot_monitor") or configured_screenshot_monitor(),
+                })
+                return
+
+            if clean_path == "/api/customization/overview" and self._authorized():
+                from modules.desktop.screen_capture import list_monitors
+                import context_store as _cstore
+                from modules.core import learning_engine as _le
+                from modules.core import telegram_service as _tg
+
+                try:
+                    tg_status = _tg.get_telegram_status()
+                except Exception:
+                    tg_status = {"ok": False}
+                try:
+                    rules = _cstore.list_learned_rules(limit=30)
+                except Exception:
+                    rules = []
+                try:
+                    domains = _le.list_domains()
+                except Exception:
+                    domains = []
+                events = read_recent_background_events(limit=25)
+                self._respond(HTTPStatus.OK, {
+                    "ok": True,
+                    "monitors": list_monitors(),
+                    "telegram": tg_status,
+                    "learned_rules": rules,
+                    "learning_domains": domains,
+                    "background_events": list(reversed(events)),
+                    "code_version": _tg._current_code_version(),
+                })
                 return
 
             if clean_path == "/api/backup/export" and self._authorized():
@@ -2423,10 +2475,76 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 self._respond(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return
 
-            body = {} if clean_path in {"/api/service/start", "/api/service/stop", "/api/mic/mute"} and self.headers.get("Content-Length", "0") in {"", "0"} else self._body()
+            body = {} if clean_path in {"/api/service/start", "/api/service/stop", "/api/mic/mute", "/api/permissions/reject-all", "/api/screenshot/test"} and self.headers.get("Content-Length", "0") in {"", "0"} else self._body()
 
             if body is None:
 
+                return
+
+            if clean_path == "/api/permissions/reject-all":
+                if not self._authorized():
+                    return
+                from tools import list_pending_confirmations, resolve_decision
+                pending = list_pending_confirmations()
+                rejected_count = 0
+                for item in pending:
+                    tok = str(item.get("token") or "").strip()
+                    if not tok:
+                        continue
+                    try:
+                        res = resolve_decision(tok, False)
+                        if res.get("ok"):
+                            rejected_count += 1
+                    except Exception:
+                        continue
+                log_background_event(
+                    "dashboard",
+                    "permissions_rejected_all",
+                    ok=True,
+                    detail=f"rejected={rejected_count} of {len(pending)}",
+                    data={"rejected": rejected_count, "total": len(pending)},
+                )
+                self._respond(HTTPStatus.OK, {"ok": True, "rejected": rejected_count, "total": len(pending)})
+                return
+
+            if clean_path == "/api/screenshot/test":
+                if not self._authorized():
+                    return
+                requested_monitor = str(body.get("monitor") or _JARVIS_SETTINGS.get("screenshot_monitor") or "active_monitor").strip().lower()
+                captured = take_screenshot(
+                    capture_source="Dashboard monitor test",
+                    active_window_only=(requested_monitor == "active_window"),
+                    monitor=requested_monitor,
+                )
+                status = HTTPStatus.OK if captured.get("ok") else HTTPStatus.BAD_REQUEST
+                self._respond(status, captured)
+                return
+
+            if clean_path == "/api/rules/delete":
+                if not self._authorized():
+                    return
+                import context_store as _cstore
+                rule_id = body.get("id")
+                res = _cstore.delete_learned_rule(rule_id)
+                self._respond(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if clean_path == "/api/learning/domain/level":
+                if not self._authorized():
+                    return
+                from modules.core import learning_engine as _le
+                domain = str(body.get("domain") or "").strip()
+                try:
+                    delta = int(body.get("delta", 0))
+                except (TypeError, ValueError):
+                    delta = 0
+                level = body.get("level")
+                try:
+                    level_int = int(level) if level is not None and str(level).strip() != "" else None
+                except (TypeError, ValueError):
+                    level_int = None
+                res = _le.adjust_domain_level(domain, delta=delta, level=level_int)
+                self._respond(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return
 
             if clean_path in {"/api/permissions/approve", "/api/permissions/reject"}:
@@ -2469,10 +2587,10 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Unknown permission mode."})
                     return
 
-                    proactive_mode = str(body.get("proactive_mode", _JARVIS_SETTINGS.get("proactive_mode", "balanced"))).strip().lower()
-                    if proactive_mode not in {"balanced", "quiet"}:
-                        self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Unknown proactive mode."})
-                        return
+                proactive_mode = str(body.get("proactive_mode", _JARVIS_SETTINGS.get("proactive_mode", "balanced"))).strip().lower()
+                if proactive_mode not in {"balanced", "quiet"}:
+                    self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Unknown proactive mode."})
+                    return
 
                 if not isinstance(tools, dict):
                     self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid tool settings."})
@@ -2506,9 +2624,136 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                         os.environ["JARVIS_PTT_KEY"] = pk
                         _update_env_file("JARVIS_PTT_KEY", pk)
 
-                _save_settings(_JARVIS_SETTINGS)
+                # Extended customization settings (live + persisted in settings.bin and .env)
+                changed_custom: list[str] = []
+                if "screenshot_monitor" in body:
+                    mon = str(body["screenshot_monitor"]).strip().lower()
+                    if mon in {"active_monitor", "active_window", "all"} or (mon.isdigit() and 1 <= int(mon) <= 8):
+                        _JARVIS_SETTINGS["screenshot_monitor"] = mon
+                        os.environ["JARVIS_SCREENSHOT_MONITOR"] = mon
+                        _update_env_file("JARVIS_SCREENSHOT_MONITOR", mon)
+                        changed_custom.append(f"screenshot_monitor={mon}")
 
-                self._respond(HTTPStatus.OK, {
+                if "task_provider_order" in body:
+                    order_str = str(body["task_provider_order"]).strip().lower()
+                    if order_str in PROVIDER_ORDERS:
+                        _JARVIS_SETTINGS["task_provider_order"] = order_str
+                        os.environ["JARVIS_TASK_PROVIDER_ORDER"] = order_str
+                        _update_env_file("JARVIS_TASK_PROVIDER_ORDER", order_str)
+                        order_tuple = tuple(p.strip() for p in order_str.split(",") if p.strip())
+                        try:
+                            import config as _cfg
+                            from modules.core import routing_manager as _rm
+                            _cfg.TASK_PROVIDER_ORDER = order_tuple
+                            _rm.TASK_PROVIDER_ORDER = order_tuple
+                        except Exception:
+                            pass
+                        changed_custom.append(f"provider_order={order_str}")
+
+                if "browser_channel" in body:
+                    br = str(body["browser_channel"]).strip().lower()
+                    if br in BROWSER_CHANNELS:
+                        _JARVIS_SETTINGS["browser_channel"] = br
+                        os.environ["JARVIS_BROWSER_CHANNEL"] = br
+                        _update_env_file("JARVIS_BROWSER_CHANNEL", br)
+                        changed_custom.append(f"browser={br}")
+
+                if "speech_rms_threshold" in body:
+                    try:
+                        rms = max(100, min(3000, int(float(body["speech_rms_threshold"]))))
+                        _JARVIS_SETTINGS["speech_rms_threshold"] = rms
+                        os.environ["JARVIS_SPEECH_RMS_THRESHOLD"] = str(rms)
+                        _update_env_file("JARVIS_SPEECH_RMS_THRESHOLD", str(rms))
+                        changed_custom.append(f"rms={rms}")
+                    except (TypeError, ValueError):
+                        pass
+
+                if "input_gain" in body:
+                    try:
+                        gain = round(max(1.0, min(8.0, float(body["input_gain"]))), 1)
+                        _JARVIS_SETTINGS["input_gain"] = gain
+                        os.environ["JARVIS_INPUT_GAIN"] = f"{gain:g}"
+                        _update_env_file("JARVIS_INPUT_GAIN", f"{gain:g}")
+                        changed_custom.append(f"gain={gain:g}")
+                    except (TypeError, ValueError):
+                        pass
+
+                if "live_keepalive_seconds" in body:
+                    try:
+                        ka = max(0, min(120, int(float(body["live_keepalive_seconds"]))))
+                        _JARVIS_SETTINGS["live_keepalive_seconds"] = ka
+                        os.environ["JARVIS_LIVE_KEEPALIVE_SECONDS"] = str(ka)
+                        _update_env_file("JARVIS_LIVE_KEEPALIVE_SECONDS", str(ka))
+                        changed_custom.append(f"keepalive={ka}s")
+                    except (TypeError, ValueError):
+                        pass
+
+                if "digest_enabled" in body:
+                    dig = bool(body["digest_enabled"])
+                    _JARVIS_SETTINGS["digest_enabled"] = dig
+                    os.environ["JARVIS_DIGEST"] = "1" if dig else "0"
+                    _update_env_file("JARVIS_DIGEST", "1" if dig else "0")
+                    changed_custom.append(f"digest={dig}")
+
+                if "learn_autopilot" in body:
+                    auto_l = bool(body["learn_autopilot"])
+                    _JARVIS_SETTINGS["learn_autopilot"] = auto_l
+                    os.environ["JARVIS_LEARN_AUTOPILOT"] = "1" if auto_l else "0"
+                    _update_env_file("JARVIS_LEARN_AUTOPILOT", "1" if auto_l else "0")
+                    changed_custom.append(f"learn_autopilot={auto_l}")
+
+                if "learn_morning_hour" in body:
+                    try:
+                        mh = max(5, min(22, int(float(body["learn_morning_hour"]))))
+                        _JARVIS_SETTINGS["learn_morning_hour"] = mh
+                        os.environ["JARVIS_LEARN_MORNING_HOUR"] = str(mh)
+                        _update_env_file("JARVIS_LEARN_MORNING_HOUR", str(mh))
+                        changed_custom.append(f"morning={mh}h")
+                    except (TypeError, ValueError):
+                        pass
+
+                if "learn_evening_hour" in body:
+                    try:
+                        eh = max(12, min(23, int(float(body["learn_evening_hour"]))))
+                        _JARVIS_SETTINGS["learn_evening_hour"] = eh
+                        os.environ["JARVIS_LEARN_EVENING_HOUR"] = str(eh)
+                        _update_env_file("JARVIS_LEARN_EVENING_HOUR", str(eh))
+                        changed_custom.append(f"evening={eh}h")
+                    except (TypeError, ValueError):
+                        pass
+
+                if "learn_snooze_hours" in body:
+                    try:
+                        sh = round(max(0.5, min(12.0, float(body["learn_snooze_hours"]))), 1)
+                        _JARVIS_SETTINGS["learn_snooze_hours"] = sh
+                        os.environ["JARVIS_LEARN_SNOOZE_HOURS"] = f"{sh:g}"
+                        _update_env_file("JARVIS_LEARN_SNOOZE_HOURS", f"{sh:g}")
+                        changed_custom.append(f"snooze={sh:g}h")
+                    except (TypeError, ValueError):
+                        pass
+
+                if "hud_accent" in body:
+                    acc = str(body["hud_accent"]).strip().lower()
+                    if acc in HUD_ACCENTS:
+                        _JARVIS_SETTINGS["hud_accent"] = acc
+                        changed_custom.append(f"accent={acc}")
+
+                if "hud_density" in body:
+                    dens = str(body["hud_density"]).strip().lower()
+                    if dens in HUD_DENSITIES:
+                        _JARVIS_SETTINGS["hud_density"] = dens
+                        changed_custom.append(f"density={dens}")
+
+                _save_settings(_JARVIS_SETTINGS)
+                log_background_event(
+                    "dashboard",
+                    "settings_updated",
+                    ok=True,
+                    detail=", ".join(changed_custom) if changed_custom else f"profile={profile} perm={permission_mode}",
+                )
+
+                defaults = _customization_defaults()
+                resp_payload = {
                     "ok": True,
                     "profile": profile,
                     "permission_mode": permission_mode,
@@ -2518,7 +2763,10 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     "proactive_mode": _JARVIS_SETTINGS.get("proactive_mode", "balanced"),
                     "ptt_enabled": _JARVIS_SETTINGS.get("input_mode", "both") in {"ptt", "both"},
                     "encrypted": True,
-                })
+                }
+                for k, v in defaults.items():
+                    resp_payload[k] = _JARVIS_SETTINGS.get(k, v)
+                self._respond(HTTPStatus.OK, resp_payload)
 
                 return
 
