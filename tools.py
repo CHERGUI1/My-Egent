@@ -1762,7 +1762,7 @@ TOOL_DECLARATIONS = [
 
                 "name": "manage_file",
 
-                "description": "Manage personal files and folders. Mutations require one confirmation, then run once and return a verified result. For a new relative folder/file/destination, use Desktop as the default location; specify Desktop/..., Documents/... or an exact absolute path for another place. For copy/move, use exact source and destination paths; if the destination is an existing folder, the source item is placed inside it. Never claim success unless the tool result says ok=true; if it fails after confirmation, report the error and do not silently retry with a different path or ask again unless the user changes the request.",
+                "description": "Manage personal files and folders. Mutations run once and return a verified result with an automatic backup. For adding text to the top or bottom of an existing file without erasing it, use prepend_text or append_text. For write_text on an existing non-empty file, read_text_file first so existing content is preserved; destructive replacement is blocked unless replace_all=true is passed because the user explicitly asked to replace the whole file. For a new relative folder/file/destination, use Desktop as the default location; specify Desktop/..., Documents/... or an exact absolute path for another place. For copy/move, use exact source and destination paths; if the destination is an existing folder, the source item is placed inside it. Never claim success unless the tool result says ok=true.",
 
                 "parameters": {
 
@@ -1770,13 +1770,15 @@ TOOL_DECLARATIONS = [
 
                     "properties": {
 
-                        "operation": {"type": "STRING", "enum": ["create_folder", "write_text", "copy", "move", "delete"]},
+                        "operation": {"type": "STRING", "enum": ["create_folder", "write_text", "prepend_text", "append_text", "copy", "move", "delete"]},
 
                         "path": {"type": "STRING", "description": "Source or target path inside the user's approved profile."},
 
                         "destination": {"type": "STRING", "description": "Destination path for copy or move."},
 
-                        "content": {"type": "STRING", "description": "Text content for write_text."},
+                        "content": {"type": "STRING", "description": "Text content for write_text, prepend_text, or append_text."},
+
+                        "replace_all": {"type": "BOOLEAN", "description": "Set true ONLY when the user explicitly asks to overwrite/replace the entire content of an existing non-empty file."},
 
                     },
 
@@ -1808,13 +1810,15 @@ TOOL_DECLARATIONS = [
 
                                 "properties": {
 
-                                    "operation": {"type": "STRING", "enum": ["create_folder", "write_text", "copy", "move", "delete"]},
+                                    "operation": {"type": "STRING", "enum": ["create_folder", "write_text", "prepend_text", "append_text", "copy", "move", "delete"]},
 
                                     "path": {"type": "STRING"},
 
                                     "destination": {"type": "STRING"},
 
                                     "content": {"type": "STRING"},
+
+                                    "replace_all": {"type": "BOOLEAN"},
 
                                 },
 
@@ -4183,7 +4187,9 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
 
             str(arguments.get("operation", "")), str(arguments.get("path", "")),
 
-            str(arguments.get("destination", "")), str(arguments.get("content", ""))
+            str(arguments.get("destination", "")), str(arguments.get("content", "")),
+
+            replace_all=bool(arguments.get("replace_all", False)),
 
         ),
 

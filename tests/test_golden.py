@@ -340,7 +340,11 @@ def test_folder_grants_gate_reads_writes_and_protect_path_escapes(monkeypatch):
         folder_policy.add_grant(str(allowed), "read_write")
         policy_backups = list((root / "local" / "JARVIS" / "backups").glob("folder-permissions-*.json"))
         assert policy_backups, "updating folder policy must preserve its prior copy"
-        result = tools_files.manage_file("write_text", str(source), content="after")
+        blocked_overwrite = tools_files.manage_file("write_text", str(source), content="after")
+        assert blocked_overwrite["ok"] is False
+        assert blocked_overwrite.get("destructive_overwrite_blocked") is True
+        assert source.read_text(encoding="utf-8") == "before"
+        result = tools_files.manage_file("write_text", str(source), content="after", replace_all=True)
         assert result["ok"] is True
         assert Path(result["backup"]).read_text(encoding="utf-8") == "before"
         assert tools_files.read_text_file(str(outside))["ok"] is False

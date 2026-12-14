@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import folder_policy
+from modules.core.background_log import log_background_event
 from modules.desktop.paths import get_desktop_path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -168,7 +169,7 @@ def _prepare_file_batch(operations: Any, *, check_authorization: bool = True) ->
         if not isinstance(raw, dict):
             return {"ok": False, "error": f"File batch operation {index + 1} must be an object."}
         operation = str(raw.get("operation") or "").strip().lower()
-        if operation not in {"create_folder", "write_text", "copy", "move", "delete"}:
+        if operation not in {"create_folder", "write_text", "prepend_text", "append_text", "copy", "move", "delete"}:
             return {"ok": False, "error": f"Unsupported file batch operation at item {index + 1}: {operation or '(empty)'}"}
         raw_path = str(raw.get("path") or "").strip()
         if not raw_path:
@@ -186,13 +187,15 @@ def _prepare_file_batch(operations: Any, *, check_authorization: bool = True) ->
                 return {"ok": False, "error": f"Cannot create a folder over an existing file: {path}"}
             created_directories[str(path)] = index
             add_scope(path, "write")
-        elif operation == "write_text":
+        elif operation in {"write_text", "prepend_text", "append_text"}:
             content = raw.get("content", "")
             if not isinstance(content, str) or len(content) > 1_000_000:
                 return {"ok": False, "error": f"Invalid or oversized text content for {path}."}
             if path.exists() and not path.is_file():
                 return {"ok": False, "error": f"Cannot write text to a non-file path: {path}"}
             item["content"] = content
+            if raw.get("replace_all"):
+                item["replace_all"] = True
             add_scope(path, "write")
         elif operation in {"copy", "move"}:
             if not path.is_file():
@@ -265,12 +268,21 @@ def _execute_file_batch(operations: list[dict[str, Any]]) -> dict[str, Any]:
     changed = 0
     for index, item in enumerate(operations):
         with folder_policy.batch_file_access_context():
-            result = manage_file(
-                item["operation"],
-                item["path"],
-                item.get("destination", ""),
-                item.get("content", ""),
-            )
+            if item.get("replace_all"):
+                result = manage_file(
+                    item["operation"],
+                    item["path"],
+                    item.get("destination", ""),
+                    item.get("content", ""),
+                    replace_all=True,
+                )
+            else:
+                result = manage_file(
+                    item["operation"],
+                    item["path"],
+                    item.get("destination", ""),
+                    item.get("content", ""),
+                )
         stop_batch = bool(result.get("awaiting_approval") or result.get("batch_authorization_failed"))
         if stop_batch:
             result = {
@@ -1013,15 +1025,19 @@ def prepare_attachment(path: str) -> dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
 
-def manage_file(operation: str, path: str, destination: str = "", content: str = "") -> dict[str, Any]:
-    """Perform one confirmed personal-file mutation; path safety is enforced here too."""
+def manage_file(
+    operation: str,
+    path: str,
+    destination: str = "",
+    content: str = "",
+    replace_all: bool = False,
+) -> dict[str, Any]:
+    """Perform one confirmed personal-file mutation; path safety and overwrite protection are enforced here."""
     op = str(operation or "").strip().lower()
-    if op not in {"create_folder", "write_text", "copy", "move", "delete"}:
+    if op not in {"create_folder", "write_text", "prepend_text", "append_text", "copy", "move", "delete"}:
         return {"ok": False, "error": f"Unsupported file operation: {op}"}
 
-    if op == "create_folder":
-        source = _resolve_mutation_target(path, permission="write")
-    elif op == "write_text":
+    if op in {"create_folder", "write_text", "prepend_text", "append_text"}:
         source = _resolve_mutation_target(path, permission="write")
     else:
         source = _resolve_approved_path(path, must_be_file=op in {"copy", "move"}, permission="full" if op in {"move", "delete"} else "read")
@@ -1046,7 +1062,10 @@ def manage_file(operation: str, path: str, destination: str = "", content: str =
 
     if source is None:
         operation_level = "full" if op == "delete" else "write"
-        return _ungranted_result(_ungranted_target(path), operation_level, "manage_file", {"operation": op, "path": path, "destination": destination, "content": content})
+        args: dict[str, Any] = {"operation": op, "path": path, "destination": destination, "content": content}
+        if replace_all:
+            args["replace_all"] = True
+        return _ungranted_result(_ungranted_target(path), operation_level, "manage_file", args)
 
     try:
         if op == "create_folder":
@@ -1055,14 +1074,71 @@ def manage_file(operation: str, path: str, destination: str = "", content: str =
             if not source.is_dir():
                 return {"ok": False, "error": f"Folder verification failed: {source}"}
             return {"ok": True, "operation": op, "path": str(source), "created": not existed, "message": f"Folder {'already existed' if existed else 'created'} at {source}"}
-        elif op == "write_text":
+        elif op in {"write_text", "prepend_text", "append_text"}:
             if len(content) > 1_000_000:
                 return {"ok": False, "error": "Text content is limited to 1 MB."}
+            existing_text = source.read_text(encoding="utf-8", errors="replace") if source.is_file() else ""
+            if op == "write_text":
+                # Refuse destructive replacement of an existing non-empty file unless the caller
+                # preserved the existing content or explicitly requested replace_all=True.
+                if source.is_file() and existing_text.strip() and not bool(replace_all) and existing_text.strip() not in content:
+                    line_count = len(existing_text.splitlines())
+                    log_background_event(
+                        "manage_file",
+                        "destructive_overwrite_blocked",
+                        ok=False,
+                        detail=f"Blocked destructive write_text on {source.name}",
+                        data={
+                            "path": str(source),
+                            "existing_lines": line_count,
+                            "existing_chars": len(existing_text),
+                            "new_chars": len(content),
+                        },
+                    )
+                    return {
+                        "ok": False,
+                        "destructive_overwrite_blocked": True,
+                        "path": str(source),
+                        "existing_lines": line_count,
+                        "existing_chars": len(existing_text),
+                        "error": (
+                            f"Refused destructive overwrite of existing non-empty file ({line_count} lines, {len(existing_text)} chars): {source}. "
+                            "Read the file first with read_text_file, use prepend_text or append_text to add content without erasing, "
+                            "or pass replace_all=true only if the user explicitly asked to replace the entire file."
+                        ),
+                    }
+                final_content = content
+            elif op == "prepend_text":
+                if existing_text:
+                    sep = "" if (not content or content.endswith("\n") or existing_text.startswith("\n")) else "\n"
+                    final_content = content + sep + existing_text
+                else:
+                    final_content = content
+            else:  # append_text
+                if existing_text:
+                    sep = "" if (not content or existing_text.endswith("\n") or content.startswith("\n")) else "\n"
+                    final_content = existing_text + sep + content
+                else:
+                    final_content = content
+            if len(final_content) > 1_000_000:
+                return {"ok": False, "error": "Resulting text content exceeds the 1 MB limit."}
             backup = _backup_path(source)
             source.parent.mkdir(parents=True, exist_ok=True)
-            source.write_text(content, encoding="utf-8")
-            if not source.is_file() or source.read_text(encoding="utf-8") != content:
+            source.write_text(final_content, encoding="utf-8")
+            if not source.is_file() or source.read_text(encoding="utf-8") != final_content:
                 return {"ok": False, "error": f"File verification failed after writing: {source}"}
+            log_background_event(
+                "manage_file",
+                op,
+                ok=True,
+                detail=f"Verified {op} on {source.name}",
+                data={
+                    "path": str(source),
+                    "backup": str(backup) if backup else None,
+                    "replace_all": bool(replace_all),
+                    "chars": len(final_content),
+                },
+            )
             return {"ok": True, "operation": op, "path": str(source), "backup": str(backup) if backup else None, "message": f"File written and verified at {source}"}
         elif op == "copy":
             backup = _backup_path(target)
