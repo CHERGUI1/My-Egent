@@ -82,6 +82,21 @@ def get_groq_api_keys() -> list[str]:
     ))
 
 
+def get_telegram_bot_token() -> str:
+    """Return the configured Telegram Bot API token, or empty string if unset."""
+    raw = get_secret("TELEGRAM_BOT_TOKEN").strip()
+    if not raw or raw == "your_telegram_bot_token_here":
+        return ""
+    return raw
+
+
+def get_telegram_allowed_chat_ids() -> tuple[str, ...]:
+    """Return authorized Telegram chat IDs allowed to command JARVIS."""
+    raw = get_setting("TELEGRAM_ALLOWED_CHAT_ID", "") or get_setting("TELEGRAM_ALLOWED_CHAT_IDS", "")
+    ids = [part.strip() for part in re.split(r"[,;\s]+", raw) if part.strip() and part.strip().lstrip("-").isdigit()]
+    return tuple(dict.fromkeys(ids))
+
+
 def _model_list(value: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(item.strip() for item in value.split(",") if item.strip()))
 
