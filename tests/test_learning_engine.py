@@ -15,7 +15,7 @@ def test_default_domains_and_adaptive_level_updates(tmp_path):
 
     raised = le.adjust_domain_level("علي بابا", delta=1, note_append="يعرف أساسيات Incoterms", work_dir=tmp_path)
     assert raised["ok"] is True
-    assert raised["level"] == 3
+    assert raised["level"] == 2
 
     added = le.manage_learning_action("add_domain", domain="التحليل العددي", level=3, work_dir=tmp_path)
     assert added["ok"] is True

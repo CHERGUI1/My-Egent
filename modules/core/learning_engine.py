@@ -32,18 +32,18 @@ TextGenerator = Callable[[str], str]
 DEFAULT_DOMAINS: tuple[dict[str, Any], ...] = (
     {
         "name": "قراءة كود بايثون وجارفيس",
-        "level": 2,
-        "notes": "الهدف قراءة الكود وفهم البنية والقدرة على التعديل، لا حفظ السنتاكس من الصفر. ركّز على مفهوم عملي دقيق واحد مع مثال قصير يشبه كود جارفيس.",
+        "level": 1,
+        "notes": "الهدف قراءة الكود وفهم البنية والقدرة على التعديل، لا حفظ السنتاكس من الصفر. اشرح أولاً بتشبيه يومي بسيط ثم مثال قصير في سطر مستقل.",
     },
     {
         "name": "ميكانيك الأجسام الصلبة",
-        "level": 2,
-        "notes": "Mécanique du Solide (المتجهات، السرعة، التسارع، العزوم، التورسور، التوازن). ليست ميكانيك محركات. ركّز على مفهوم دقيق أو فكرة امتحانية واحدة.",
+        "level": 1,
+        "notes": "Mécanique du Solide (المتجهات، السرعة، التسارع، العزوم، التورسور، التوازن). ليست ميكانيك محركات. ركّز على فكرة امتحانية دقيقة واحدة بوضوح.",
     },
     {
         "name": "الاستيراد والتجارة من علي بابا",
-        "level": 2,
-        "notes": "تفاصيل عملية دقيقة للاستيراد من الصين إلى المغرب (Incoterms DDP/FOB/EXW، التجميع groupage، الديوانة، MOQ، حساب هامش الربح، فحص الموردين) بلا كلام عام.",
+        "level": 1,
+        "notes": "تفاصيل عملية دقيقة للاستيراد من الصين إلى المغرب (Incoterms DDP/FOB/EXW، التجميع groupage، الديوانة، MOQ، حساب هامش الربح، فحص الموردين) بأرقام ومثال واضح.",
     },
 )
 
@@ -51,6 +51,7 @@ QUIZ_MODES = ("mcq", "fill_blank", "open")
 MAX_QUIZ_ATTEMPTS = 2
 DEFAULT_QUIZ_DELAY_HOURS = 4.0
 DEFAULT_DAILY_REVIEW_CAP = 3
+DEFAULT_SESSION_TTL_MINUTES = 15.0
 
 
 def _work_dir(work_dir: Path | None = None) -> Path:
@@ -109,8 +110,19 @@ def _connect(work_dir: Path | None = None) -> sqlite3.Connection:
             options_json TEXT NOT NULL DEFAULT '[]',
             correct_answer TEXT NOT NULL DEFAULT '',
             attempt INTEGER NOT NULL DEFAULT 1,
+            expires_at REAL NOT NULL DEFAULT 0.0,
             created_at REAL NOT NULL,
             updated_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS learning_quiz_messages (
+            message_id INTEGER PRIMARY KEY,
+            chat_id TEXT NOT NULL,
+            card_id INTEGER NOT NULL,
+            quiz_mode TEXT NOT NULL,
+            question TEXT NOT NULL,
+            options_json TEXT NOT NULL DEFAULT '[]',
+            correct_answer TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL
         );
         CREATE TABLE IF NOT EXISTS learning_meta (
             key TEXT PRIMARY KEY,
@@ -118,6 +130,9 @@ def _connect(work_dir: Path | None = None) -> sqlite3.Connection:
         );
         """
     )
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(learning_sessions)")}
+    if "expires_at" not in cols:
+        conn.execute("ALTER TABLE learning_sessions ADD COLUMN expires_at REAL NOT NULL DEFAULT 0.0")
     return conn
 
 
@@ -590,15 +605,22 @@ def generate_new_lesson(
     }.get(int(dom["level"]), "2/5")
 
     prompt = (
-        "أنت مدرّب شخصي ذكي لطالب هندسة ميكانيكية. اكتب بالعربية الواضحة (مع إبقاء المصطلحات الفرنسية/الإنجليزية الدقيقة كما هي).\n"
+        "أنت مدرّب شخصي ممتاز يشرح بأسلوب واضح جداً ومريح للعين، بدون جمل أكاديمية معقدة.\n"
         f"المجال: {dom['name']}\n"
         f"المستوى الحالي للمستخدم: {level_desc}\n"
         f"ملاحظات التوجيه لهذا المجال: {dom.get('notes') or 'لا توجد'}\n"
         f"مواضيع سابقة لا تكررها: {', '.join(prior_titles) if prior_titles else '(لا يوجد بعد)'}\n"
         + (f"\nمقتطف من ملف المستخدم ({source_label}) — اعتمد عليه مباشرة:\n{excerpt}\n" if excerpt else "")
-        + "\nالمطلوب: اختر **نقطة واحدة صغيرة ومحددة ودقيقة جداً** (لا كلام عام ولا عناوين إنشائية)، واشرحها في 5–8 أسطر مركزة: "
-        "(1) الفكرة الدقيقة، (2) لماذا تهم أو كيف تعمل عملياً مع مثال/رقم/سطر كود ملموس، (3) خطأ شائع يجب تجنبه.\n"
-        'أعد JSON صالحاً فقط بهذا الشكل: {"title": "عنوان دقيق قصير", "content": "نص المعلومة الكامل"}'
+        + "\nقواعد صارمة للأسلوب والتنسيق:\n"
+        "1. اختر **نقطة واحدة صغيرة ومحددة** تناسب المستوى الحالي تماماً.\n"
+        "2. **ممنوع** خلط أسطر الكود أو عبارات إنجليزية طويلة داخل الجمل العربية (لأن ذلك يفسد القراءة في تليجرام). "
+        "اكتب الشرح بالعربية السلسة، وضع أي كود أو معادلة في **سطر مستقل داخل كتلة ```**.\n"
+        "3. قسّم حقل content إلى 4 فقرات قصيرة مفصولة بسطر فارغ بالضبط بهذا الشكل:\n"
+        "   - 💡 التشبيه البسيط: جملة أو جملتان من الحياة اليومية تقرّب الفكرة فوراً.\n"
+        "   - 📌 الفكرة: سطران واضحان بدون مصطلحات غامضة (وإن ذكرت مصطلحاً إنجليزياً اشرحه ببساطة).\n"
+        "   - 🔎 مثال عملي: مثال قصير جداً (سطران إلى 4 أسطر كحد أقصى في سطر مستقل أو كتلة ```).\n"
+        "   - ⚠️ انتبه: خطأ شائع واحد في سطر واحد.\n"
+        'أعد JSON صالحاً فقط بهذا الشكل: {"title": "عنوان واضح وقصير", "content": "النص المنسّق بالفقرات الأربع"}'
     )
     gen = generate or default_generate
     try:
@@ -622,6 +644,60 @@ def generate_new_lesson(
         return saved
     saved["domain_level"] = int(dom["level"])
     return saved
+
+
+def explain_card_simpler(
+    card_id: int,
+    *,
+    generate: TextGenerator | None = None,
+    work_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Re-explain an existing card at an ultra-simple everyday-analogy level when the user taps 'لم أفهم'."""
+    card = get_card(card_id, work_dir=work_dir)
+    if not card:
+        return {"ok": False, "error": "لم أجد هذه البطاقة لإعادة شرحها."}
+    prompt = (
+        "المستخدم ضغط زر «لم أفهم» على المعلومة التالية. أعد شرحها له بأبسط طريقة ممكنة كأنك تشرح لصديقك في دقيقة:\n"
+        f"المجال: {card['domain_name']} | العنوان: {card['title']}\n"
+        f"النص السابق الذي كان صعباً:\n{card['content']}\n\n"
+        "قواعد صارمة:\n"
+        "1. ابدأ بتشبيه من الحياة اليومية (مطبخ، مطعم، حقيبة، سيارة...) يفهمه أي إنسان فوراً.\n"
+        "2. اشرح الفكرة بالعربية السلسة بدون مصطلحات معقدة.\n"
+        "3. لا تخلط الكود داخل الجمل العربية — ضع أي مثال كود (سطرين فقط!) في كتلة ``` مستقلة.\n"
+        "4. أجب في 5–7 أسطر قصيرة مفصولة بأسطر فارغة، دون مقدمة.\n"
+        "أخرج الشرح المبسط مباشرة كنص عادي."
+    )
+    gen = generate or default_generate
+    try:
+        simpler = str(gen(prompt) or "").strip()
+    except Exception as exc:
+        log_background_event("learning", "simpler_explain_failed", ok=False, detail=str(exc), work_dir=work_dir)
+        return {"ok": False, "error": f"تعذّرت إعادة الشرح: {type(exc).__name__}"}
+    if not simpler:
+        return {"ok": False, "error": "أعاد النموذج شرحاً فارغاً."}
+    log_background_event(
+        "learning",
+        "card_reexplained_simpler",
+        ok=True,
+        detail=f"card#{card_id} [{card['domain_name']}]",
+        data={"card_id": int(card_id), "chars": len(simpler)},
+        work_dir=work_dir,
+    )
+    return {
+        "ok": True,
+        "card_id": int(card_id),
+        "domain": card["domain_name"],
+        "title": card["title"],
+        "content": simpler,
+    }
+
+
+def _session_ttl_seconds() -> float:
+    try:
+        mins = float(os.getenv("JARVIS_LEARN_SESSION_TTL_MINUTES", str(DEFAULT_SESSION_TTL_MINUTES)))
+    except ValueError:
+        mins = DEFAULT_SESSION_TTL_MINUTES
+    return max(60.0, min(mins * 60.0, 24 * 3600.0))
 
 
 def _choose_quiz_mode(last_mode: str, repetitions: int) -> str:
@@ -679,15 +755,16 @@ def create_quiz_for_card(
         return {"ok": False, "error": "أعاد النموذج سؤالاً فارغاً."}
 
     now = time.time()
+    expires_at = now + _session_ttl_seconds()
     with _LOCK, _connect(work_dir) as conn:
         conn.execute("UPDATE learning_cards SET last_quiz_mode=?, updated_at=? WHERE id=?", (quiz_mode, now, int(card_id)))
         conn.execute(
             """
             INSERT OR REPLACE INTO learning_sessions(
-                chat_id, card_id, quiz_mode, question, options_json, correct_answer, attempt, created_at, updated_at
-            ) VALUES(?, ?, ?, ?, ?, ?, 1, ?, ?)
+                chat_id, card_id, quiz_mode, question, options_json, correct_answer, attempt, expires_at, created_at, updated_at
+            ) VALUES(?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
             """,
-            (str(chat_id), int(card_id), quiz_mode, question, json.dumps(options, ensure_ascii=False), correct_answer, now, now),
+            (str(chat_id), int(card_id), quiz_mode, question, json.dumps(options, ensure_ascii=False), correct_answer, expires_at, now, now),
         )
 
     log_background_event(
@@ -709,17 +786,93 @@ def create_quiz_for_card(
     }
 
 
-def get_active_session(chat_id: str, *, work_dir: Path | None = None) -> dict[str, Any] | None:
+def get_active_session(chat_id: str, *, now: float | None = None, work_dir: Path | None = None) -> dict[str, Any] | None:
+    ts = time.time() if now is None else float(now)
     with _LOCK, _connect(work_dir) as conn:
         row = conn.execute("SELECT * FROM learning_sessions WHERE chat_id=?", (str(chat_id),)).fetchone()
-    if not row:
-        return None
-    item = dict(row)
+        if not row:
+            return None
+        item = dict(row)
+        expires_at = float(item.get("expires_at") or 0.0)
+        if expires_at <= 0.0:
+            expires_at = float(item.get("updated_at") or 0.0) + _session_ttl_seconds()
+        if ts >= expires_at:
+            conn.execute("DELETE FROM learning_sessions WHERE chat_id=?", (str(chat_id),))
+            log_background_event(
+                "learning",
+                "session_expired",
+                ok=True,
+                detail=f"Auto-closed unanswered quiz for card#{item['card_id']} after TTL",
+                data={"chat_id": str(chat_id), "card_id": int(item["card_id"])},
+                work_dir=work_dir,
+            )
+            return None
     try:
         item["options"] = json.loads(item.get("options_json") or "[]")
     except json.JSONDecodeError:
         item["options"] = []
     return item
+
+
+def register_quiz_message(chat_id: str, message_id: int | None, *, work_dir: Path | None = None) -> None:
+    """Remember a sent Telegram quiz message_id so swiping Reply on it works even after the TTL expires."""
+    if not message_id:
+        return
+    session = get_active_session(chat_id, work_dir=work_dir)
+    if not session:
+        return
+    with _LOCK, _connect(work_dir) as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO learning_quiz_messages(
+                message_id, chat_id, card_id, quiz_mode, question, options_json, correct_answer, created_at
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(message_id),
+                str(chat_id),
+                int(session["card_id"]),
+                str(session["quiz_mode"]),
+                str(session["question"]),
+                str(session["options_json"]),
+                str(session["correct_answer"]),
+                time.time(),
+            ),
+        )
+
+
+def restore_session_from_reply(chat_id: str, reply_to_message_id: int | None, *, work_dir: Path | None = None) -> dict[str, Any] | None:
+    """If the user replied directly to an earlier quiz message, restore that quiz session to grade their answer."""
+    if not reply_to_message_id:
+        return None
+    with _LOCK, _connect(work_dir) as conn:
+        row = conn.execute(
+            "SELECT * FROM learning_quiz_messages WHERE message_id=? AND chat_id=?",
+            (int(reply_to_message_id), str(chat_id)),
+        ).fetchone()
+        if not row:
+            return None
+        now = time.time()
+        expires_at = now + _session_ttl_seconds()
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO learning_sessions(
+                chat_id, card_id, quiz_mode, question, options_json, correct_answer, attempt, expires_at, created_at, updated_at
+            ) VALUES(?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+            """,
+            (
+                str(chat_id),
+                int(row["card_id"]),
+                str(row["quiz_mode"]),
+                str(row["question"]),
+                str(row["options_json"]),
+                str(row["correct_answer"]),
+                expires_at,
+                now,
+                now,
+            ),
+        )
+    return get_active_session(chat_id, work_dir=work_dir)
 
 
 def clear_active_session(chat_id: str, *, work_dir: Path | None = None) -> None:
@@ -852,10 +1005,11 @@ def evaluate_answer(
 
     if can_followup and followup:
         now = time.time()
+        expires_at = now + _session_ttl_seconds()
         with _LOCK, _connect(work_dir) as conn:
             conn.execute(
-                "UPDATE learning_sessions SET quiz_mode='open', question=?, options_json='[]', attempt=?, updated_at=? WHERE chat_id=?",
-                (followup, attempt + 1, now, str(chat_id)),
+                "UPDATE learning_sessions SET quiz_mode='open', question=?, options_json='[]', attempt=?, expires_at=?, updated_at=? WHERE chat_id=?",
+                (followup, attempt + 1, expires_at, now, str(chat_id)),
             )
         return {
             "ok": True,

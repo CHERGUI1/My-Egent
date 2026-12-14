@@ -11,8 +11,10 @@ Design invariants:
 """
 from __future__ import annotations
 
+import html
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -187,6 +189,35 @@ def transcribe_voice_bytes(audio_bytes: bytes, mime_type: str = "audio/ogg") -> 
     return {"ok": False, "error": f"Voice transcription failed ({last_error})"}
 
 
+_FENCED_CODE_RE = re.compile(r"```(?:[a-zA-Z0-9_+-]+)?\s*\n?(.*?)```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_BOLD_RE = re.compile(r"\*\*([^*\n]+)\*\*")
+
+
+def markdown_to_telegram_html(text: str) -> str:
+    """Convert common Markdown code/bold blocks into safe Telegram HTML so RTL/LTR stays readable."""
+    placeholders: list[tuple[str, str]] = []
+
+    def _hold(rendered: str) -> str:
+        key = f"\x00TGPH{len(placeholders)}\x00"
+        placeholders.append((key, rendered))
+        return key
+
+    raw = str(text or "")
+    # 1. Extract fenced code blocks first so inner characters are escaped cleanly inside <pre>
+    raw = _FENCED_CODE_RE.sub(lambda m: _hold(f"<pre>{html.escape(m.group(1).strip())}</pre>"), raw)
+    # 2. Extract inline code spans
+    raw = _INLINE_CODE_RE.sub(lambda m: _hold(f"<code>{html.escape(m.group(1))}</code>"), raw)
+    # 3. Escape the remaining prose
+    escaped = html.escape(raw)
+    # 4. Bold spans
+    escaped = _BOLD_RE.sub(r"<b>\1</b>", escaped)
+    # 5. Restore placeholders
+    for key, rendered in placeholders:
+        escaped = escaped.replace(key, rendered)
+    return escaped
+
+
 def send_telegram_message(
     text: str,
     chat_id: str | int | None = None,
@@ -197,6 +228,7 @@ def send_telegram_message(
     work_dir: Path | None = None,
     allow_pairing_reply: bool = False,
     reply_markup: dict[str, Any] | None = None,
+    parse_html: bool = False,
 ) -> dict[str, Any]:
     """Send a verified message to the owner's configured Telegram chat_id only."""
     bot_token = (token if token is not None else get_telegram_bot_token()).strip()
@@ -222,10 +254,19 @@ def send_telegram_message(
 
     message_ids: list[int] = []
     for idx, chunk in enumerate(chunks):
-        payload: dict[str, Any] = {"chat_id": target, "text": chunk}
+        rendered = markdown_to_telegram_html(chunk) if parse_html else chunk
+        payload: dict[str, Any] = {"chat_id": target, "text": rendered}
+        if parse_html:
+            payload["parse_mode"] = "HTML"
         if reply_markup and idx == len(chunks) - 1:
             payload["reply_markup"] = reply_markup
         res = _api_call(bot_token, "sendMessage", payload, timeout=15.0, client=client)
+        if not res.get("ok") and parse_html:
+            # Automatic fallback to plain text so HTML edge cases never drop a message.
+            fallback_payload: dict[str, Any] = {"chat_id": target, "text": chunk}
+            if reply_markup and idx == len(chunks) - 1:
+                fallback_payload["reply_markup"] = reply_markup
+            res = _api_call(bot_token, "sendMessage", fallback_payload, timeout=15.0, client=client)
         if not res.get("ok"):
             log_background_event(
                 "telegram",
@@ -301,19 +342,25 @@ def _format_lesson_payload(lesson: dict[str, Any], *, work_dir: Path | None = No
     card_id = int(lesson["card_id"])
     dom = le.find_domain(str(lesson.get("domain") or ""), work_dir=work_dir)
     dom_id = int(dom["id"]) if dom else 0
-    level = lesson.get("domain_level") or (dom["level"] if dom else 2)
+    level = lesson.get("domain_level") or (dom["level"] if dom else 1)
     text = (
-        f"📘 معلومة جديدة — {lesson['domain']} (المستوى {level}/5)\n"
-        f"🔹 {lesson['title']}\n\n"
+        f"📘 **معلومة جديدة — {lesson['domain']} (المستوى {level}/5)**\n"
+        f"🔹 **{lesson['title']}**\n\n"
         f"{lesson['content']}\n\n"
-        "⏰ سأسألك عنها لاحقاً للتأكد أنها ثبتت، أو اضغط «اختبرني الآن»."
+        "⏰ سأسألك عنها لاحقاً لتثبيتها، أو اختر من الأزرار:"
     )
-    buttons = [
-        {"text": "🎯 اختبرني الآن", "callback_data": f"lrn:quiz:{card_id}"},
+    rows: list[list[dict[str, str]]] = [
+        [
+            {"text": "🎯 اختبرني الآن", "callback_data": f"lrn:quiz:{card_id}"},
+            {"text": "❓ لم أفهم — اشرح أبسط", "callback_data": f"lrn:simpler:{card_id}"},
+        ]
     ]
     if dom_id:
-        buttons.append({"text": "⬆️ أعرف الأساسيات — ارفع المستوى", "callback_data": f"lrn:up:{dom_id}"})
-    return text, {"inline_keyboard": [buttons]}
+        rows.append([
+            {"text": "⬇️ أسهل", "callback_data": f"lrn:down:{dom_id}"},
+            {"text": "⬆️ أصعب", "callback_data": f"lrn:up:{dom_id}"},
+        ])
+    return text, {"inline_keyboard": rows}
 
 
 def _format_quiz_payload(quiz: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -359,6 +406,7 @@ def send_lesson_card_to_telegram(
         client=client,
         work_dir=work_dir,
         reply_markup=markup,
+        parse_html=True,
     )
 
 
@@ -371,8 +419,10 @@ def send_quiz_to_telegram(
     client: httpx.Client | None = None,
     work_dir: Path | None = None,
 ) -> dict[str, Any]:
+    from modules.core import learning_engine as le
+
     text, markup = _format_quiz_payload(quiz)
-    return send_telegram_message(
+    sent = send_telegram_message(
         text,
         chat_id,
         token=token,
@@ -380,7 +430,11 @@ def send_quiz_to_telegram(
         client=client,
         work_dir=work_dir,
         reply_markup=markup,
+        parse_html=True,
     )
+    if sent.get("ok") and sent.get("message_id") and sent.get("chat_id"):
+        le.register_quiz_message(str(sent["chat_id"]), int(sent["message_id"]), work_dir=work_dir)
+    return sent
 
 
 def _handle_slash_command(command: str, *, work_dir: Path | None = None) -> str | None:
@@ -463,8 +517,27 @@ def _process_callback_query(
             sender(f"❌ {quiz.get('error', 'تعذّر بدء الاختبار')}", chat_id)
             return {"ok": False, "action": "learning_quiz_failed"}
         q_text, q_markup = _format_quiz_payload(quiz)
-        sent = sender(q_text, chat_id, reply_markup=q_markup)
+        sent = sender(q_text, chat_id, reply_markup=q_markup, parse_html=True)
+        if sent.get("ok") and sent.get("message_id"):
+            le.register_quiz_message(chat_id, int(sent["message_id"]), work_dir=work_dir)
         return {"ok": bool(sent.get("ok")), "action": "learning_quiz_started", "card_id": card_id, "sent": sent}
+
+    if data.startswith("lrn:simpler:"):
+        card_id = int(data.split(":", 2)[2])
+        _api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=8.0, client=client)
+        simpler = le.explain_card_simpler(card_id, generate=learn_generate_fn, work_dir=work_dir)
+        if not simpler.get("ok"):
+            sender(f"❌ {simpler.get('error', 'تعذّرت إعادة الشرح')}", chat_id)
+            return {"ok": False, "action": "learning_simpler_failed"}
+        s_text = f"🌱 **شرح أبسط — {simpler['title']}**\n\n{simpler['content']}"
+        s_markup = {
+            "inline_keyboard": [[
+                {"text": "🎯 فهمت — اختبرني الآن", "callback_data": f"lrn:quiz:{card_id}"},
+                {"text": "❓ أبسط أكثر", "callback_data": f"lrn:simpler:{card_id}"},
+            ]]
+        }
+        sent = sender(s_text, chat_id, reply_markup=s_markup, parse_html=True)
+        return {"ok": bool(sent.get("ok")), "action": "learning_reexplained", "card_id": card_id, "sent": sent}
 
     if data.startswith("lrn:opt:"):
         opt_idx = int(data.split(":", 2)[2])
@@ -472,19 +545,29 @@ def _process_callback_query(
         ev = le.evaluate_answer(chat_id, "", selected_option_index=opt_idx, generate=learn_generate_fn, work_dir=work_dir)
         reply = ev.get("reply") if ev.get("ok") else f"❌ {ev.get('error', 'تعذّر التقييم')}"
         markup = {"inline_keyboard": [[{"text": "⏭️ تخطي السؤال", "callback_data": "lrn:skip"}]]} if (ev.get("ok") and not ev.get("finished")) else None
-        sent = sender(str(reply), chat_id, reply_markup=markup)
+        sent = sender(str(reply), chat_id, reply_markup=markup, parse_html=True)
+        if sent.get("ok") and sent.get("message_id") and not ev.get("finished"):
+            le.register_quiz_message(chat_id, int(sent["message_id"]), work_dir=work_dir)
         return {"ok": bool(ev.get("ok")), "action": "learning_evaluated", "verdict": ev.get("verdict"), "finished": ev.get("finished"), "sent": sent}
 
-    if data.startswith("lrn:up:"):
+    if data.startswith("lrn:up:") or data.startswith("lrn:down:"):
+        direction = 1 if data.startswith("lrn:up:") else -1
         dom_id = int(data.split(":", 2)[2])
         domains = le.list_domains(work_dir=work_dir)
         target = next((d for d in domains if int(d["id"]) == dom_id), None)
         if not target:
             sender("لم أجد هذا المجال.", chat_id)
             return {"ok": False, "action": "learning_domain_missing"}
-        res = le.adjust_domain_level(target["name"], delta=1, note_append="المستخدم يعرف الأساسيات — مستوى أعلى", work_dir=work_dir)
-        sent = sender(f"⬆️ {res.get('message', 'تم رفع المستوى')}", chat_id)
-        return {"ok": bool(res.get("ok")), "action": "learning_level_raised", "level": res.get("level"), "sent": sent}
+        note = "المستخدم يعرف الأساسيات — مستوى أعلى" if direction > 0 else "المستخدم يريد شرحاً أبسط وأكثر وضوحاً"
+        res = le.adjust_domain_level(target["name"], delta=direction, note_append=note, work_dir=work_dir)
+        icon = "⬆️" if direction > 0 else "⬇️"
+        sent = sender(f"{icon} {res.get('message', 'تم تحديث المستوى')}", chat_id)
+        return {
+            "ok": bool(res.get("ok")),
+            "action": "learning_level_raised" if direction > 0 else "learning_level_lowered",
+            "level": res.get("level"),
+            "sent": sent,
+        }
 
     return {"ok": True, "action": "ignored_callback", "update_id": update_id}
 
@@ -505,7 +588,13 @@ def process_update(
     """Process one Telegram update deterministically. Easy to test offline."""
     update_id = int(update.get("update_id") or 0)
 
-    def _default_sender(txt: str, cid: str, allow_pairing: bool = False, reply_markup: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _default_sender(
+        txt: str,
+        cid: str,
+        allow_pairing: bool = False,
+        reply_markup: dict[str, Any] | None = None,
+        parse_html: bool = False,
+    ) -> dict[str, Any]:
         return send_telegram_message(
             txt,
             cid,
@@ -515,15 +604,25 @@ def process_update(
             work_dir=work_dir,
             allow_pairing_reply=allow_pairing,
             reply_markup=reply_markup,
+            parse_html=parse_html,
         )
 
-    def _sender(txt: str, cid: str, allow_pairing: bool = False, reply_markup: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _sender(
+        txt: str,
+        cid: str,
+        allow_pairing: bool = False,
+        reply_markup: dict[str, Any] | None = None,
+        parse_html: bool = False,
+    ) -> dict[str, Any]:
         if send_fn is None:
-            return _default_sender(txt, cid, allow_pairing=allow_pairing, reply_markup=reply_markup)
+            return _default_sender(txt, cid, allow_pairing=allow_pairing, reply_markup=reply_markup, parse_html=parse_html)
         try:
-            return send_fn(txt, cid, allow_pairing=allow_pairing, reply_markup=reply_markup)
+            return send_fn(txt, cid, allow_pairing=allow_pairing, reply_markup=reply_markup, parse_html=parse_html)
         except TypeError:
-            return send_fn(txt, cid, allow_pairing=allow_pairing)
+            try:
+                return send_fn(txt, cid, allow_pairing=allow_pairing, reply_markup=reply_markup)
+            except TypeError:
+                return send_fn(txt, cid, allow_pairing=allow_pairing)
 
     if isinstance(update.get("callback_query"), dict):
         return _process_callback_query(
@@ -646,7 +745,7 @@ def process_update(
                 sent = sender(f"❌ {lesson.get('error', 'تعذّر توليد المعلومة')}", chat_id)
                 return {"ok": False, "action": "learning_lesson_failed", "sent": sent}
             l_text, l_markup = _format_lesson_payload(lesson, work_dir=work_dir)
-            sent = sender(l_text, chat_id, reply_markup=l_markup)
+            sent = sender(l_text, chat_id, reply_markup=l_markup, parse_html=True)
             return {"ok": bool(sent.get("ok")), "action": "learning_lesson_sent", "card_id": lesson["card_id"], "sent": sent}
         if cmd == "/review":
             from modules.core import learning_engine as le
@@ -660,7 +759,9 @@ def process_update(
                 sent = sender(f"❌ {quiz.get('error', 'تعذّر بدء المراجعة')}", chat_id)
                 return {"ok": False, "action": "learning_quiz_failed", "sent": sent}
             q_text, q_markup = _format_quiz_payload(quiz)
-            sent = sender(q_text, chat_id, reply_markup=q_markup)
+            sent = sender(q_text, chat_id, reply_markup=q_markup, parse_html=True)
+            if sent.get("ok") and sent.get("message_id"):
+                le.register_quiz_message(chat_id, int(sent["message_id"]), work_dir=work_dir)
             return {"ok": bool(sent.get("ok")), "action": "learning_quiz_started", "card_id": quiz["card_id"], "sent": sent}
         if cmd == "/add":
             from modules.core import learning_engine as le
@@ -676,14 +777,23 @@ def process_update(
             sent = sender(slash_reply, chat_id)
             return {"ok": bool(sent.get("ok")), "action": "slash_command", "command": cmd, "sent": sent}
 
-    # If a learning quiz is actively waiting for the user's answer, grade text OR voice dynamically!
+    # If the user replied directly to an earlier quiz message (even after the 15-min TTL expired),
+    # restore that quiz session; otherwise check for an active unexpired quiz session.
     from modules.core import learning_engine as le
-    if le.get_active_session(chat_id, work_dir=work_dir) is not None:
+    reply_to_id = (message.get("reply_to_message") or {}).get("message_id")
+    active_quiz = (
+        le.restore_session_from_reply(chat_id, int(reply_to_id), work_dir=work_dir)
+        if reply_to_id
+        else None
+    ) or le.get_active_session(chat_id, work_dir=work_dir)
+    if active_quiz is not None:
         _api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=8.0, client=client)
         ev = le.evaluate_answer(chat_id, text, generate=learn_generate_fn, work_dir=work_dir)
         reply = ev.get("reply") if ev.get("ok") else f"❌ {ev.get('error', 'تعذّر التقييم')}"
         markup = {"inline_keyboard": [[{"text": "⏭️ تخطي السؤال", "callback_data": "lrn:skip"}]]} if (ev.get("ok") and not ev.get("finished")) else None
-        sent = sender(heard_prefix + str(reply), chat_id, reply_markup=markup)
+        sent = sender(heard_prefix + str(reply), chat_id, reply_markup=markup, parse_html=True)
+        if sent.get("ok") and sent.get("message_id") and not ev.get("finished"):
+            le.register_quiz_message(chat_id, int(sent["message_id"]), work_dir=work_dir)
         return {"ok": bool(ev.get("ok")), "action": "learning_evaluated", "verdict": ev.get("verdict"), "finished": ev.get("finished"), "sent": sent}
 
     _api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=8.0, client=client)
