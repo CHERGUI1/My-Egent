@@ -67,6 +67,21 @@ def _connect() -> sqlite3.Connection:
       details TEXT,
       updated_at REAL NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS learned_rules (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      scope TEXT NOT NULL,
+      when_trigger TEXT NOT NULL,
+      do_action TEXT NOT NULL,
+      verify_check TEXT NOT NULL DEFAULT '',
+      trigger_norm TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'candidate',
+      hits INTEGER NOT NULL DEFAULT 1,
+      injections INTEGER NOT NULL DEFAULT 0,
+      created_at REAL NOT NULL,
+      updated_at REAL NOT NULL,
+      UNIQUE(scope, trigger_norm)
+    );
+    CREATE INDEX IF NOT EXISTS idx_learned_rules_scope ON learned_rules(scope, status);
     """)
     return conn
 
@@ -87,13 +102,324 @@ def normalize_alias_key(raw: str) -> str:
     return " ".join(cleaned.split())
 
 
+_RULE_SCOPES = {"files", "discord", "whatsapp", "apps", "telegram", "schedule", "browser", "general"}
+_SCOPE_ALIASES = {
+    "file": "files", "folder": "files", "folders": "files", "pdf": "files",
+    "app": "apps", "application": "apps", "game": "apps", "windows": "apps",
+    "whatsapp_group": "whatsapp", "wa": "whatsapp",
+    "tg": "telegram",
+    "routine": "schedule", "calendar": "schedule", "time": "schedule", "commitment": "schedule",
+    "web": "browser",
+    "behavior": "general", "contact": "general", "preference": "general",
+}
+_RAW_RULE_STOP_WORDS = (
+    "في", "من", "على", "الى", "إلى", "عن", "مع", "هذا", "هذه", "ان", "أن", "اذا", "إذا", "عند", "عندما",
+    "لو", "ما", "ماذا", "هل", "هو", "هي", "انا", "أنا", "انت", "أنت", "لي", "لك", "لا", "نعم", "او", "أو",
+    "افتح", "اغلق", "ارسل", "اكتب", "اقرا", "اعمل", "فعل", "ملف", "رساله", "طلب", "تطبيق", "برنامج",
+    "جارفيس", "jarvis", "the", "and", "for", "with", "when", "if", "then", "that", "this", "from", "into",
+    "open", "close", "send", "write", "read", "file", "message", "app", "please", "want", "need",
+)
+_ARABIC_DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670\u0640]")
+_TOKEN_RE = re.compile(r"[\w\u0600-\u06ff]+", re.UNICODE)
+
+
+def _normalize_rule_scope(scope: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9_]", "", str(scope or "general").strip().lower()) or "general"
+    cleaned = _SCOPE_ALIASES.get(cleaned, cleaned)
+    return cleaned if cleaned in _RULE_SCOPES else "general"
+
+
+def _normalize_rule_text(value: str) -> str:
+    text = _ARABIC_DIACRITICS_RE.sub("", str(value or "")).casefold()
+    for src, dst in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ى", "ي"), ("ة", "ه"), ("ؤ", "و"), ("ئ", "ي")):
+        text = text.replace(src, dst)
+    return " ".join(text.split())
+
+
+_RULE_STOP_WORDS = {_normalize_rule_text(word) for word in _RAW_RULE_STOP_WORDS}
+
+
+def _distinctive_tokens(value: str) -> list[str]:
+    tokens: list[str] = []
+    for raw in _TOKEN_RE.findall(_normalize_rule_text(value)):
+        if len(raw) < 2 or raw in _RULE_STOP_WORDS:
+            continue
+        stem = raw[2:] if raw.startswith("ال") and len(raw) > 4 else raw
+        if stem in _RULE_STOP_WORDS or len(stem) < 2:
+            continue
+        if stem not in tokens:
+            tokens.append(stem)
+    return tokens
+
+
+def _detect_request_scopes(query: str, selected_tools: set[str] | None = None) -> set[str]:
+    """Deterministic scope detection (Gate 2) so rules never leak across unrelated domains."""
+    scopes: set[str] = {"general"}
+    tools_set = set(selected_tools or ())
+    text = _normalize_rule_text(query)
+
+    if any(t in tools_set for t in ("manage_file", "manage_file_batch", "read_text_file", "list_files", "search_files", "read_pdf_document")):
+        scopes.add("files")
+    if any("discord" in t for t in tools_set):
+        scopes.add("discord")
+    if any("whatsapp" in t for t in tools_set):
+        scopes.add("whatsapp")
+    if any("telegram" in t for t in tools_set):
+        scopes.add("telegram")
+    if any(t in tools_set for t in ("launch_application", "close_application", "find_open_desktop_windows", "steam_control")):
+        scopes.add("apps")
+    if any(t in tools_set for t in ("browser_control", "open_url", "search_web")):
+        scopes.add("browser")
+    if any(t in tools_set for t in ("local_timer_reminder", "save_commitment", "save_routine", "run_routine")):
+        scopes.add("schedule")
+
+    scope_markers = {
+        "files": ("ملف", "مجلد", "pdf", "سطح المكتب", "file", "folder", "txt", "document"),
+        "discord": ("ديسكورد", "تيكت", "تكت", "سيرفر", "روم", "discord", "ticket", "channel"),
+        "whatsapp": ("واتساب", "واتس", "كروب", "مجموعه", "whatsapp"),
+        "telegram": ("تليجرام", "تيليجرام", "تلغرام", "telegram"),
+        "apps": ("تطبيق", "برنامج", "لعبه", "فالورانت", "ستيم", "رايوت", "valorant", "riot", "steam", "notepad", "capcut"),
+        "browser": ("متصفح", "موقع", "يوتيوب", "صفحه", "رابط", "browser", "youtube", "website", "chrome", "brave"),
+        "schedule": ("اربعاء", "سبت", "احد", "اثنين", "ثلاثاء", "خميس", "جمعه", "دعوه", "موعد", "مشغول", "روتين", "تذكير", "schedule", "busy", "meeting", "routine"),
+    }
+    for scope, markers in scope_markers.items():
+        if any(m in text for m in markers):
+            scopes.add(scope)
+    return scopes
+
+
+def learn_rule(
+    scope: str,
+    when_trigger: str,
+    do_action: str,
+    verify_check: str = "",
+) -> dict[str, Any]:
+    """Store a user-confirmed behavioral rule (when / do / check) with promotion after 3 hits."""
+    clean_scope = _normalize_rule_scope(scope)
+    clean_when = " ".join(str(when_trigger or "").strip().split())[:220]
+    clean_do = " ".join(str(do_action or "").strip().split())[:320]
+    clean_check = " ".join(str(verify_check or "").strip().split())[:200]
+    if not clean_when or not clean_do:
+        return {"ok": False, "error": "Both when_trigger and do_action are required to save a behavioral rule."}
+    if _SECRET_PATTERN.search(f"{clean_when} {clean_do} {clean_check}"):
+        return {"ok": False, "error": "Refusing to store credentials or secret tokens in learned rules."}
+    trigger_tokens = _distinctive_tokens(clean_when)
+    if not trigger_tokens:
+        return {"ok": False, "error": "The 'when' condition is too vague; include at least one specific keyword or situation."}
+    trigger_norm = " ".join(trigger_tokens)[:160]
+    now = time.time()
+    promoted = False
+    with _LOCK, _connect() as conn:
+        existing = conn.execute(
+            "SELECT id, hits, status FROM learned_rules WHERE scope=? AND trigger_norm=?",
+            (clean_scope, trigger_norm),
+        ).fetchone()
+        if existing:
+            new_hits = int(existing["hits"]) + 1
+            new_status = "verified" if (new_hits >= 3 or existing["status"] == "verified") else "candidate"
+            promoted = existing["status"] != "verified" and new_status == "verified"
+            conn.execute(
+                "UPDATE learned_rules SET when_trigger=?, do_action=?, verify_check=?, hits=?, status=?, updated_at=? WHERE id=?",
+                (clean_when, clean_do, clean_check, new_hits, new_status, now, int(existing["id"])),
+            )
+            rule_id = int(existing["id"])
+        else:
+            new_hits = 1
+            new_status = "candidate"
+            cur = conn.execute(
+                """
+                INSERT INTO learned_rules(scope, when_trigger, do_action, verify_check, trigger_norm, status, hits, injections, created_at, updated_at)
+                VALUES(?, ?, ?, ?, ?, 'candidate', 1, 0, ?, ?)
+                """,
+                (clean_scope, clean_when, clean_do, clean_check, trigger_norm, now, now),
+            )
+            rule_id = int(cur.lastrowid)
+    try:
+        from modules.core.background_log import log_background_event
+        log_background_event(
+            "learned_rules",
+            "rule_promoted" if promoted else "rule_saved",
+            ok=True,
+            detail=f"rule#{rule_id} [{clean_scope}] ({new_status}, hits={new_hits}) when={clean_when[:80]}",
+            data={"rule_id": rule_id, "scope": clean_scope, "status": new_status, "hits": new_hits},
+        )
+    except Exception:
+        pass
+    promo_note = " (ترقّت تلقائياً إلى قاعدة مؤكَّدة verified!)" if promoted else ""
+    return {
+        "ok": True,
+        "rule_id": rule_id,
+        "scope": clean_scope,
+        "status": new_status,
+        "hits": new_hits,
+        "when_trigger": clean_when,
+        "do_action": clean_do,
+        "verify_check": clean_check,
+        "message": f"حُفظت القاعدة #{rule_id} [{clean_scope}]: عند «{clean_when}» ← «{clean_do}»{promo_note}.",
+    }
+
+
+def list_learned_rules(scope: str = "", limit: int = 30) -> list[dict[str, Any]]:
+    clean_scope = _normalize_rule_scope(scope) if str(scope or "").strip() else ""
+    cap = max(1, min(int(limit or 30), 100))
+    with _LOCK, _connect() as conn:
+        if clean_scope:
+            rows = conn.execute(
+                "SELECT * FROM learned_rules WHERE scope=? ORDER BY CASE WHEN status='verified' THEN 0 ELSE 1 END, hits DESC, updated_at DESC LIMIT ?",
+                (clean_scope, cap),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM learned_rules ORDER BY CASE WHEN status='verified' THEN 0 ELSE 1 END, hits DESC, updated_at DESC LIMIT ?",
+                (cap,),
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def delete_learned_rule(rule_id_or_query: str | int) -> dict[str, Any]:
+    raw = str(rule_id_or_query or "").strip()
+    if not raw:
+        return {"ok": False, "error": "حدّد رقم القاعدة أو جزءاً من نصها لحذفها."}
+    with _LOCK, _connect() as conn:
+        deleted_id: int | None = None
+        if raw.isdigit():
+            cur = conn.execute("DELETE FROM learned_rules WHERE id=?", (int(raw),))
+            if cur.rowcount > 0:
+                deleted_id = int(raw)
+        else:
+            norm = _normalize_rule_text(raw)
+            rows = conn.execute("SELECT id, when_trigger, do_action FROM learned_rules ORDER BY id DESC").fetchall()
+            for r in rows:
+                hay = _normalize_rule_text(f"{r['when_trigger']} {r['do_action']}")
+                if norm in hay:
+                    conn.execute("DELETE FROM learned_rules WHERE id=?", (int(r["id"]),))
+                    deleted_id = int(r["id"])
+                    break
+    if deleted_id is None:
+        return {"ok": False, "error": f"لم أجد قاعدة تطابق «{raw}»."}
+    try:
+        from modules.core.background_log import log_background_event
+        log_background_event("learned_rules", "rule_deleted", ok=True, detail=f"Deleted rule#{deleted_id}", data={"rule_id": deleted_id})
+    except Exception:
+        pass
+    return {"ok": True, "deleted_id": deleted_id, "message": f"تم حذف القاعدة #{deleted_id}."}
+
+
+def match_learned_rules(
+    query: str,
+    *,
+    selected_tools: set[str] | None = None,
+    limit: int = 3,
+    max_chars: int = 650,
+    record_usage: bool = True,
+) -> list[dict[str, Any]]:
+    """Deterministic 4-gate matcher: strict scope gate + token-overlap threshold + hard budget cap."""
+    q_tokens = set(_distinctive_tokens(query))
+    if not q_tokens:
+        return []
+    allowed_scopes = _detect_request_scopes(query, selected_tools)
+    placeholders = ",".join("?" for _ in allowed_scopes)
+    with _LOCK, _connect() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM learned_rules WHERE scope IN ({placeholders}) ORDER BY updated_at DESC LIMIT 200",
+            tuple(sorted(allowed_scopes)),
+        ).fetchall()
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for row in rows:
+        item = dict(row)
+        t_tokens = _distinctive_tokens(item["when_trigger"])
+        if not t_tokens:
+            continue
+        overlap = sum(1 for tok in t_tokens if tok in q_tokens)
+        if overlap == 0:
+            continue
+        ratio = overlap / len(t_tokens)
+        # Gate 3 (anti-false-positive threshold):
+        # - For multi-token triggers: require >= 2 distinctive hits (or 100% match if 1 token).
+        # - For single-token triggers: NEVER match inside 'general' scope (too broad), only inside an explicit domain scope.
+        if len(t_tokens) >= 2:
+            if overlap < 2 or ratio < 0.4:
+                continue
+        else:
+            if item["scope"] == "general":
+                continue
+        score = (20.0 if item["status"] == "verified" else 0.0) + (overlap * 10.0) + (ratio * 10.0) + min(float(item["hits"]), 5.0)
+        scored.append((score, item))
+
+    scored.sort(key=lambda pair: (pair[0], pair[1]["id"]), reverse=True)
+    selected: list[dict[str, Any]] = []
+    used_chars = 0
+    for score, item in scored:
+        if len(selected) >= max(1, int(limit)):
+            break
+        line_len = len(item["when_trigger"]) + len(item["do_action"]) + len(item["verify_check"]) + 36
+        if selected and used_chars + line_len > max_chars:
+            break
+        item["match_score"] = round(score, 1)
+        selected.append(item)
+        used_chars += line_len
+
+    if selected and record_usage:
+        now = time.time()
+        with _LOCK, _connect() as conn:
+            for item in selected:
+                conn.execute("UPDATE learned_rules SET injections = injections + 1, updated_at = ? WHERE id = ?", (now, int(item["id"])))
+        try:
+            from modules.core.background_log import log_background_event
+            log_background_event(
+                "learned_rules",
+                "rule_injected",
+                ok=True,
+                detail=f"Injected {len(selected)} rule(s): {[r['id'] for r in selected]}",
+                data={
+                    "rule_ids": [int(r["id"]) for r in selected],
+                    "scopes": [r["scope"] for r in selected],
+                    "scores": [r["match_score"] for r in selected],
+                },
+            )
+        except Exception:
+            pass
+    return selected
+
+
+def format_rules_for_prompt(rules: list[dict[str, Any]]) -> str:
+    """Gate 4 conditional framing: explicitly tells the model to apply ONLY when 'when' truly matches."""
+    if not rules:
+        return ""
+    lines = [
+        'LEARNED USER RULES (شرطية — طبّق القاعدة فقط إذا انطبق شرط "متى" فعلاً على طلب المستخدم الآن، وإلا تجاهلها تماماً):'
+    ]
+    for r in rules:
+        tag = "✓" if r.get("status") == "verified" else "•"
+        check_part = f" | تحقق: {r['verify_check']}" if r.get("verify_check") else ""
+        lines.append(f"- {tag} [#{r['id']} {r['scope']}] متى: {r['when_trigger']} ← افعل: {r['do_action']}{check_part}")
+    return "\n".join(lines)
+
+
 def learn_correction(
     domain: str,
-    heard_or_alias: str,
-    canonical: str,
+    heard_or_alias: str = "",
+    canonical: str = "",
     note: str = "",
+    *,
+    when_trigger: str = "",
+    do_action: str = "",
+    verify_check: str = "",
+    action: str = "",
 ) -> dict[str, Any]:
-    """Persist a user-confirmed correction, phonetic alias, or behavioral rule."""
+    """Persist a user-confirmed phonetic alias OR scoped behavioral rule (when/do/check)."""
+    act = str(action or "").strip().lower()
+    if act == "list_rules":
+        rules = list_learned_rules(scope=domain if domain and domain != "general" else "")
+        if not rules:
+            return {"ok": True, "rules": [], "message": "لا توجد قواعد سلوكية محفوظة بعد."}
+        summary = "\n".join(f"#{r['id']} [{r['scope']}] ({r['status']}) متى: {r['when_trigger']} ← افعل: {r['do_action']}" for r in rules[:15])
+        return {"ok": True, "rules": rules, "message": summary}
+    if act == "delete_rule":
+        return delete_learned_rule(when_trigger or heard_or_alias or canonical)
+    if act == "save_rule" or (str(when_trigger or "").strip() and str(do_action or "").strip()):
+        return learn_rule(domain, when_trigger, do_action, verify_check)
     clean_domain = re.sub(r"[^a-z0-9_]", "", str(domain or "general").strip().lower()) or "general"
     raw_alias = " ".join(str(heard_or_alias or "").strip().split())[:120]
     clean_canonical = " ".join(str(canonical or "").strip().split())[:260]
@@ -156,10 +482,16 @@ def recent_context(limit: int = 12) -> str:
         ).fetchall()
         events = conn.execute("SELECT kind,summary,ok FROM events ORDER BY id DESC LIMIT 8").fetchall()
         tasks = conn.execute("SELECT title,status FROM tasks WHERE status IN ('active','waiting') ORDER BY updated_at DESC LIMIT 8").fetchall()
+        top_rules = conn.execute(
+            "SELECT id, scope, when_trigger, do_action, verify_check, status FROM learned_rules "
+            "ORDER BY CASE WHEN status='verified' THEN 0 ELSE 1 END, hits DESC, updated_at DESC LIMIT 5"
+        ).fetchall()
     lines = [f"- learned_correction: {c['value']}" for c in corrections]
     lines += [f"- {r['kind']} {r['key']}: {r['value']}" for r in rows]
     lines += [f"- recent {e['kind']} ({'success' if e['ok'] else 'failure' if e['ok'] is not None else 'pending'}): {e['summary']}" for e in reversed(events)]
     lines += [f"- active task ({t['status']}): {t['title']}" for t in tasks]
+    if top_rules:
+        lines.append(format_rules_for_prompt([dict(r) for r in top_rules]))
     return "\n".join(lines)
 
 
