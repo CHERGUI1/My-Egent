@@ -139,6 +139,21 @@ def get_email_watcher_config() -> dict[str, object]:
     }
 
 
+def get_tv_ip() -> str:
+    """Return the configured local Smart TV IP address (e.g. 192.168.11.103), or empty string."""
+    raw = get_setting("JARVIS_TV_IP", "").strip()
+    return raw if raw and not _is_placeholder(raw) else ""
+
+
+def get_tv_adb_port() -> int:
+    """Return the configured Smart TV ADB TCP port (default 5555)."""
+    try:
+        port = int(get_setting("JARVIS_TV_ADB_PORT", "5555") or "5555")
+    except ValueError:
+        port = 5555
+    return max(1, min(port, 65535))
+
+
 def _model_list(value: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(item.strip() for item in value.split(",") if item.strip()))
 
