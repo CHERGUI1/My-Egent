@@ -68,6 +68,10 @@ class FakeAdbClient:
         if "input keyevent 224" in command:
             self.sleeping = False
             return ""
+        if command.startswith("service call audio 3 i32 3 i32 "):
+            parts = command.split()
+            self.volume = max(0, min(100, int(parts[7])))
+            return "Result: Parcel(00000000    '....')"
         if "input keyevent 24" in command:
             self.volume = min(100, self.volume + command.count("input keyevent 24"))
             return ""
@@ -139,6 +143,7 @@ def test_adb_tcp_wire_protocol_roundtrip_over_loopback() -> None:
 
 def test_status_key_and_set_volume_verify_actual_tv_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("JARVIS_WORK_DIR", str(tmp_path / "work"))
+    tv._CACHED_PACKAGES.clear()
     fake = FakeAdbClient(volume=10)
 
     st = tv.control_tv("status", tv_ip="192.168.11.103", adb_factory=lambda ip, p: fake)
@@ -148,10 +153,11 @@ def test_status_key_and_set_volume_verify_actual_tv_state(monkeypatch: pytest.Mo
     assert st["display_on"] is True
     assert fake.closed is True
 
-    vol = tv.control_tv("set_volume", value="15", tv_ip="192.168.11.103", adb_factory=lambda ip, p: fake)
+    vol = tv.control_tv("set_volume", value="50", tv_ip="192.168.11.103", adb_factory=lambda ip, p: fake)
     assert vol["ok"] is True
     assert vol["before"] == 10
-    assert vol["volume"] == 15
+    assert vol["volume"] == 50
+    assert vol["method"] == "binder_audio"
 
     skip = tv.control_tv("skip_ad", tv_ip="192.168.11.103", adb_factory=lambda ip, p: fake)
     assert skip["ok"] is True
@@ -163,6 +169,7 @@ def test_status_key_and_set_volume_verify_actual_tv_state(monkeypatch: pytest.Mo
 
 def test_open_app_and_play_youtube_search_wakes_tv_and_launches_video(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("JARVIS_WORK_DIR", str(tmp_path / "work"))
+    tv._CACHED_PACKAGES.clear()
     fake = FakeAdbClient(sleeping=True)
 
     opened = tv.control_tv("open_app", target="نتفليكس", tv_ip="192.168.11.103", adb_factory=lambda ip, p: fake)
@@ -170,7 +177,7 @@ def test_open_app_and_play_youtube_search_wakes_tv_and_launches_video(monkeypatc
     assert opened["package"] == "com.netflix.mediaclient"
     assert any("input keyevent 224" in c for c in fake.commands)
 
-    # Play YouTube by Arabic query (e.g. kids video for little brother)
+    # Play YouTube by Arabic query (e.g. kids video for little brother) — uses cached package list!
     fake2 = FakeAdbClient(sleeping=True)
     yt = tv.control_tv(
         "play_youtube",
@@ -192,6 +199,7 @@ def test_open_app_and_play_youtube_search_wakes_tv_and_launches_video(monkeypatc
     assert yt["active_app"] == "com.google.android.youtube.tv"
     assert any("https://www.youtube.com/watch?v=dQw4w9WgXcQ" in c for c in fake2.commands)
     assert any("com.google.android.youtube.tv" in c for c in fake2.commands)
+    assert not any("pm list packages" in c for c in fake2.commands)
 
 
 def test_type_rejects_arabic_honestly_and_escapes_ascii_spaces(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

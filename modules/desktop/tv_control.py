@@ -43,6 +43,8 @@ _A_AUTH = 0x48545541
 _TV_LOCK = threading.RLock()
 _CACHED_TV_IP: str = ""
 _CACHED_AVTRANSPORT_URL: str = ""
+_CACHED_PACKAGES: dict[str, tuple[float, list[str]]] = {}
+_PACKAGE_CACHE_TTL_SECONDS = 600.0
 _MEDIA_SERVER_LOCK = threading.Lock()
 _ACTIVE_MEDIA_SERVER: "_SingleFileMediaServer | None" = None
 
@@ -118,10 +120,11 @@ _RAW_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 class AdbTcpClient:
     """Minimal, self-contained pure-Python ADB TCP client for local Android TV control."""
 
-    def __init__(self, ip: str, port: int = 5555, timeout: float = 6.0) -> None:
+    def __init__(self, ip: str, port: int = 5555, timeout: float = 15.0, connect_timeout: float = 3.5) -> None:
         self.ip = str(ip).strip()
         self.port = int(port)
         self.timeout = float(timeout)
+        self.connect_timeout = float(connect_timeout)
         self.sock: socket.socket | None = None
         self._next_local_id = 1
         self.banner = ""
@@ -134,7 +137,7 @@ class AdbTcpClient:
         self.close()
 
     def connect(self) -> str:
-        sock = socket.create_connection((self.ip, self.port), timeout=self.timeout)
+        sock = socket.create_connection((self.ip, self.port), timeout=self.connect_timeout)
         sock.settimeout(self.timeout)
         self.sock = sock
         self._send(_A_CNXN, 0x01000000, 65536, b"host::jarvis-tv\x00")
@@ -440,9 +443,12 @@ class _SingleFileMediaServer:
         self.token = secrets.token_urlsafe(18)
         self.mime_type = mimetypes.guess_type(self.file_path.name)[0] or "application/octet-stream"
         self.bind_ip = bind_ip
+        self.hit_count = 0
+        self.bytes_served = 0
         expected_path = f"/{self.token}/{urllib.parse.quote(self.file_path.name)}"
         target_file = self.file_path
         mime = self.mime_type
+        owner = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -453,6 +459,7 @@ class _SingleFileMediaServer:
                 if req_path != expected_path or not target_file.is_file():
                     self.send_error(404)
                     return
+                owner.hit_count += 1
                 total = target_file.stat().st_size
                 range_hdr = self.headers.get("Range")
                 start, end = 0, total - 1
@@ -486,6 +493,7 @@ class _SingleFileMediaServer:
                             if not chunk:
                                 break
                             self.wfile.write(chunk)
+                            owner.bytes_served += len(chunk)
                             remaining -= len(chunk)
                 except OSError:
                     pass
@@ -583,20 +591,29 @@ def _open_adb(
     *,
     adb_factory: Callable[[str, int], AdbTcpClient] | None = None,
 ) -> AdbTcpClient:
-    factory = adb_factory or (lambda host, p: AdbTcpClient(host, p, timeout=6.0))
+    factory = adb_factory or (lambda host, p: AdbTcpClient(host, p, timeout=15.0, connect_timeout=3.5))
     client = factory(ip, port)
     client.connect()
     return client
 
 
-def _get_installed_packages(adb: AdbTcpClient) -> list[str]:
+def _get_installed_packages(adb: AdbTcpClient, *, ip: str = "", force_refresh: bool = False) -> list[str]:
+    cache_key = str(ip or getattr(adb, "ip", "") or "").strip()
+    now_ts = time.monotonic()
+    if cache_key and not force_refresh:
+        cached = _CACHED_PACKAGES.get(cache_key)
+        if cached and (now_ts - cached[0]) < _PACKAGE_CACHE_TTL_SECONDS:
+            return list(cached[1])
     raw = adb.shell("pm list packages")
     pkgs = []
     for line in raw.splitlines():
         s = line.strip()
         if s.startswith("package:"):
             pkgs.append(s[8:].strip())
-    return sorted(set(pkgs))
+    result = sorted(set(pkgs))
+    if cache_key and result:
+        _CACHED_PACKAGES[cache_key] = (now_ts, result)
+    return result
 
 
 def _wake_if_sleeping(adb: AdbTcpClient) -> bool:
@@ -721,7 +738,7 @@ def control_tv(
                 return result
 
             if clean_action == "apps":
-                pkgs = _get_installed_packages(adb)
+                pkgs = _get_installed_packages(adb, ip=ip, force_refresh=True)
                 friendly = [
                     p for p in pkgs
                     if not p.startswith(("com.android.providers", "com.android.cts", "android.ext", "com.google.android.gsf"))
@@ -790,23 +807,35 @@ def control_tv(
                 desired = min(desired, max_v)
                 if cur is None:
                     return {"ok": False, "error": "تعذّرت قراءة مستوى الصوت الحالي للتلفاز."}
-                diff = desired - cur
-                if diff != 0:
-                    code = 24 if diff > 0 else 25
-                    steps = min(abs(diff), 40)
-                    # Batch in chunks of 10 so Android processes every step cleanly
-                    done = 0
-                    while done < steps:
-                        chunk = min(10, steps - done)
-                        adb.shell(" && ".join(f"input keyevent {code}" for _ in range(chunk)))
-                        done += chunk
-                after = _parse_stream_music_volume(adb.shell("dumpsys audio | grep -A 6 'STREAM_MUSIC:'"))
+                method_used = "noop"
+                if desired != cur:
+                    # Fast path (0.15s): direct Android 7.0 IAudioService.setStreamVolume Binder call
+                    # streamType=3 (STREAM_MUSIC), index=desired, flags=1 (FLAG_SHOW_UI), callingPackage=com.android.shell
+                    binder_out = adb.shell(f"service call audio 3 i32 3 i32 {desired} i32 1 s16 com.android.shell")
+                    after = _parse_stream_music_volume(adb.shell("dumpsys audio | grep -A 6 'STREAM_MUSIC:'"))
+                    if after.get("volume") == desired or ("Parcel(00000000" in binder_out and after.get("volume") != cur):
+                        method_used = "binder_audio"
+                    else:
+                        # Safe fallback for non-Android-7 devices: small stepped keyevent batches
+                        method_used = "keyevent_fallback"
+                        cur_now = after.get("volume") if after.get("volume") is not None else cur
+                        diff = desired - cur_now
+                        code = 24 if diff > 0 else 25
+                        steps = min(abs(diff), 25)
+                        done = 0
+                        while done < steps:
+                            chunk = min(4, steps - done)
+                            adb.shell(" && ".join(f"input keyevent {code}" for _ in range(chunk)))
+                            done += chunk
+                        after = _parse_stream_music_volume(adb.shell("dumpsys audio | grep -A 6 'STREAM_MUSIC:'"))
+                else:
+                    after = before
                 log_background_event(
                     "tv_control",
                     "volume_set",
                     ok=True,
-                    detail=f"from={cur} target={desired} actual={after.get('volume')}",
-                    data={"ip": ip, "before": cur, "target": desired, "after": after.get("volume")},
+                    detail=f"from={cur} target={desired} actual={after.get('volume')} method={method_used}",
+                    data={"ip": ip, "before": cur, "target": desired, "after": after.get("volume"), "method": method_used},
                 )
                 return {
                     "ok": True,
@@ -815,6 +844,7 @@ def control_tv(
                     "target": desired,
                     "volume": after.get("volume"),
                     "muted": after.get("muted"),
+                    "method": method_used,
                     "message": f"تم تعديل صوت التلفاز من {cur} إلى {after.get('volume')}/{max_v}.",
                 }
 
@@ -822,7 +852,7 @@ def control_tv(
                 app_name = str(target or value or "").strip()
                 if not app_name:
                     return {"ok": False, "error": "حدّد اسم التطبيق الذي تريد فتحه على التلفاز (مثل YouTube أو Netflix أو VLC)."}
-                pkgs = _get_installed_packages(adb)
+                pkgs = _get_installed_packages(adb, ip=ip)
                 pkg = _resolve_app_package(app_name, pkgs)
                 if not pkg:
                     return {
@@ -871,7 +901,7 @@ def control_tv(
                     video_title = picked.get("title") or query_or_url
                     video_url = picked["url"]
 
-                pkgs = _get_installed_packages(adb)
+                pkgs = _get_installed_packages(adb, ip=ip)
                 yt_pkg = _resolve_app_package("youtube", pkgs) or "com.google.android.youtube.tv"
                 _wake_if_sleeping(adb)
                 am_cmd = (
@@ -944,47 +974,66 @@ def control_tv(
             if clean_action == "cast_media" and cast_file is not None:
                 srv = _start_single_file_server(cast_file, ip)
                 cast_via = ""
-                av_url = _CACHED_AVTRANSPORT_URL
-                if not av_url:
-                    ssdp = discover_tv_ssdp(timeout=1.4, target_ip=ip)
-                    av_url = ssdp.get("avtransport_url", "")
-                    if av_url:
-                        _CACHED_AVTRANSPORT_URL = av_url
+                is_av = srv.mime_type.startswith(("video/", "audio/"))
 
-                if av_url:
-                    escaped_uri = html_lib.escape(srv.url)
-                    ok_set, _ = _soap_avtransport(
-                        av_url,
-                        "SetAVTransportURI",
-                        f"<InstanceID>0</InstanceID><CurrentURI>{escaped_uri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>",
-                    )
-                    if ok_set:
-                        ok_play, _ = _soap_avtransport(
-                            av_url,
-                            "Play",
-                            "<InstanceID>0</InstanceID><Speed>1</Speed>",
-                        )
-                        if ok_play:
-                            cast_via = "dlna_upnp"
+                # For video/audio, prefer VLC directly over ADB when installed (supports HTTP Range seeking
+                # reliably without depending on EShare's ephemeral UPnP port); for images or if VLC is absent,
+                # try multicast SSDP UPnP AVTransport first then fall back to Android VIEW intent.
+                pkgs = _get_installed_packages(adb, ip=ip)
+                has_vlc = "org.videolan.vlc" in pkgs
 
-                if not cast_via:
-                    # Clean fallback: stream directly to VLC on the TV over ADB!
+                if is_av and has_vlc:
                     _wake_if_sleeping(adb)
-                    pkgs = _get_installed_packages(adb)
-                    vlc_pkg = "org.videolan.vlc" if "org.videolan.vlc" in pkgs else ""
-                    pkg_flag = f" -p {shlex.quote(vlc_pkg)}" if vlc_pkg else ""
                     adb.shell(
                         f"am start -a android.intent.action.VIEW "
-                        f"-d {shlex.quote(srv.url)} -t {shlex.quote(srv.mime_type)}{pkg_flag}"
+                        f"-d {shlex.quote(srv.url)} -t {shlex.quote(srv.mime_type)} -p org.videolan.vlc"
                     )
-                    cast_via = "adb_vlc" if vlc_pkg else "adb_view"
+                    cast_via = "adb_vlc"
+                else:
+                    av_url = _CACHED_AVTRANSPORT_URL
+                    if not av_url:
+                        ssdp = discover_tv_ssdp(timeout=1.4)
+                        av_url = ssdp.get("avtransport_url", "")
+                        if av_url:
+                            _CACHED_AVTRANSPORT_URL = av_url
+
+                    if av_url:
+                        escaped_uri = html_lib.escape(srv.url)
+                        ok_set, _ = _soap_avtransport(
+                            av_url,
+                            "SetAVTransportURI",
+                            f"<InstanceID>0</InstanceID><CurrentURI>{escaped_uri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>",
+                        )
+                        if ok_set:
+                            ok_play, _ = _soap_avtransport(
+                                av_url,
+                                "Play",
+                                "<InstanceID>0</InstanceID><Speed>1</Speed>",
+                            )
+                            if ok_play:
+                                cast_via = "dlna_upnp"
+
+                    if not cast_via:
+                        _wake_if_sleeping(adb)
+                        pkg_flag = " -p org.videolan.vlc" if has_vlc else ""
+                        adb.shell(
+                            f"am start -a android.intent.action.VIEW "
+                            f"-d {shlex.quote(srv.url)} -t {shlex.quote(srv.mime_type)}{pkg_flag}"
+                        )
+                        cast_via = "adb_vlc" if has_vlc else "adb_view"
+
+                # Wait briefly (up to 2.0s in real runs) to check if the TV actually fetched bytes from our LAN server.
+                if adb_factory is None:
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and srv.hit_count == 0:
+                        time.sleep(0.2)
 
                 log_background_event(
                     "tv_control",
                     "media_cast",
                     ok=True,
-                    detail=f"file={cast_file.name} via={cast_via}",
-                    data={"ip": ip, "filename": cast_file.name, "mime": srv.mime_type, "via": cast_via},
+                    detail=f"file={cast_file.name} via={cast_via} hits={srv.hit_count}",
+                    data={"ip": ip, "filename": cast_file.name, "mime": srv.mime_type, "via": cast_via, "tv_hits": srv.hit_count},
                 )
                 return {
                     "ok": True,
@@ -992,7 +1041,12 @@ def control_tv(
                     "filename": cast_file.name,
                     "mime_type": srv.mime_type,
                     "via": cast_via,
-                    "message": f"تم إرسال الملف «{cast_file.name}» للعرض على التلفاز (عبر {cast_via}).",
+                    "tv_fetched": srv.hit_count > 0,
+                    "message": (
+                        f"تم إرسال «{cast_file.name}» وبدأ التلفاز فعلاً بسحب الملف وتشغيله (عبر {cast_via})."
+                        if srv.hit_count > 0
+                        else f"تم إرسال «{cast_file.name}» إلى التلفاز (عبر {cast_via}). إن لم يبدأ العرض خلال ثوانٍ تحقق من تطبيق VLC على شاشة التلفاز."
+                    ),
                 }
 
             return {
@@ -1002,5 +1056,9 @@ def control_tv(
                     "الإجراءات المدعومة: status, apps, key, set_volume, open_app, play_youtube, skip_ad, open_url, type, cast_media."
                 ),
             }
+        except Exception as exc:
+            err = f"تعذّر إتمام أمر التلفاز ({clean_action}): {type(exc).__name__}: {exc}"
+            log_background_event("tv_control", "command_failed", ok=False, detail=err, data={"ip": ip, "action": clean_action})
+            return {"ok": False, "ip": ip, "action": clean_action, "error": err}
         finally:
             adb.close()
