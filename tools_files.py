@@ -38,33 +38,44 @@ def _approved_roots() -> list[Path]:
     return [Path(grant["path"]).resolve() for grant in folder_policy.list_grants()]
 
 
-def _redirect_shadowed_desktop(candidate: Path) -> Path:
-    """When Windows uses OneDrive\\Desktop as the real Desktop, remap ungranted bare/missing ~/Desktop paths to it."""
+def _redirect_shadowed_known_folder(candidate: Path) -> Path:
+    """When Windows redirects Desktop/Documents/etc. to OneDrive, remap ungranted bare/missing ~/Folder paths to it."""
+    known_names = ("desktop", "documents", "downloads", "pictures", "videos", "music")
     try:
         resolved = candidate.resolve()
-        home_desktop = (Path.home() / "Desktop").resolve()
-        real_desktop = get_desktop_path().resolve()
-        if real_desktop == home_desktop:
+        for name in known_names:
+            home_dir = (Path.home() / name.title()).resolve()
+            real_dir = (
+                get_desktop_path().resolve()
+                if name == "desktop"
+                else (folder_policy._known_folder_path(name) or home_dir).resolve()
+            )
+            if real_dir == home_dir:
+                continue
+            try:
+                rel = resolved.relative_to(home_dir)
+            except ValueError:
+                continue
+            # If the user explicitly granted ~/Folder, respect it.
+            if folder_policy.authorize(resolved, "read") is not None:
+                return resolved
+            remapped = (real_dir / rel).resolve()
+            # Only redirect the bare ~/Folder itself, OR a non-existent child path that exists/belongs on OneDrive\Folder.
+            # Never redirect real existing files/subfolders inside ~/Folder (like a repo cloned on ~/Desktop).
+            if resolved == home_dir:
+                if folder_policy.authorize(real_dir, "read") is not None:
+                    return real_dir
+                return resolved
+            if not resolved.exists() and (remapped.exists() or folder_policy.authorize(real_dir, "read") is not None):
+                return remapped
             return resolved
-        try:
-            rel = resolved.relative_to(home_desktop)
-        except ValueError:
-            return resolved
-        # If the user explicitly granted ~/Desktop, respect it.
-        if folder_policy.authorize(resolved, "read") is not None:
-            return resolved
-        remapped = (real_desktop / rel).resolve()
-        # Only redirect the bare ~/Desktop folder itself, OR a non-existent child path that exists/belongs on OneDrive\Desktop.
-        # Never redirect real existing files/subfolders inside ~/Desktop (like a repo cloned on ~/Desktop).
-        if resolved == home_desktop:
-            if folder_policy.authorize(real_desktop, "read") is not None:
-                return real_desktop
-            return resolved
-        if not resolved.exists() and (remapped.exists() or folder_policy.authorize(real_desktop, "read") is not None):
-            return remapped
     except OSError:
         pass
     return candidate
+
+
+def _redirect_shadowed_desktop(candidate: Path) -> Path:
+    return _redirect_shadowed_known_folder(candidate)
 
 
 def _ungranted_target(value: str | None) -> Path:
@@ -87,8 +98,8 @@ def _ungranted_target(value: str | None) -> Path:
 
 def _ungranted_result(path: str | Path, operation: str, tool: str, arguments: dict[str, Any], *, field: str = "path") -> dict[str, Any]:
     target = Path(path).resolve()
-    folder_policy.record_rejection(target, operation)
     if folder_policy.batch_file_access_active():
+        folder_policy.record_rejection(target, operation)
         error = (
             f"المسار {target} محمي دائماً ولا يمكن منحه."
             if folder_policy._protected(target)
@@ -99,6 +110,38 @@ def _ungranted_result(path: str | Path, operation: str, tool: str, arguments: di
             "batch_authorization_failed": True,
             "error": error,
         }
+    expects_existing = field == "path" and (
+        tool in {"read_text_file", "read_pdf_document", "open_file", "prepare_attachment", "list_files", "search_files"}
+        or (tool == "manage_file" and str(arguments.get("operation", "")).lower() in {"copy", "move", "delete"})
+    )
+    if (
+        expects_existing
+        and not folder_policy._protected(target)
+        and not any(part.lower() in EXCLUDED_DIRECTORIES for part in target.parts)
+        and target.name.lower() not in EXCLUDED_FILENAMES
+        and not target.exists()
+        and (
+            folder_policy.authorize(target, operation) is not None
+            or folder_policy.authorize(target, "read") is not None
+        )
+    ):
+        similar = _similar_entries(target.parent, target.name) if target.parent.is_dir() else []
+        hint = f" — ملفات مشابهة موجودة في المجلد: {', '.join(similar)}" if similar else ""
+        log_background_event(
+            "tools_files",
+            "file_not_found_in_granted_folder",
+            ok=False,
+            detail=f"Missing {target.name} in granted {target.parent.name} ({tool})",
+            data={"path": str(target), "tool": tool, "similar_files": similar},
+        )
+        return {
+            "ok": False,
+            "file_not_found": True,
+            "path": str(target),
+            "similar_files": similar,
+            "error": f"الملف أو المجلد غير موجود في المسار الممنوح: {target}{hint}",
+        }
+    folder_policy.record_rejection(target, operation)
     if folder_policy._protected(target):
         return {"ok": False, "error": f"المسار {target} محمي دائماً ولا يمكن منحه."}
     request = folder_policy.create_access_request(target, operation, tool, {**arguments, "_folder_requested_field": field})
@@ -445,6 +488,8 @@ def _resolve_mutation_target(value: str, *, default_to_desktop: bool = True, per
     if not requested:
         return None
     candidate = Path(os.path.expandvars(requested)).expanduser()
+    if candidate.is_absolute():
+        candidate = _redirect_shadowed_known_folder(candidate)
     if candidate.exists():
         return _resolve_approved_path(str(candidate), permission=permission)
 
@@ -458,10 +503,14 @@ def _resolve_mutation_target(value: str, *, default_to_desktop: bool = True, per
             candidate = get_desktop_path() / candidate
         else:
             candidate = PROJECT_ROOT / candidate
+    candidate = candidate.resolve()
+    # If alias expansion (e.g. "Documents" -> OneDrive\Documents) resolved to an existing granted directory/file,
+    # authorize it directly instead of climbing to its ungranted parent (e.g. OneDrive).
+    if candidate.exists():
+        return _resolve_approved_path(str(candidate), permission=permission)
     # Keep all missing path components.  The old code walked upward to the
     # nearest existing parent, then appended only candidate.name, silently
     # changing e.g. Desktop/a/b/file.txt into Desktop/file.txt.
-    candidate = candidate.resolve()
     ancestor = candidate.parent
     while not ancestor.exists() and ancestor != ancestor.parent:
         ancestor = ancestor.parent

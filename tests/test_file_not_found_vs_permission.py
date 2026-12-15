@@ -83,3 +83,57 @@ def test_shadowed_home_desktop_remaps_to_granted_onedrive_desktop(monkeypatch, t
         assert read_res["ok"] is True
         assert "اللهم بارك" in read_res["content"]
 
+
+def test_move_file_to_documents_alias_and_missing_extension_no_fake_permission_card(monkeypatch, tmp_path):
+    with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+        root = Path(temp)
+        monkeypatch.setenv("JARVIS_WORK_DIR", str(tmp_path / "work"))
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+        monkeypatch.setattr(folder_policy, "policy_path", lambda: tmp_path / "local" / "JARVIS" / "folder-permissions.json")
+
+        fake_home = root / "user_home"
+        empty_docs = fake_home / "Documents"
+        onedrive_desktop = fake_home / "OneDrive" / "Desktop"
+        onedrive_docs = fake_home / "OneDrive" / "Documents"
+        empty_docs.mkdir(parents=True)
+        onedrive_desktop.mkdir(parents=True)
+        onedrive_docs.mkdir(parents=True)
+
+        src = onedrive_desktop / "games.txt"
+        src.write_text("Valorant\n", encoding="utf-8")
+
+        folder_policy.add_grant(str(onedrive_desktop), "full")
+        folder_policy.add_grant(str(onedrive_docs), "read_write")
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        monkeypatch.setattr(tools_files, "get_desktop_path", lambda: onedrive_desktop)
+        monkeypatch.setattr(
+            folder_policy,
+            "_known_folder_path",
+            lambda name: {"desktop": onedrive_desktop, "documents": onedrive_docs}.get(name),
+        )
+
+        # 1) Missing extension ("Desktop/games") inside granted Desktop must return file_not_found + similar_files, NOT a permission card!
+        missing = tools_files.manage_file("move", "Desktop/games", "Documents")
+        assert missing["ok"] is False
+        assert missing.get("file_not_found") is True
+        assert not missing.get("awaiting_approval")
+        assert "games.txt" in missing.get("similar_files", [])
+        assert folder_policy.list_access_requests() == []
+
+        # 2) Exact file with destination alias "Documents" (whose parent OneDrive is NOT granted) must move directly!
+        moved = tools_files.manage_file("move", "Desktop/games.txt", "Documents")
+        assert moved["ok"] is True
+        assert not src.exists()
+        assert (onedrive_docs / "games.txt").read_text(encoding="utf-8") == "Valorant\n"
+        assert folder_policy.list_access_requests() == []
+
+        # 3) Shadowed C:\Users\<user>\Documents destination also remaps cleanly to granted OneDrive\Documents.
+        src2 = onedrive_desktop / "دعاء.txt"
+        src2.write_text("اللهم يسر", encoding="utf-8")
+        moved2 = tools_files.manage_file("move", str(src2), str(empty_docs))
+        assert moved2["ok"] is True
+        assert not src2.exists()
+        assert (onedrive_docs / "دعاء.txt").read_text(encoding="utf-8") == "اللهم يسر"
+        assert folder_policy.list_access_requests() == []
+
+
