@@ -705,6 +705,35 @@ TOOL_DECLARATIONS = [
 
             {
 
+                "name": "send_telegram_file",
+
+                "description": (
+                    "Stage a PIN-protected delivery of a local file from an already-granted PC folder to Sir's locked Telegram chat "
+                    "(TELEGRAM_ALLOWED_CHAT_ID only, up to 20 MB). NEVER sends the file immediately: first verifies folder_policy read access "
+                    "(strictly refusing ungranted or protected folders), then sends a 2-minute PIN confirmation card to Telegram. "
+                    "Use whenever Sir asks JARVIS to send him a PC file (e.g. 'أرسل لي ملف دعاء', 'send me the file', 'أرسله لي')."
+                ),
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "path": {"type": "STRING", "description": "Exact path or filename (e.g. 'Desktop/دعاء.txt' or 'دعاء') inside a granted folder."},
+
+                        "caption": {"type": "STRING", "description": "Optional short caption for the file."},
+
+                    },
+
+                    "required": ["path"],
+
+                },
+
+            },
+
+            {
+
                 "name": "send_discord_message",
 
                 "description": "Send a text message or image/file to a Discord server channel or user DM. Target may be a channel name, Server/#channel, or numeric ID. Default server is 'khass smiya'. Leave blank for the default server channel.",
@@ -2640,7 +2669,7 @@ _VOICE_TOOL_NAMES = {
     "send_whatsapp_voice_note", "play_whatsapp_voice_note", "transcribe_whatsapp_voice_note",
     "stop_whatsapp_voice_note", "get_whatsapp_group_digest", "manage_whatsapp_watched_groups",
     "inspect_whatsapp_study_image",
-    "send_discord_message", "check_discord_messages", "discord_control", "send_telegram_message",
+    "send_discord_message", "check_discord_messages", "discord_control", "send_telegram_message", "send_telegram_file",
     "check_recent_emails", "get_email_watcher_status",
     # Persistent reminders, commitments, memory, routines, interests & video studio
     "local_timer_reminder", "acknowledge_reminder", "save_commitment",
@@ -3955,6 +3984,13 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
         "send_telegram_message": lambda: __import__(
             "modules.core.telegram_service", fromlist=["send_telegram_message"]
         ).send_telegram_message(str(arguments.get("message", ""))),
+
+        "send_telegram_file": lambda: __import__(
+            "modules.core.telegram_service", fromlist=["request_telegram_file_send"]
+        ).request_telegram_file_send(
+            str(arguments.get("path", "")),
+            str(arguments.get("caption", "")),
+        ),
 
         "send_discord_message": lambda: discord_service.send_discord_message(
 

@@ -105,6 +105,16 @@ def get_telegram_allowed_chat_ids() -> tuple[str, ...]:
     return tuple(dict.fromkeys(ids))
 
 
+def get_telegram_file_pin() -> str:
+    """Return the secret PIN required to approve remote Telegram file sends, or '' if unset."""
+    raw = get_secret("JARVIS_FILE_SEND_PIN").strip()
+    if not raw or raw == "your_pin_here":
+        return ""
+    if any(ch.isspace() for ch in raw) or len(raw) < 4 or len(raw) > 32:
+        return ""
+    return raw
+
+
 def get_email_watcher_config() -> dict[str, object]:
     """Return read-only IMAP email security watcher configuration."""
     address = get_setting("JARVIS_EMAIL_ADDRESS", "").strip()

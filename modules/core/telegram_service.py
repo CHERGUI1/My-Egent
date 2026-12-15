@@ -15,6 +15,7 @@ import html
 import json
 import os
 import re
+import secrets
 import threading
 import time
 from pathlib import Path
@@ -28,6 +29,7 @@ from config import (
     get_api_keys,
     get_telegram_allowed_chat_ids,
     get_telegram_bot_token,
+    get_telegram_file_pin,
     get_telegram_learn_bot_token,
 )
 from modules.core.background_log import log_background_event, read_recent_background_events
@@ -36,7 +38,12 @@ _ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 _API_BASE = "https://api.telegram.org"
 _MAX_MESSAGE_CHARS = 3_800
 _MAX_VOICE_BYTES = 10 * 1024 * 1024  # 10 MB safety cap
+_MAX_DOCUMENT_BYTES = 20 * 1024 * 1024  # 20 MB Telegram/local safety cap
 _POLL_TIMEOUT_SECONDS = 25
+_PIN_CHALLENGE_TTL_SECONDS = 120.0
+_PIN_MAX_ATTEMPTS = 3
+_PIN_LOCKOUT_SECONDS = 900.0
+_PIN_CANCEL_WORDS = {"/cancel", "cancel", "إلغاء", "الغاء"}
 
 _STATE_LOCK = threading.RLock()
 _STOP_EVENT = threading.Event()
@@ -44,6 +51,8 @@ _THREAD: threading.Thread | None = None
 _RUNNING = False
 _LEARN_THREAD: threading.Thread | None = None
 _LEARN_RUNNING = False
+_PENDING_PIN_ACTIONS: dict[str, dict[str, Any]] = {}
+_PIN_LOCKED_UNTIL: dict[str, float] = {}
 
 
 def _work_dir(work_dir: Path | None = None) -> Path:
@@ -302,6 +311,620 @@ def send_telegram_message(
         "message_id": message_ids[-1],
         "message_ids": message_ids,
         "message": f"Telegram message sent and verified (message_id={message_ids[-1]}).",
+    }
+
+
+def reset_pin_gate_state() -> None:
+    """Clear in-memory pending PIN challenges and lockouts (primarily for tests/reset)."""
+    with _STATE_LOCK:
+        _PENDING_PIN_ACTIONS.clear()
+        _PIN_LOCKED_UNTIL.clear()
+
+
+def _format_file_size(size_bytes: int) -> str:
+    size = max(0, int(size_bytes))
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.2f} MB"
+
+
+def _delete_telegram_message(
+    token: str,
+    chat_id: str,
+    message_id: int | None,
+    *,
+    client: httpx.Client | None = None,
+) -> bool:
+    """Best-effort delete a Telegram message (used immediately after receiving a PIN)."""
+    if not token or not chat_id or not message_id:
+        return False
+    res = _api_call(
+        token,
+        "deleteMessage",
+        {"chat_id": str(chat_id), "message_id": int(message_id)},
+        timeout=8.0,
+        client=client,
+    )
+    return bool(res.get("ok"))
+
+
+def _is_path_permanently_blocked(path: Path) -> bool:
+    import folder_policy
+    import tools_files
+
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return True
+    if folder_policy._protected(resolved):
+        return True
+    if any(part.lower() in tools_files.EXCLUDED_DIRECTORIES for part in resolved.parts):
+        return True
+    if resolved.name.lower() in tools_files.EXCLUDED_FILENAMES:
+        return True
+    return False
+
+
+def _resolve_authorized_file_for_telegram(raw_path: str) -> dict[str, Any]:
+    """Wall 1: allow ONLY existing files inside folders already granted in folder_policy."""
+    import difflib
+    import folder_policy
+    import tools_files
+
+    requested = str(raw_path or "").strip().strip('"').strip("'")
+    if not requested:
+        return {"ok": False, "error": "يرجى تحديد اسم الملف أو مساره."}
+
+    target = tools_files._ungranted_target(requested)
+    if _is_path_permanently_blocked(target):
+        return {
+            "ok": False,
+            "protected_path": True,
+            "error": "هذا المسار محمي بشكل دائم (ملفات أسرار أو إعدادات النظام) ولا يمكن إرساله عبر تيليجرام.",
+        }
+
+    resolved = tools_files._resolve_approved_path(requested, must_be_file=True, permission="read")
+
+    # If the user gave a stem without extension (e.g. "دعاء" -> "دعاء.txt"), look ONLY inside
+    # already-authorized parent folders / approved roots. Never widen folder permissions.
+    if resolved is None:
+        stem_matches: list[Path] = []
+        seen_keys: set[str] = set()
+        raw_p = Path(os.path.expandvars(requested)).expanduser()
+        search_dirs: list[Path] = []
+        if folder_policy.authorize(target.parent, "read") is not None and target.parent.is_dir():
+            search_dirs.append(target.parent)
+        if not raw_p.is_absolute() and len(raw_p.parts) == 1:
+            for root in tools_files._approved_roots():
+                if root.is_dir() and root not in search_dirs:
+                    search_dirs.append(root)
+        wanted = target.name.casefold()
+        for folder in search_dirs:
+            try:
+                for entry in folder.iterdir():
+                    if not entry.is_file() or _is_path_permanently_blocked(entry):
+                        continue
+                    if entry.name.casefold() == wanted or entry.stem.casefold() == wanted:
+                        if folder_policy.authorize(entry, "read") is not None:
+                            key = str(entry.resolve()).casefold()
+                            if key not in seen_keys:
+                                seen_keys.add(key)
+                                stem_matches.append(entry.resolve())
+            except OSError:
+                continue
+        if len(stem_matches) == 1:
+            resolved = stem_matches[0]
+        elif len(stem_matches) > 1:
+            labels = [f"{item.parent.name}/{item.name}" for item in stem_matches[:6]]
+            return {
+                "ok": False,
+                "needs_disambiguation": True,
+                "matches": [str(item) for item in stem_matches[:6]],
+                "error": f"وُجد أكثر من ملف بنفس الاسم ({', '.join(labels)}). حدّد المسار أو الاسم الدقيق.",
+            }
+
+    if resolved is None:
+        if folder_policy.authorize(target.parent, "read") is not None:
+            if target.exists() and target.is_dir():
+                return {"ok": False, "error": f"«{target.name}» مجلد وليس ملفاً. حدّد ملفاً محدداً لإرساله."}
+            similar: list[str] = []
+            try:
+                if target.parent.is_dir():
+                    entries = [
+                        entry.name
+                        for entry in target.parent.iterdir()
+                        if entry.is_file() and not _is_path_permanently_blocked(entry)
+                    ]
+                    similar = difflib.get_close_matches(target.name, entries, n=5, cutoff=0.35)
+            except OSError:
+                similar = []
+            hint = f" ملفات مشابهة في «{target.parent.name}»: {', '.join(similar)}." if similar else ""
+            return {
+                "ok": False,
+                "file_not_found": True,
+                "similar_files": similar,
+                "error": f"لم أجد الملف «{target.name}» داخل «{target.parent.name}».{hint}",
+            }
+        # Wall 1 strict refusal: never grant or request new folders remotely from Telegram.
+        folder_label = target.parent.name or str(target.parent)
+        return {
+            "ok": False,
+            "folder_not_granted": True,
+            "error": (
+                f"مجلد «{folder_label}» غير ممنوح في صلاحيات الملفات. "
+                "لحمايتك، لا تُفتح مجلدات جديدة عن بُعد من تيليجرام — امنح المجلد أولاً من لوحة JARVIS على الحاسوب."
+            ),
+        }
+
+    if _is_path_permanently_blocked(resolved) or folder_policy.authorize(resolved, "read") is None:
+        return {
+            "ok": False,
+            "protected_path": True,
+            "error": "تعذّر التحقق من صلاحية قراءة هذا الملف.",
+        }
+    if not resolved.is_file():
+        return {"ok": False, "error": f"«{resolved.name}» ليس ملفاً قابلاً للإرسال."}
+    try:
+        size_bytes = resolved.stat().st_size
+    except OSError as exc:
+        return {"ok": False, "error": f"تعذّرت قراءة معلومات الملف: {exc}"}
+    if size_bytes <= 0:
+        return {"ok": False, "error": f"الملف «{resolved.name}» فارغ (0 بايت) ولا يمكن إرساله عبر تيليجرام."}
+    if size_bytes > _MAX_DOCUMENT_BYTES:
+        return {
+            "ok": False,
+            "error": f"حجم الملف «{resolved.name}» ({_format_file_size(size_bytes)}) يتجاوز الحد الأقصى المسموح (20 MB).",
+        }
+    return {
+        "ok": True,
+        "path": resolved,
+        "filename": resolved.name,
+        "size_bytes": size_bytes,
+    }
+
+
+def _send_telegram_document(
+    file_path: Path,
+    chat_id: str | int | None = None,
+    *,
+    caption: str = "",
+    token: str | None = None,
+    allowed_chat_ids: set[str] | None = None,
+    client: httpx.Client | None = None,
+    work_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Upload a verified file to the owner's locked Telegram chat via Bot API sendDocument."""
+    import folder_policy
+
+    bot_token = (token if token is not None else get_telegram_bot_token()).strip()
+    if not bot_token:
+        return {"ok": False, "error": "TELEGRAM_BOT_TOKEN is not configured."}
+    allowed = allowed_chat_ids if allowed_chat_ids is not None else set(get_telegram_allowed_chat_ids())
+    target = str(chat_id).strip() if chat_id is not None and str(chat_id).strip() else (next(iter(sorted(allowed)), "") if allowed else "")
+    if not target or target not in allowed:
+        return {"ok": False, "error": "Refused to send Telegram document outside TELEGRAM_ALLOWED_CHAT_ID."}
+
+    resolved = Path(file_path).resolve()
+    # Re-verify Wall 1 right before reading bytes (prevents TOCTOU / revoked grant).
+    if _is_path_permanently_blocked(resolved) or folder_policy.authorize(resolved, "read") is None:
+        return {"ok": False, "error": "صلاحية قراءة هذا الملف غير متاحة أو تم سحبها."}
+    if not resolved.is_file():
+        return {"ok": False, "error": f"الملف «{resolved.name}» لم يعد موجوداً."}
+    try:
+        raw_bytes = resolved.read_bytes()
+    except OSError as exc:
+        return {"ok": False, "error": f"تعذّرت قراءة الملف: {exc}"}
+    if not raw_bytes:
+        return {"ok": False, "error": f"الملف «{resolved.name}» فارغ."}
+    if len(raw_bytes) > _MAX_DOCUMENT_BYTES:
+        return {"ok": False, "error": f"حجم الملف يتجاوز 20 MB."}
+
+    url = f"{_API_BASE}/bot{bot_token}/sendDocument"
+    data: dict[str, str] = {"chat_id": target}
+    if str(caption or "").strip():
+        data["caption"] = str(caption).strip()[:900]
+    files = {"document": (resolved.name, raw_bytes)}
+    try:
+        if client is not None:
+            response = client.post(url, data=data, files=files, timeout=45.0)
+        else:
+            with httpx.Client(timeout=45.0) as local:
+                response = local.post(url, data=data, files=files)
+        payload = response.json()
+    except Exception as exc:
+        safe_err = _redact_token(f"{type(exc).__name__}: {exc}", bot_token)
+        log_background_event(
+            "telegram",
+            "document_send_failed",
+            ok=False,
+            detail=f"file={resolved.name} err={safe_err[:180]}",
+            data={"filename": resolved.name, "size_bytes": len(raw_bytes)},
+            work_dir=work_dir,
+        )
+        return {"ok": False, "error": safe_err}
+
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        desc = _redact_token(str((payload or {}).get("description") or "sendDocument failed"), bot_token)
+        log_background_event(
+            "telegram",
+            "document_send_failed",
+            ok=False,
+            detail=f"file={resolved.name} err={desc[:180]}",
+            data={"filename": resolved.name, "size_bytes": len(raw_bytes)},
+            work_dir=work_dir,
+        )
+        return {"ok": False, "error": desc}
+
+    msg_id = (payload.get("result") or {}).get("message_id")
+    if msg_id is None:
+        return {"ok": False, "error": "Telegram did not return a message_id for sendDocument."}
+
+    log_background_event(
+        "telegram",
+        "document_sent",
+        ok=True,
+        detail=f"file={resolved.name} size={len(raw_bytes)} msg_id={msg_id}",
+        data={"chat_id": target, "filename": resolved.name, "size_bytes": len(raw_bytes), "message_id": int(msg_id)},
+        work_dir=work_dir,
+    )
+    return {
+        "ok": True,
+        "chat_id": target,
+        "message_id": int(msg_id),
+        "filename": resolved.name,
+        "size_bytes": len(raw_bytes),
+        "message": f"تم إرسال الملف «{resolved.name}» ({_format_file_size(len(raw_bytes))}) والتحقق من وصوله (message_id={msg_id}).",
+    }
+
+
+def request_telegram_file_send(
+    path: str,
+    caption: str = "",
+    chat_id: str | int | None = None,
+    *,
+    token: str | None = None,
+    allowed_chat_ids: set[str] | None = None,
+    client: httpx.Client | None = None,
+    now: float | None = None,
+    work_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Two-wall PIN-protected remote file delivery: Wall 1 (folder_policy) + Wall 2 (PIN challenge)."""
+    expected_pin = get_telegram_file_pin()
+    if not expected_pin:
+        log_background_event(
+            "telegram",
+            "file_send_blocked",
+            ok=False,
+            detail="JARVIS_FILE_SEND_PIN is not configured (fail-closed)",
+            work_dir=work_dir,
+        )
+        return {
+            "ok": False,
+            "pin_not_configured": True,
+            "error": (
+                "إرسال الملفات عبر تيليجرام مقفول تلقائياً لحمايتك لأن رمز PIN غير مضبوط بعد. "
+                "أضف السطر JARVIS_FILE_SEND_PIN=رمزك_السري داخل ملف .env على الحاسوب ثم أعد تشغيل جارفيس."
+            ),
+        }
+
+    bot_token = (token if token is not None else get_telegram_bot_token()).strip()
+    if not bot_token:
+        return {"ok": False, "error": "TELEGRAM_BOT_TOKEN is not configured."}
+    allowed = allowed_chat_ids if allowed_chat_ids is not None else set(get_telegram_allowed_chat_ids())
+    target = str(chat_id).strip() if chat_id is not None and str(chat_id).strip() else (next(iter(sorted(allowed)), "") if allowed else "")
+    if not target or target not in allowed:
+        return {"ok": False, "error": "TELEGRAM_ALLOWED_CHAT_ID is not configured or does not allow this chat."}
+
+    current_ts = float(now) if now is not None else time.time()
+    with _STATE_LOCK:
+        locked_until = _PIN_LOCKED_UNTIL.get(target, 0.0)
+        if current_ts < locked_until:
+            remaining_min = max(1, int((locked_until - current_ts + 59) // 60))
+            log_background_event(
+                "telegram",
+                "file_send_blocked",
+                ok=False,
+                detail=f"PIN lockout active ({remaining_min}m remaining)",
+                data={"chat_id": target, "remaining_minutes": remaining_min},
+                work_dir=work_dir,
+            )
+            return {
+                "ok": False,
+                "pin_locked": True,
+                "error": f"إرسال الملفات مقفول مؤقتاً بعد 3 محاولات PIN خاطئة. حاول مجدداً بعد {remaining_min} دقيقة.",
+            }
+
+    # Wall 1: verify file is inside an already-granted folder (never open ungranted folders remotely).
+    checked = _resolve_authorized_file_for_telegram(path)
+    if not checked.get("ok"):
+        log_background_event(
+            "telegram",
+            "file_send_blocked",
+            ok=False,
+            detail=f"wall1_refused reason={checked.get('error', '')[:160]}",
+            data={
+                "folder_not_granted": bool(checked.get("folder_not_granted")),
+                "protected_path": bool(checked.get("protected_path")),
+                "file_not_found": bool(checked.get("file_not_found")),
+            },
+            work_dir=work_dir,
+        )
+        return checked
+
+    resolved: Path = checked["path"]
+    filename = str(checked["filename"])
+    size_bytes = int(checked["size_bytes"])
+    size_label = _format_file_size(size_bytes)
+
+    challenge_text = (
+        "🔐 **تأكيد إرسال ملف من حاسوبك**\n"
+        f"• الملف: `{filename}`\n"
+        f"• الحجم: {size_label}\n"
+        f"• المسار: `{resolved}`\n\n"
+        "أرسل **الرمز السري (PIN)** الآن خلال دقيقتين لإتمام الإرسال (سأحذف رسالتك فوراً بعد التحقق)، أو اضغط إلغاء."
+    )
+    challenge_markup = {"inline_keyboard": [[{"text": "❌ إلغاء الإرسال", "callback_data": "pin:cancel"}]]}
+    sent = send_telegram_message(
+        challenge_text,
+        target,
+        token=bot_token,
+        allowed_chat_ids=allowed,
+        client=client,
+        work_dir=work_dir,
+        reply_markup=challenge_markup,
+        parse_html=True,
+    )
+    if not sent.get("ok"):
+        return {"ok": False, "error": f"تعذّر إرسال بطاقة تأكيد PIN على تيليجرام: {sent.get('error', '')}"}
+
+    action_entry: dict[str, Any] = {
+        "action_type": "send_file",
+        "path": str(resolved),
+        "filename": filename,
+        "size_bytes": size_bytes,
+        "caption": str(caption or "").strip()[:900],
+        "created_at": current_ts,
+        "expires_at": current_ts + _PIN_CHALLENGE_TTL_SECONDS,
+        "attempts": 0,
+        "challenge_message_id": sent.get("message_id"),
+    }
+    with _STATE_LOCK:
+        _PENDING_PIN_ACTIONS[target] = action_entry
+
+    log_background_event(
+        "telegram",
+        "pin_challenge_created",
+        ok=True,
+        detail=f"action=send_file file={filename} size={size_bytes}",
+        data={"chat_id": target, "action_type": "send_file", "filename": filename, "size_bytes": size_bytes},
+        work_dir=work_dir,
+    )
+    return {
+        "ok": True,
+        "awaiting_pin": True,
+        "filename": filename,
+        "size_bytes": size_bytes,
+        "path": str(resolved),
+        "expires_in_seconds": int(_PIN_CHALLENGE_TTL_SECONDS),
+        "message": (
+            f"تم إرسال بطاقة تأكيد PIN إلى تيليجرام للملف «{filename}» ({size_label}). "
+            "أجب بسطر واحد قصير يذكّر المستخدم بإرسال الرمز السري خلال دقيقتين أو الضغط على إلغاء."
+        ),
+    }
+
+
+def _execute_verified_pin_action(
+    action: dict[str, Any],
+    *,
+    chat_id: str,
+    token: str,
+    allowed_chat_ids: set[str],
+    client: httpx.Client | None = None,
+    work_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Generic executor for any PIN-verified remote action."""
+    action_type = str(action.get("action_type") or "")
+    if action_type == "send_file":
+        return _send_telegram_document(
+            Path(str(action["path"])),
+            chat_id,
+            caption=str(action.get("caption") or ""),
+            token=token,
+            allowed_chat_ids=allowed_chat_ids,
+            client=client,
+            work_dir=work_dir,
+        )
+    return {"ok": False, "error": f"Unsupported PIN action type: {action_type}"}
+
+
+def _handle_pending_pin_reply(
+    chat_id: str,
+    text: str,
+    *,
+    kind: str,
+    message_id: int | None,
+    token: str,
+    allowed_chat_ids: set[str],
+    sender: Callable[..., dict[str, Any]],
+    client: httpx.Client | None = None,
+    work_dir: Path | None = None,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """Intercept replies when a PIN challenge is active for chat_id. Returns None if no active challenge."""
+    current_ts = float(now) if now is not None else time.time()
+    with _STATE_LOCK:
+        pending = _PENDING_PIN_ACTIONS.get(chat_id)
+        if not pending:
+            return None
+        if current_ts > float(pending.get("expires_at", 0.0)):
+            expired = _PENDING_PIN_ACTIONS.pop(chat_id, None)
+            expired_msg_id = (expired or {}).get("challenge_message_id")
+            expired_file = (expired or {}).get("filename", "")
+        else:
+            expired = None
+            expired_msg_id = None
+            expired_file = ""
+
+    if expired is not None:
+        if expired_msg_id:
+            _clear_inline_keyboard(token, chat_id, int(expired_msg_id), client=client)
+        log_background_event(
+            "telegram",
+            "pin_challenge_expired",
+            ok=True,
+            detail=f"file={expired_file}",
+            data={"chat_id": chat_id, "filename": expired_file},
+            work_dir=work_dir,
+        )
+        return None
+
+    stripped = str(text or "").strip()
+    if stripped.casefold() in _PIN_CANCEL_WORDS:
+        with _STATE_LOCK:
+            cancelled = _PENDING_PIN_ACTIONS.pop(chat_id, None)
+        c_msg_id = (cancelled or {}).get("challenge_message_id")
+        if c_msg_id:
+            _clear_inline_keyboard(token, chat_id, int(c_msg_id), client=client)
+        log_background_event(
+            "telegram",
+            "pin_challenge_cancelled",
+            ok=True,
+            detail=f"via=text file={(cancelled or {}).get('filename', '')}",
+            work_dir=work_dir,
+        )
+        sent = sender("❌ تم إلغاء إرسال الملف.", chat_id)
+        return {"ok": True, "action": "pin_cancelled", "sent": sent}
+
+    if kind == "voice":
+        sent = sender(
+            "🔐 يوجد طلب ملف بانتظار الرمز السري (PIN). اكتب الرمز نصياً (سأحذفه فوراً للأمان) أو اضغط «إلغاء».",
+            chat_id,
+        )
+        return {"ok": True, "action": "pin_text_required", "sent": sent}
+
+    # Immediately delete the user's PIN message from chat history regardless of whether it's right or wrong.
+    deleted = _delete_telegram_message(token, chat_id, message_id, client=client)
+
+    expected_pin = get_telegram_file_pin()
+    if not expected_pin:
+        with _STATE_LOCK:
+            _PENDING_PIN_ACTIONS.pop(chat_id, None)
+        sent = sender("❌ تم إلغاء الطلب لأن رمز PIN لم يعد مضبوطاً في .env.", chat_id)
+        return {"ok": False, "action": "pin_not_configured", "pin_message_deleted": deleted, "sent": sent}
+
+    if secrets.compare_digest(stripped, expected_pin):
+        with _STATE_LOCK:
+            approved = _PENDING_PIN_ACTIONS.pop(chat_id, None)
+        if not approved:
+            return None
+        c_msg_id = approved.get("challenge_message_id")
+        if c_msg_id:
+            _clear_inline_keyboard(token, chat_id, int(c_msg_id), client=client)
+        _api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "upload_document"}, timeout=8.0, client=client)
+        outcome = _execute_verified_pin_action(
+            approved,
+            chat_id=chat_id,
+            token=token,
+            allowed_chat_ids=allowed_chat_ids,
+            client=client,
+            work_dir=work_dir,
+        )
+        if outcome.get("ok"):
+            log_background_event(
+                "telegram",
+                "file_sent_via_pin",
+                ok=True,
+                detail=f"file={approved.get('filename', '')} msg_id={outcome.get('message_id')}",
+                data={
+                    "chat_id": chat_id,
+                    "filename": approved.get("filename"),
+                    "message_id": outcome.get("message_id"),
+                    "pin_message_deleted": deleted,
+                },
+                work_dir=work_dir,
+            )
+            return {
+                "ok": True,
+                "action": "pin_approved_file_sent",
+                "pin_message_deleted": deleted,
+                "result": outcome,
+            }
+        err = str(outcome.get("error") or "فشل إرسال الملف.")
+        log_background_event(
+            "telegram",
+            "file_sent_via_pin",
+            ok=False,
+            detail=f"file={approved.get('filename', '')} err={err[:160]}",
+            work_dir=work_dir,
+        )
+        sent = sender(f"❌ تم التحقق من الرمز، لكن تعذّر إرسال الملف: {err}", chat_id)
+        return {"ok": False, "action": "pin_action_failed", "error": err, "pin_message_deleted": deleted, "sent": sent}
+
+    # Wrong PIN -> increment attempts and lock out for 15 minutes after 3 failures.
+    with _STATE_LOCK:
+        active = _PENDING_PIN_ACTIONS.get(chat_id)
+        if not active:
+            return None
+        attempts = int(active.get("attempts", 0)) + 1
+        active["attempts"] = attempts
+        locked_now = attempts >= _PIN_MAX_ATTEMPTS
+        c_msg_id = active.get("challenge_message_id")
+        filename = str(active.get("filename") or "")
+        if locked_now:
+            _PENDING_PIN_ACTIONS.pop(chat_id, None)
+            _PIN_LOCKED_UNTIL[chat_id] = current_ts + _PIN_LOCKOUT_SECONDS
+
+    if locked_now:
+        if c_msg_id:
+            _clear_inline_keyboard(token, chat_id, int(c_msg_id), client=client)
+        log_background_event(
+            "telegram",
+            "pin_lockout_triggered",
+            ok=False,
+            detail=f"file={filename} attempts={attempts} lockout_min={int(_PIN_LOCKOUT_SECONDS // 60)}",
+            data={"chat_id": chat_id, "filename": filename, "attempts": attempts, "pin_message_deleted": deleted},
+            work_dir=work_dir,
+        )
+        try:
+            from notifier import notify
+            notify(
+                "🔴 تنبيه أمني — JARVIS",
+                f"تم قفل إرسال الملفات عبر تيليجرام لمدة 15 دقيقة بعد {_PIN_MAX_ATTEMPTS} محاولات PIN خاطئة.",
+            )
+        except Exception:
+            pass
+        sent = sender(
+            f"🚫 رمز PIN غير صحيح ({attempts}/{_PIN_MAX_ATTEMPTS}). "
+            "تم إلغاء الطلب وقفل إرسال الملفات عن بُعد لمدة 15 دقيقة وإرسال تنبيه للحاسوب.",
+            chat_id,
+        )
+        return {
+            "ok": False,
+            "action": "pin_lockout_triggered",
+            "attempts": attempts,
+            "pin_message_deleted": deleted,
+            "sent": sent,
+        }
+
+    remaining = _PIN_MAX_ATTEMPTS - attempts
+    log_background_event(
+        "telegram",
+        "pin_attempt_failed",
+        ok=False,
+        detail=f"file={filename} attempts={attempts} remaining={remaining}",
+        data={"chat_id": chat_id, "attempts": attempts, "remaining": remaining, "pin_message_deleted": deleted},
+        work_dir=work_dir,
+    )
+    sent = sender(f"❌ رمز PIN غير صحيح. المحاولات المتبقية: {remaining}.", chat_id)
+    return {
+        "ok": False,
+        "action": "pin_wrong_attempt",
+        "attempts": attempts,
+        "remaining": remaining,
+        "pin_message_deleted": deleted,
+        "sent": sent,
     }
 
 
@@ -575,6 +1198,21 @@ def _process_callback_query(
         work_dir=work_dir,
     )
 
+    if data == "pin:cancel":
+        with _STATE_LOCK:
+            cancelled = _PENDING_PIN_ACTIONS.pop(chat_id, None)
+        if msg_id:
+            _clear_inline_keyboard(token, chat_id, int(msg_id), client=client)
+        log_background_event(
+            "telegram",
+            "pin_challenge_cancelled",
+            ok=True,
+            detail=f"via=button file={(cancelled or {}).get('filename', '')}",
+            work_dir=work_dir,
+        )
+        sender("❌ تم إلغاء إرسال الملف.", chat_id)
+        return {"ok": True, "action": "pin_cancelled", "update_id": update_id}
+
     if data == "lrn:skip":
         le.clear_active_session(chat_id, work_dir=work_dir)
         if msg_id:
@@ -673,6 +1311,7 @@ def process_update(
     learn_generate_fn: Callable[[str], str] | None = None,
     client: httpx.Client | None = None,
     work_dir: Path | None = None,
+    now: float | None = None,
 ) -> dict[str, Any]:
     """Process one Telegram update deterministically. Easy to test offline."""
     update_id = int(update.get("update_id") or 0)
@@ -817,6 +1456,22 @@ def process_update(
     else:
         sender("أستقبل حالياً الرسائل النصية والصوتية فقط.", chat_id)
         return {"ok": True, "action": "unsupported_media", "update_id": update_id}
+
+    if role in {"assistant", "combined"}:
+        pin_res = _handle_pending_pin_reply(
+            chat_id,
+            text,
+            kind=kind,
+            message_id=message.get("message_id"),
+            token=token,
+            allowed_chat_ids=allowed_chat_ids,
+            sender=sender,
+            client=client,
+            work_dir=work_dir,
+            now=now,
+        )
+        if pin_res is not None:
+            return pin_res
 
     if text.startswith("/"):
         cmd = text.strip().split()[0].casefold()

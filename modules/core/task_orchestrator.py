@@ -438,7 +438,17 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
             file_tools.update({"manage_file", "manage_file_batch"})
         if any(cue in value for cue in ("attach", "attachment", "send file", "مرفق", "أرفق", "ارفق")):
             file_tools.add("prepare_attachment")
+        if any(cue in value for cue in (
+            "send", "telegram", "ارسل", "أرسل", "ابعث", "ابعت", "صيفط", "سيفط", "هات", "جيب", "مرفق", "أرفق", "ارفق",
+        )):
+            file_tools.add("send_telegram_file")
         groups.append(file_tools)
+    if any(cue in value for cue in (
+        "send_telegram_file", "send file", "send me the file", "send it to me", "send me that",
+        "ارسل ملف", "أرسل ملف", "ارسل الملف", "أرسل الملف", "ارسله", "أرسله", "ارسلي", "أرسلي",
+        "ارسل لي", "أرسل لي", "ابعث لي", "ابعثه", "صيفط", "سيفط",
+    )):
+        groups.append({"send_telegram_file", "list_files", "search_files"})
     if any(word in value for word in ("pdf", "course", "cours", "lecture", "محاضرة", "محاضرات", "pdf")):
         groups.append({"read_pdf_document"})
     if any(word in value for word in ("code", "project", "website", "unishaire", "كود", "مشروع", "برمج", "موقع", "خطأ", "اصلح", "أصلح")):
@@ -466,7 +476,7 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
     if any(word in value for word in ("email", "inbox", "gmail", "outlook", "hotmail", "إيميل", "ايميل", "بريد", "البريد", "رسائل البريد")):
         groups.append({"check_recent_emails", "get_email_watcher_status"})
     if any(word in value for word in ("telegram", "تليجرام", "تيليجرام", "تلغرام")):
-        groups.append({"send_telegram_message", "manage_learning"})
+        groups.append({"send_telegram_message", "send_telegram_file", "manage_learning"})
     if any(word in value for word in ("مراجعة", "اختبار", "اختبارات", "مجال", "مجالات", "ارفع المستوى", "تعلم", "تعلّم", "بطاقة", "quiz", "spaced repetition", "learning")):
         groups.append({"manage_learning", "read_pdf_document"})
     if any(word in value for word in ("script", "video script", "content", "سكربت", "سيناريو", "محتوى", "فيديو")):
@@ -793,6 +803,7 @@ TOOL_CATEGORIES: dict[str, set[str]] = {
     "files": {
         "list_files", "search_files", "read_text_file", "open_file",
         "manage_file", "manage_file_batch", "read_pdf_document", "prepare_attachment", "save_research_report",
+        "send_telegram_file",
     },
     "web_browser": {
         "search_web", "fetch_web_page", "open_url", "browser_control", "check_product_price",
@@ -820,7 +831,7 @@ TOOL_CATEGORIES: dict[str, set[str]] = {
         "get_whatsapp_group_digest", "manage_whatsapp_watched_groups", "inspect_whatsapp_study_image",
         "save_contact", "list_contacts",
     },
-    "telegram": {"send_telegram_message"},
+    "telegram": {"send_telegram_message", "send_telegram_file"},
     "email": {"check_recent_emails", "get_email_watcher_status"},
     "phone_android": {
         "open_phone_app", "phone_read_screen", "translate_phone_screen", "phone_tap", "phone_type", "phone_scroll",
@@ -944,6 +955,7 @@ RULES:
 - For a task that changes multiple files, or creates a folder and then moves/copies files into it, call manage_file_batch once with the complete ordered operation list and exact paths. Include every delete explicitly. The tool preflights the entire list and, if access is missing, asks for one approval before doing any operation. Do not split a requested batch into repeated manage_file calls or claim success unless every item is verified. Relay the batch tool's `message` exactly as written, including its success/total counts and failed-item list; never shorten it to "done" or "تم".
 - For a single-file mutation, use manage_file with an exact source and destination. For user-file reads, listing, and searches, use read_text_file, list_files, or search_files directly. Never use generated code or another tool path for user-file operations.
 - For `.pdf` files, use `read_pdf_document`: start with `overview` or `search` on long PDFs, then read the exact relevant 1–5 pages with `pages`; never use `read_text_file` for PDFs.
+- When the user asks to send a PC file to themselves (e.g. 'أرسل لي ملف دعاء', 'أرسله لي', 'send me the file'), call `send_telegram_file(path=...)` directly (never `send_phone_chat_attachment` or `send_telegram_message` for files). It enforces folder permissions and sends a Telegram PIN confirmation card automatically.
 - When active `mcp_memory_*` Knowledge Graph tools are available, use `search_nodes` and `open_nodes` to retrieve relevant project/course relationships, and use `create_entities`, `create_relations`, or `add_observations` to record useful new facts when requested or clearly relevant.
 - For Windows desktop tasks, inspect the current foreground app first. If the requested app is already open but is not foreground, use `find_open_desktop_windows` with its app name, then `activate_open_desktop_window` with the exact returned handle. Reuse existing windows; never launch a second Notepad/browser/app for a request to read or continue in an existing window. Use `universal_input` to click, press keys (such as enter), or type text directly into the active window. You can type text with newlines (e.g. action='type', text='\ndone' or text='\nتم') or press enter and then type. If text or state must be read, use `text_content` or `inspect_desktop_controls` when available, or `analyze_screen` if visual verification is needed. Use browser_control for browser pages because it returns page state after acting.
 - When the user or an open note/window asks you to write or type text into an open window (e.g. 'اكتب في سطر جديد تم' or 'write in a new line done'): read the content first (using `analyze_screen` or `text_content`), then execute `universal_input(action='type', text='\nتم')` (or the requested text with a leading newline) directly into the active window. Once `universal_input` succeeds, the action is complete—do not loop or freeze waiting for accessibility checks.

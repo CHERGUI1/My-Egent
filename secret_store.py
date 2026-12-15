@@ -63,7 +63,7 @@ def is_writable() -> bool:
 def migrate_from_environment() -> dict[str, bool]:
     """Copy supported secrets to Credential Manager without printing them."""
     result: dict[str, bool] = {}
-    for name in ("GEMINI_API_KEYS", "GEMINI_API_KEY", "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "GROQ_API_KEYS", "GROQ_API_KEY", "NOTION_TOKEN", "JARVIS_PHONE_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_LEARN_BOT_TOKEN", "JARVIS_EMAIL_APP_PASSWORD"):
+    for name in ("GEMINI_API_KEYS", "GEMINI_API_KEY", "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY", "GROQ_API_KEYS", "GROQ_API_KEY", "NOTION_TOKEN", "JARVIS_PHONE_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_LEARN_BOT_TOKEN", "JARVIS_FILE_SEND_PIN", "JARVIS_EMAIL_APP_PASSWORD"):
         raw = os.getenv(name, "").strip()
         if raw:
             result[name] = set_secret(name, raw)
