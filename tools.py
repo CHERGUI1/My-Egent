@@ -734,6 +734,55 @@ TOOL_DECLARATIONS = [
 
             {
 
+                "name": "tv_control",
+
+                "description": (
+                    "Control Sir's local Android Smart TV over Wi-Fi/LAN (ADB + UPnP DLNA). "
+                    "Use for ANY TV request: playing a specific YouTube video or kids cartoon on the TV (`action='play_youtube'`, `target='<search query or YouTube URL>'`), "
+                    "skipping a YouTube TV ad (`action='skip_ad'`), adjusting TV volume (`action='set_volume'`, `value='0..100'` or `action='key'`, `key='volume_up'/'volume_down'/'mute'`), "
+                    "pressing remote buttons (`action='key'`, `key='power'/'sleep'/'wake'/'home'/'back'/'up'/'down'/'left'/'right'/'ok'/'play_pause'/'next'/'prev'/'menu'/'source'`), "
+                    "opening TV apps (`action='open_app'`, `target='YouTube'/'Netflix'/'VLC'/'IPTV'/'Browser'/'Settings'`), "
+                    "casting a local PC video/image/audio file from a granted folder to the TV (`action='cast_media'`, `target='<file path>'`), "
+                    "typing ASCII text (`action='type'`, `value='<text>'`), or checking TV status/apps (`action='status'`/`'apps'`)."
+                ),
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "action": {
+                            "type": "STRING",
+                            "description": "One of: status, apps, key, set_volume, open_app, play_youtube, skip_ad, open_url, type, cast_media.",
+                        },
+                        "target": {
+                            "type": "STRING",
+                            "description": "YouTube search query or URL (for play_youtube), app name (for open_app), URL (for open_url), or local PC file path (for cast_media).",
+                        },
+                        "key": {
+                            "type": "STRING",
+                            "description": "Remote button name for action='key' (power, sleep, wake, home, back, up, down, left, right, ok, volume_up, volume_down, mute, play_pause, next, prev, menu, source).",
+                        },
+                        "value": {
+                            "type": "STRING",
+                            "description": "Volume number 0-100 (for set_volume) or ASCII text (for type).",
+                        },
+                        "repeat": {
+                            "type": "INTEGER",
+                            "description": "Optional repeat count (1-15) for action='key' (e.g. volume_up repeat=5).",
+                        },
+
+                    },
+
+                    "required": ["action"],
+
+                },
+
+            },
+
+            {
+
                 "name": "send_discord_message",
 
                 "description": "Send a text message or image/file to a Discord server channel or user DM. Target may be a channel name, Server/#channel, or numeric ID. Default server is 'khass smiya'. Leave blank for the default server channel.",
@@ -2669,7 +2718,7 @@ _VOICE_TOOL_NAMES = {
     "send_whatsapp_voice_note", "play_whatsapp_voice_note", "transcribe_whatsapp_voice_note",
     "stop_whatsapp_voice_note", "get_whatsapp_group_digest", "manage_whatsapp_watched_groups",
     "inspect_whatsapp_study_image",
-    "send_discord_message", "check_discord_messages", "discord_control", "send_telegram_message", "send_telegram_file",
+    "send_discord_message", "check_discord_messages", "discord_control", "send_telegram_message", "send_telegram_file", "tv_control",
     "check_recent_emails", "get_email_watcher_status",
     # Persistent reminders, commitments, memory, routines, interests & video studio
     "local_timer_reminder", "acknowledge_reminder", "save_commitment",
@@ -3990,6 +4039,16 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
         ).request_telegram_file_send(
             str(arguments.get("path", "")),
             str(arguments.get("caption", "")),
+        ),
+
+        "tv_control": lambda: __import__(
+            "modules.desktop.tv_control", fromlist=["control_tv"]
+        ).control_tv(
+            str(arguments.get("action", "status")),
+            target=str(arguments.get("target", "")),
+            key=str(arguments.get("key", "")),
+            value=str(arguments.get("value", "")),
+            repeat=int(arguments.get("repeat") or 1),
         ),
 
         "send_discord_message": lambda: discord_service.send_discord_message(

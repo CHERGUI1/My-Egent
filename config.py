@@ -142,7 +142,9 @@ def get_email_watcher_config() -> dict[str, object]:
 def get_tv_ip() -> str:
     """Return the configured local Smart TV IP address (e.g. 192.168.11.103), or empty string."""
     raw = get_setting("JARVIS_TV_IP", "").strip()
-    return raw if raw and not _is_placeholder(raw) else ""
+    if not raw or raw.lower() in {"your_tv_ip", "your_tv_ip_here", "none", "auto"}:
+        return ""
+    return raw
 
 
 def get_tv_adb_port() -> int:

@@ -249,3 +249,37 @@ def test_cast_media_enforces_folder_policy_and_serves_single_file_with_range(
             assert bad.status_code == 404
         finally:
             srv.stop()
+
+
+def test_tv_control_tool_registered_and_selected_for_arabic_and_english_prompts() -> None:
+    import tools
+    from modules.core import task_orchestrator
+
+    decl_names = {
+        decl["name"]
+        for group in tools.TOOL_DECLARATIONS
+        for decl in group.get("function_declarations", [])
+    }
+    assert "tv_control" in decl_names
+    assert "tv_control" in tools._VOICE_TOOL_NAMES
+    assert "tv_control" in task_orchestrator.TOOL_CATEGORIES["tv"]
+
+    for prompt in (
+        "شغّل فيديو أطفال على التلفاز",
+        "أخفض صوت التلفزة",
+        "skip ad on tv",
+        "اعرض الفيديو على التلفزيون",
+    ):
+        _, allowed = task_orchestrator._selected_tool_declarations(prompt)
+        assert "tv_control" in allowed
+
+
+def test_get_tv_ip_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    import config
+
+    monkeypatch.setenv("JARVIS_TV_IP", "192.168.11.103")
+    assert config.get_tv_ip() == "192.168.11.103"
+    monkeypatch.setenv("JARVIS_TV_IP", "auto")
+    assert config.get_tv_ip() == ""
+
+
