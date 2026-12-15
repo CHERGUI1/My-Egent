@@ -122,6 +122,173 @@ def _strip_accents(text: str) -> str:
     )
 
 
+_ARABIC_NORM_TABLE = str.maketrans({
+    "أ": "ا",
+    "إ": "ا",
+    "آ": "ا",
+    "ٱ": "ا",
+    "ى": "ي",
+    "ة": "ه",
+    "ـ": "",
+})
+
+
+def _canonical_channel_key(value: str) -> str:
+    """Fold emojis, hyphens, underscores, decorative bars, accents, and Arabic variants into clean tokens."""
+    text = _strip_accents(str(value or "")).translate(_ARABIC_NORM_TABLE)
+    cleaned: list[str] = []
+    for ch in text:
+        if ch.isalnum() and ch not in {"\u200d", "\ufe0f"}:
+            cleaned.append(ch.casefold())
+        else:
+            cleaned.append(" ")
+    return " ".join("".join(cleaned).split())
+
+
+def _channel_index_variants(guild_name: str, channel_name: str, default_guild: str) -> set[str]:
+    """Generate clean lookup keys (raw, emoji-stripped, canonical space-folded) for one channel."""
+    clean_leading = re.sub(r"^[^\w]+", "", channel_name).strip()
+    clean_alnum = re.sub(r"[^\w\s-]", "", channel_name).strip()
+    canonical = _canonical_channel_key(channel_name)
+    compact = canonical.replace(" ", "")
+    keys: set[str] = set()
+    is_default = bool(default_guild and _canonical_channel_key(default_guild) in _canonical_channel_key(guild_name))
+    for variant in {channel_name, clean_leading, clean_alnum, canonical, compact}:
+        if not variant:
+            continue
+        keys.add(_normalise_channel_name(variant))
+        keys.add(_normalise_channel_name(f"{guild_name}/{variant}"))
+        keys.add(_normalise_channel_name(f"{guild_name} #{variant}"))
+        if is_default:
+            keys.add(_normalise_channel_name(f"{default_guild}/{variant}"))
+            keys.add(_normalise_channel_name(f"{default_guild} #{variant}"))
+    return {k for k in keys if k}
+
+
+def _match_indexed_channels(
+    index: dict[str, list[dict[str, str]]],
+    target: str,
+    *,
+    default_guild: str,
+    kind_label: str = "channel",
+) -> tuple[dict[str, str] | None, str | None]:
+    """Unified 3-tier channel resolver across ALL servers (exact canonical -> token/substring -> fuzzy).
+
+    Prefers `default_guild` only as a tie-breaker when multiple servers share the same channel name,
+    instead of hiding channels in other servers (e.g. SAB3 LAB).
+    """
+    import difflib
+
+    clean_target = str(target or "").strip()
+    if not clean_target:
+        return None, None
+
+    # Deduplicate all indexed channels by channel_id
+    unique_items: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    for items in index.values():
+        for item in items:
+            cid = str(item.get("channel_id") or "")
+            if cid and cid not in seen_ids:
+                seen_ids.add(cid)
+                unique_items.append(item)
+    if not unique_items:
+        return None, None
+
+    guild_filter = ""
+    chan_part = clean_target
+    if "/" in clean_target:
+        guild_part, rest = clean_target.split("/", 1)
+        if guild_part.strip() and rest.strip():
+            guild_filter = _canonical_channel_key(guild_part)
+            chan_part = rest.strip()
+    elif " #" in clean_target:
+        guild_part, rest = clean_target.split(" #", 1)
+        if guild_part.strip() and rest.strip():
+            guild_filter = _canonical_channel_key(guild_part)
+            chan_part = rest.strip()
+
+    candidates = unique_items
+    if guild_filter:
+        filtered = [
+            item for item in unique_items
+            if guild_filter in _canonical_channel_key(item.get("guild", ""))
+        ]
+        if filtered:
+            candidates = filtered
+
+    want_raw = _normalise_channel_name(chan_part)
+    want_canon = _canonical_channel_key(chan_part)
+    want_compact = want_canon.replace(" ", "")
+    want_tokens = want_canon.split()
+    default_guild_canon = _canonical_channel_key(default_guild)
+
+    def _pick(matches: list[dict[str, str]]) -> tuple[dict[str, str] | None, str | None]:
+        if len(matches) == 1:
+            return matches[0], None
+        if len(matches) > 1:
+            if default_guild_canon:
+                pref = [m for m in matches if default_guild_canon in _canonical_channel_key(m.get("guild", ""))]
+                if len(pref) == 1:
+                    return pref[0], None
+            prefix = "#" if kind_label == "channel" else ""
+            choices = ", ".join(f"{m['guild']}/{prefix}{m['channel']}" for m in matches[:8])
+            return None, f"That {kind_label} name is ambiguous. Choose one of: {choices}"
+        return None, None
+
+    # Tier 1: Exact raw, canonical (emoji/hyphen/space/Arabic-folded), or spaceless compact match
+    exact_matches = []
+    for item in candidates:
+        c_raw = _normalise_channel_name(item.get("channel", ""))
+        c_canon = _canonical_channel_key(item.get("channel", ""))
+        c_compact = c_canon.replace(" ", "")
+        if (
+            (want_raw and c_raw == want_raw)
+            or (want_canon and c_canon == want_canon)
+            or (want_compact and c_compact == want_compact)
+        ):
+            exact_matches.append(item)
+    if exact_matches:
+        return _pick(exact_matches)
+
+    # Tier 2: All query tokens present in canonical channel name (or clean substring) across ALL servers
+    if want_tokens:
+        token_matches = []
+        for item in candidates:
+            c_canon = _canonical_channel_key(item.get("channel", ""))
+            c_compact = c_canon.replace(" ", "")
+            if all(tok in c_canon for tok in want_tokens) or (len(want_compact) >= 3 and want_compact in c_compact):
+                token_matches.append(item)
+        if token_matches:
+            return _pick(token_matches)
+
+    # Tier 3: High-confidence fuzzy match (handles minor voice STT spelling slips like "stady chat")
+    scored: list[tuple[float, dict[str, str]]] = []
+    if want_canon:
+        for item in candidates:
+            c_canon = _canonical_channel_key(item.get("channel", ""))
+            c_compact = c_canon.replace(" ", "")
+            if not c_canon:
+                continue
+            ratio = max(
+                difflib.SequenceMatcher(None, want_canon, c_canon).ratio(),
+                difflib.SequenceMatcher(None, want_compact, c_compact).ratio(),
+            )
+            if ratio >= 0.55:
+                scored.append((ratio, item))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        if scored:
+            top_score, top_item = scored[0]
+            second_score = scored[1][0] if len(scored) > 1 else 0.0
+            if top_score >= 0.78 and (len(scored) == 1 or (top_score - second_score) >= 0.10):
+                return top_item, None
+            prefix = "#" if kind_label == "channel" else ""
+            hints = ", ".join(f"{it['guild']}/{prefix}{it['channel']}" for _, it in scored[:5])
+            return None, f"Could not find an exact Discord {kind_label} for '{target}'. Closest matches: {hints}"
+
+    return None, None
+
+
 # Generic words that mean "just use the default voice channel"
 _GENERIC_VOICE_WORDS: frozenset[str] = frozenset({
     "", "voice", "voice channel", "vc", "audio", "main", "general",
@@ -168,22 +335,10 @@ def _load_shared_channels() -> None:
             is_chat = any(w in channel.lower() for w in ("chat", "log", "text", "rule", "welcome", "announcement", "goodbye", "intro", "pic", "shhh"))
             is_voice = ctype == "voice" or ((any(v in channel.upper() for v in ("MAIN", "VALORANT", "CHESS", "CODEX", "SPEAKER", "AFK", "IDRAB", "GAME"))) and not is_chat)
             record = {"guild": guild, "channel": channel, "channel_id": channel_id, "guild_id": guild_id}
-            clean_channel = re.sub(r"^[^\w]+", "", channel).strip()
-            clean_alnum = re.sub(r"[^\w\s-]", "", channel).strip()
-            keys = set()
-            for variant in {channel, clean_channel, clean_alnum}:
-                if not variant:
-                    continue
-                keys.add(_normalise_channel_name(variant))
-                keys.add(_normalise_channel_name(f"{guild}/{variant}"))
-                keys.add(_normalise_channel_name(f"{guild} #{variant}"))
-                if default_guild and default_guild in guild.casefold():
-                    keys.add(_normalise_channel_name(f"{default_guild}/{variant}"))
-                    keys.add(_normalise_channel_name(f"{default_guild} #{variant}"))
+            keys = _channel_index_variants(guild, channel, default_guild)
             target_dict = voice_index if is_voice else index
             for k in keys:
-                if k:
-                    target_dict.setdefault(k, []).append(record)
+                target_dict.setdefault(k, []).append(record)
         with _CHANNEL_INDEX_LOCK:
             _CHANNEL_INDEX.update(index)
             _VOICE_CHANNEL_INDEX.update(voice_index)
@@ -360,25 +515,10 @@ def _rebuild_channel_index(client: discord.Client) -> None:
                 "channel_id": str(channel.id),
                 "channel": str(channel.name),
             }
-            clean_cname = re.sub(r"^[^\w]+", "", str(channel.name)).strip()
-            clean_alnum = re.sub(r"[^\w\s-]", "", str(channel.name)).strip()
-            keys = set()
-            g_low = guild.name.casefold()
-            is_default = default_guild and default_guild in g_low
-            for variant in {str(channel.name), clean_cname, clean_alnum}:
-                if not variant:
-                    continue
-                keys.add(_normalise_channel_name(variant))
-                keys.add(_normalise_channel_name(f"{guild.name}/{variant}"))
-                keys.add(_normalise_channel_name(f"{guild.name} #{variant}"))
-                if is_default:
-                    keys.add(_normalise_channel_name(f"{default_guild}/{variant}"))
-                    keys.add(_normalise_channel_name(f"{default_guild} #{variant}"))
-
+            keys = _channel_index_variants(str(guild.name), str(channel.name), default_guild)
             target = voice_index if isinstance(channel, (discord.VoiceChannel, discord.StageChannel)) else index
             for key in keys:
-                if key:
-                    target.setdefault(key, []).append(item)
+                target.setdefault(key, []).append(item)
     with _CHANNEL_INDEX_LOCK:
         _CHANNEL_INDEX.clear()
         _CHANNEL_INDEX.update(index)
@@ -388,42 +528,24 @@ def _rebuild_channel_index(client: discord.Client) -> None:
 
 
 def _resolve_readable_target(target: str) -> tuple[str | None, str | None]:
-    """Resolve a server/channel name to a channel ID, or explain ambiguity."""
+    """Resolve a server/channel name to a channel ID across all servers (emojis/hyphens/spaces/Arabic-safe)."""
     default_guild = os.getenv("DISCORD_DEFAULT_GUILD", "khass smiya").strip().casefold()
     clean_target = (target or "").strip()
     if not clean_target:
         default_id = os.getenv("DISCORD_DEFAULT_CHANNEL_ID", "").strip()
         if default_id:
             return default_id, None
-    key = _normalise_channel_name(clean_target)
-    if not key:
         return None, None
     with _CHANNEL_INDEX_LOCK:
-        matches = list(_CHANNEL_INDEX.get(key, []))
-        if not matches:
-            matches = list(_CHANNEL_INDEX.get(_normalise_channel_name(f"{default_guild}/{clean_target}"), []))
-        if not matches:
-            for k, items in _CHANNEL_INDEX.items():
-                for item in items:
-                    if default_guild in item["guild"].casefold() and key in item["channel"].casefold():
-                        matches.append(item)
-            seen = set()
-            dedup = []
-            for m in matches:
-                if m["channel_id"] not in seen:
-                    seen.add(m["channel_id"])
-                    dedup.append(m)
-            matches = dedup
-
-    if len(matches) == 1:
-        return matches[0]["channel_id"], None
-    if len(matches) > 1:
-        default_matches = [m for m in matches if default_guild in m["guild"].casefold()]
-        if len(default_matches) == 1:
-            return default_matches[0]["channel_id"], None
-        choices = ", ".join(f"{m['guild']}/#{m['channel']}" for m in matches[:8])
-        return None, f"That channel name is ambiguous. Choose one of: {choices}"
-    return None, None
+        matched, error = _match_indexed_channels(
+            _CHANNEL_INDEX,
+            clean_target,
+            default_guild=default_guild,
+            kind_label="channel",
+        )
+    if matched:
+        return matched["channel_id"], None
+    return None, error
 
 
 def _load_inbox() -> None:
@@ -1333,8 +1455,8 @@ def speak_in_voice_channel(channel_name: str, message: str, voice: str = "en-GB-
         return {"ok": False, "error": f"Timed out speaking in Discord voice: {exc}"}
 
 
-def _find_voice_channel(channel_name: str) -> tuple[Any | None, str | None]:  # noqa: C901
-    """Locate a voice channel by name with accent-stripping and smart fallbacks."""
+def _find_voice_channel(channel_name: str) -> tuple[Any | None, str | None]:
+    """Locate a voice channel by name across all servers with emoji/hyphen/accent/Arabic normalization."""
     default_guild = os.getenv("DISCORD_DEFAULT_GUILD", "khass smiya").strip().casefold()
     target_name = (channel_name or "").strip()
 
@@ -1342,75 +1464,32 @@ def _find_voice_channel(channel_name: str) -> tuple[Any | None, str | None]:  # 
     if _strip_accents(target_name.casefold()) in {_strip_accents(w) for w in _GENERIC_VOICE_WORDS}:
         target_name = os.getenv("DISCORD_DEFAULT_VOICE_CHANNEL", "").strip()
 
-    key = _normalise_channel_name(target_name)
-    key_no_acc = _strip_accents(key)
-
-    def _accent_match(k: str) -> bool:
-        return _strip_accents(k) == key_no_acc
-
     with _CHANNEL_INDEX_LOCK:
-        # 1. Exact key match
-        matches = list(_VOICE_CHANNEL_INDEX.get(key, []))
+        matched, error = _match_indexed_channels(
+            _VOICE_CHANNEL_INDEX,
+            target_name,
+            default_guild=default_guild,
+            kind_label="voice channel",
+        )
+        if matched is not None or error is not None:
+            return matched, error
 
-        # 2. Accent-insensitive key match
-        if not matches and key_no_acc:
-            for k, items in _VOICE_CHANNEL_INDEX.items():
-                if _accent_match(k):
-                    matches.extend(items)
+        # Final fallback: if exactly one VC exists in the default guild (or globally), use it
+        seen_ids: set[str] = set()
+        all_vcs: list[dict[str, str]] = []
+        for items in _VOICE_CHANNEL_INDEX.values():
+            for item in items:
+                cid = str(item.get("channel_id") or "")
+                if cid and cid not in seen_ids:
+                    seen_ids.add(cid)
+                    all_vcs.append(item)
+        default_vcs = [v for v in all_vcs if _canonical_channel_key(default_guild) in _canonical_channel_key(v["guild"])]
+        if len(default_vcs) == 1:
+            return default_vcs[0], None
+        if len(all_vcs) == 1:
+            return all_vcs[0], None
 
-        # 3. Prefixed with default guild
-        if not matches and target_name:
-            prefixed_key = _normalise_channel_name(f"{default_guild}/{target_name}")
-            matches = list(_VOICE_CHANNEL_INDEX.get(prefixed_key, []))
-            if not matches:
-                prefixed_no_acc = _strip_accents(prefixed_key)
-                for k, items in _VOICE_CHANNEL_INDEX.items():
-                    if _strip_accents(k) == prefixed_no_acc:
-                        matches.extend(items)
-
-        # 4. Partial / substring match within the default guild
-        if not matches:
-            for k, items in _VOICE_CHANNEL_INDEX.items():
-                for item in items:
-                    guild_ok = default_guild in _strip_accents(item["guild"].casefold())
-                    chan_norm = _strip_accents(item["channel"].casefold())
-                    if guild_ok and (key_no_acc in chan_norm or chan_norm in key_no_acc):
-                        matches.append(item)
-            # de-duplicate
-            seen: set[str] = set()
-            dedup = []
-            for m in matches:
-                if m["channel_id"] not in seen:
-                    seen.add(m["channel_id"])
-                    dedup.append(m)
-            matches = dedup
-
-        # 5. Final fallback: if exactly one VC exists in the default guild, use it
-        if not matches:
-            all_guild_vcs = [
-                item
-                for items in _VOICE_CHANNEL_INDEX.values()
-                for item in items
-                if default_guild in _strip_accents(item["guild"].casefold())
-            ]
-            seen_ids: set[str] = set()
-            unique_vcs = []
-            for vc in all_guild_vcs:
-                if vc["channel_id"] not in seen_ids:
-                    seen_ids.add(vc["channel_id"])
-                    unique_vcs.append(vc)
-            if len(unique_vcs) == 1:
-                matches = unique_vcs
-
-    if len(matches) == 1:
-        return matches[0], None
-    if len(matches) > 1:
-        default_matches = [m for m in matches if default_guild in _strip_accents(m["guild"].casefold())]
-        if len(default_matches) == 1:
-            return default_matches[0], None
-        choices = ", ".join(f"{m['guild']}/{m['channel']}" for m in matches[:8])
-        return None, f"That voice channel name is ambiguous. Choose one of: {choices}"
-    return None, f"No unique voice channel named '{channel_name}' was found in {default_guild}."
+    return None, f"No unique voice channel named '{channel_name}' was found."
 
 
 async def _play_voice_reply(voice_client: Any, text: str, voice: str) -> None:
