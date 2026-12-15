@@ -14,6 +14,7 @@ from modules.core.background_log import read_recent_background_events
 
 def _start_test_dashboard(monkeypatch, tmp_path, token: str = "test-panel-token"):
     monkeypatch.setenv("JARVIS_WORK_DIR", str(tmp_path))
+    monkeypatch.setenv("JARVIS_EMAIL_ADDRESS", "")
     monkeypatch.setattr(dash_settings, "SETTINGS_FILE", tmp_path / "jarvis-settings.bin")
     monkeypatch.setattr(dash_routes, "SETTINGS_FILE", tmp_path / "jarvis-settings.bin")
     monkeypatch.setattr(dash_routes, "_update_env_file", lambda _k, _v: None)
@@ -42,7 +43,7 @@ def _req(url: str, token: str, method: str = "GET", payload: dict | None = None)
     if data is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=8) as resp:
+    with urllib.request.urlopen(req, timeout=20) as resp:
         return resp.status, json.loads(resp.read().decode("utf-8"))
 
 
@@ -173,3 +174,57 @@ def test_desktop_pc_next_html_has_no_duplicate_setstate_and_exposes_customizatio
     assert 'id="saveCustomSettingsBtn"' in html
     assert 'id="rejectAllPending"' in html
     assert 'data-sub="customization"' in html
+
+
+def test_whatsapp_status_route_has_no_unbound_local_error_and_no_shadowed_imports(monkeypatch, tmp_path):
+    import ast
+    from approval_endpoint import get_session_token
+
+    # 1. Static AST guard: no local import inside do_GET/do_POST shadows module-level imports
+    routes_src = Path(__file__).resolve().parents[1].joinpath("dashboard", "routes.py").read_text(encoding="utf-8")
+    tree = ast.parse(routes_src)
+    top_imports = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                top_imports.add(a.asname or a.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for a in node.names:
+                top_imports.add(a.asname or a.name)
+    shadowed = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in {"do_GET", "do_POST", "do_DELETE"}:
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Import):
+                    for a in sub.names:
+                        nm = a.asname or a.name.split(".")[0]
+                        if nm in top_imports:
+                            shadowed.append((node.name, sub.lineno, nm))
+                elif isinstance(sub, ast.ImportFrom):
+                    for a in sub.names:
+                        nm = a.asname or a.name
+                        if nm in top_imports:
+                            shadowed.append((node.name, sub.lineno, nm))
+    assert shadowed == [], f"Shadowed local imports cause UnboundLocalError: {shadowed}"
+
+    # 2. Live HTTP check of GET /api/whatsapp/status returns QR payload cleanly
+    server, base, token = _start_test_dashboard(monkeypatch, tmp_path)
+    try:
+        import whatsapp_manager as wm
+        monkeypatch.setattr(
+            wm,
+            "get_status",
+            lambda: {"ok": True, "running": True, "connected": False, "hasQR": True, "qrDataUrl": "data:image/png;base64,AAA"},
+        )
+        req = urllib.request.Request(
+            f"{base}/api/whatsapp/status",
+            headers={"X-Jarvis-Token": token, "X-Jarvis-Session-Token": get_session_token()},
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            assert resp.status == 200 and body["ok"] is True and body["hasQR"] is True
+            assert body["qrDataUrl"].startswith("data:image/png;base64,")
+    finally:
+        server.shutdown()
+        server.server_close()
+

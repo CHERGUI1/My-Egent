@@ -366,8 +366,6 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
                 # is opened.  The token remains scoped to this tailnet service.
 
-                from urllib.parse import urlencode
-
                 query = parse_qs(urlparse(self.path).query)
 
                 if query.get("token", [""])[0] != token:
@@ -410,8 +408,6 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
 
                 if query.get("token", [""])[0] != token:
 
-                    from urllib.parse import urlencode
-
                     self.send_response(HTTPStatus.FOUND)
 
                     self.send_header("Location", "/desktop?" + urlencode({"token": token, "cb": str(time.time_ns())}))
@@ -451,7 +447,6 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
             if clean_path == "/desktop-next":
                 query = parse_qs(urlparse(self.path).query)
                 if query.get("token", [""])[0] != token:
-                    from urllib.parse import urlencode
                     self.send_response(HTTPStatus.FOUND)
                     self.send_header("Location", "/desktop-next?" + urlencode({"token": token, "cb": str(time.time_ns())}))
                     self.send_header("Cache-Control", "no-store")
@@ -640,7 +635,6 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 # WhatsApp bridge status
                 wa_connected = False
                 try:
-                    import whatsapp_manager
                     wa_stat = whatsapp_manager.get_status()
                     wa_connected = wa_stat.get("connected", False)
                 except Exception:
