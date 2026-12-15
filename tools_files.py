@@ -38,6 +38,35 @@ def _approved_roots() -> list[Path]:
     return [Path(grant["path"]).resolve() for grant in folder_policy.list_grants()]
 
 
+def _redirect_shadowed_desktop(candidate: Path) -> Path:
+    """When Windows uses OneDrive\\Desktop as the real Desktop, remap ungranted bare/missing ~/Desktop paths to it."""
+    try:
+        resolved = candidate.resolve()
+        home_desktop = (Path.home() / "Desktop").resolve()
+        real_desktop = get_desktop_path().resolve()
+        if real_desktop == home_desktop:
+            return resolved
+        try:
+            rel = resolved.relative_to(home_desktop)
+        except ValueError:
+            return resolved
+        # If the user explicitly granted ~/Desktop, respect it.
+        if folder_policy.authorize(resolved, "read") is not None:
+            return resolved
+        remapped = (real_desktop / rel).resolve()
+        # Only redirect the bare ~/Desktop folder itself, OR a non-existent child path that exists/belongs on OneDrive\Desktop.
+        # Never redirect real existing files/subfolders inside ~/Desktop (like a repo cloned on ~/Desktop).
+        if resolved == home_desktop:
+            if folder_policy.authorize(real_desktop, "read") is not None:
+                return real_desktop
+            return resolved
+        if not resolved.exists() and (remapped.exists() or folder_policy.authorize(real_desktop, "read") is not None):
+            return remapped
+    except OSError:
+        pass
+    return candidate
+
+
 def _ungranted_target(value: str | None) -> Path:
     candidate = Path(os.path.expandvars(str(value or ".").strip())).expanduser()
     aliases = {name: name for name in ("desktop", "documents", "downloads", "pictures", "videos", "music")}
@@ -51,6 +80,8 @@ def _ungranted_target(value: str | None) -> Path:
             candidate = folder_policy._base() / "workspace" / Path(*parts[1:])
         else:
             candidate = get_desktop_path() / candidate
+    else:
+        candidate = _redirect_shadowed_desktop(candidate)
     return candidate.resolve()
 
 
@@ -376,6 +407,8 @@ def _resolve_approved_path(value: str | None, *, must_be_file: bool = False, per
     if not candidate.is_absolute() and candidate.parts and candidate.parts[0].casefold() in known:
         folder = folder_policy._known_folder_path(candidate.parts[0].casefold()) or (get_desktop_path() if candidate.parts[0].casefold() == "desktop" else Path.home() / candidate.parts[0].title())
         candidate = folder / Path(*candidate.parts[1:])
+    elif candidate.is_absolute():
+        candidate = _redirect_shadowed_desktop(candidate)
     candidates = [candidate] if candidate.is_absolute() else [root / candidate for root in _approved_roots()]
     if not candidate.is_absolute() and not candidates:
         candidates = [DEFAULT_FILE_ROOT / candidate]

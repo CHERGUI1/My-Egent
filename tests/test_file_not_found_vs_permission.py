@@ -53,3 +53,33 @@ def test_ungranted_folder_still_requests_permission(monkeypatch, tmp_path):
         assert res["ok"] is False
         assert res.get("awaiting_approval") is True
         assert not res.get("file_not_found")
+
+
+def test_shadowed_home_desktop_remaps_to_granted_onedrive_desktop(monkeypatch, tmp_path):
+    with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+        root = Path(temp)
+        monkeypatch.setenv("JARVIS_WORK_DIR", str(tmp_path / "work"))
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+        monkeypatch.setattr(folder_policy, "policy_path", lambda: tmp_path / "local" / "JARVIS" / "folder-permissions.json")
+
+        fake_home = root / "user_home"
+        empty_desktop = fake_home / "Desktop"
+        onedrive_desktop = fake_home / "OneDrive" / "Desktop"
+        empty_desktop.mkdir(parents=True)
+        onedrive_desktop.mkdir(parents=True)
+        (onedrive_desktop / "دعاء.txt").write_text("اللهم بارك", encoding="utf-8")
+
+        folder_policy.add_grant(str(onedrive_desktop), "read_write")
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        monkeypatch.setattr(tools_files, "get_desktop_path", lambda: onedrive_desktop)
+
+        listed = tools_files.list_files(str(empty_desktop))
+        assert listed["ok"] is True
+        entries = listed.get("entries") or listed.get("files") or listed.get("items") or []
+        assert any("دعاء.txt" in str(item) for item in entries)
+        assert folder_policy.list_access_requests() == []
+
+        read_res = tools_files.read_text_file(str(empty_desktop / "دعاء.txt"))
+        assert read_res["ok"] is True
+        assert "اللهم بارك" in read_res["content"]
+
