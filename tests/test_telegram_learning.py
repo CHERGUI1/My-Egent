@@ -1,6 +1,8 @@
 import json
 from datetime import datetime
 
+import httpx
+
 import conversation_history as history
 from modules.core import learning_engine as le
 from modules.core import telegram_service as tg
@@ -488,4 +490,85 @@ def test_dedicated_learning_bot_and_assistant_bot_stay_strictly_isolated(monkeyp
         work_dir=tmp_path,
     )
     assert seen_urls and f"/bot{learn_tok}/sendMessage" in seen_urls[-1]
+
+
+def test_daily_lesson_outbox_retries_after_network_failure_without_double_llm_or_premature_quiz(monkeypatch, tmp_path):
+    monkeypatch.setenv("JARVIS_LEARN_AUTOPILOT", "1")
+    monkeypatch.setenv("JARVIS_LEARN_MORNING_HOUR", "10")
+    monkeypatch.setenv("JARVIS_LEARN_EVENING_HOUR", "20")
+    token = "123456789:AAH_abcdefghijklmnopqrstuvwxyz12345"
+    allowed = {"8660453656"}
+
+    class _FlakyClient(_FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.fail = True
+
+        def post(self, url, json=None, timeout=None):
+            if self.fail and url.endswith("/sendMessage"):
+                raise httpx.ConnectError("simulated Wi-Fi blink")
+            return super().post(url, json=json, timeout=timeout)
+
+    http = _FlakyClient()
+    gen_calls = []
+
+    def gen_lesson(_prompt: str) -> str:
+        gen_calls.append(1)
+        return json.dumps({
+            "title": "عزم القصور الذاتي",
+            "content": "شرح واضح ومباشر لمفهوم عزم القصور الذاتي في ميكانيك الأجسام الصلبة.",
+        }, ensure_ascii=False)
+
+    t0 = datetime(2026, 12, 16, 10, 5).timestamp()
+
+    # 1. Network down during morning lesson -> queued in outbox, last_daily_lesson_date NOT stamped!
+    r1 = tg.run_learning_scheduler_tick(
+        token=token,
+        allowed_chat_ids=allowed,
+        now=t0,
+        client=http,
+        work_dir=tmp_path,
+        learn_generate_fn=gen_lesson,
+    )
+    assert r1["ok"] is False
+    assert r1["action"] == "daily_lesson_queued_for_retry"
+    card_id = r1["card_id"]
+    assert le.get_meta("last_daily_lesson_date", work_dir=tmp_path) == ""
+    assert le.get_meta("pending_daily_lesson_card_id", work_dir=tmp_path) == str(card_id)
+    assert len(gen_calls) == 1
+
+    # 2. Even 5 hours later while network is STILL down, NEVER quizzes the undelivered card!
+    r2 = tg.run_learning_scheduler_tick(
+        token=token,
+        allowed_chat_ids=allowed,
+        now=t0 + 5 * 3600,
+        client=http,
+        work_dir=tmp_path,
+        learn_generate_fn=gen_lesson,
+    )
+    assert r2["ok"] is False
+    assert r2["action"] == "daily_lesson_delivery_failed"
+    assert len(gen_calls) == 1  # zero extra LLM calls!
+
+    # 3. Network returns -> outbox delivers the exact same card, stamps date, and resets 4h quiz delay from NOW!
+    http.fail = False
+    t_deliver = t0 + 5 * 3600 + 60
+    r3 = tg.run_learning_scheduler_tick(
+        token=token,
+        allowed_chat_ids=allowed,
+        now=t_deliver,
+        client=http,
+        work_dir=tmp_path,
+        learn_generate_fn=gen_lesson,
+    )
+    assert r3["ok"] is True
+    assert r3["action"] == "daily_lesson_sent"
+    assert r3.get("retried") is True
+    assert r3["card_id"] == card_id
+    assert len(gen_calls) == 1  # still 0 extra LLM calls!
+    assert le.get_meta("pending_daily_lesson_card_id", work_dir=tmp_path) == ""
+    assert le.get_meta("last_daily_lesson_date", work_dir=tmp_path) == "2026-12-16"
+    card_after = le.get_card(card_id, work_dir=tmp_path)
+    assert card_after is not None and card_after["next_review_at"] >= t_deliver + 3.9 * 3600
+
 

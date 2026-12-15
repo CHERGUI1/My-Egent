@@ -1623,34 +1623,96 @@ def run_learning_scheduler_tick(
     local_dt = datetime.fromtimestamp(ts)
     today_key = local_dt.strftime("%Y-%m-%d")
 
-    # 1. Highest priority: quiz a newly-taught card once its delay (default 4h) has elapsed.
-    due_all = le.select_due_cards(limit=3, now=ts, work_dir=work_dir, include_taught=True)
+    # 0. Outbox retry: if a generated daily lesson failed to deliver (e.g. Wi-Fi blink),
+    # re-deliver that exact card with zero extra LLM tokens before quizzing or generating another.
+    pending_raw = le.get_meta("pending_daily_lesson_card_id", work_dir=work_dir).strip()
+    pending_card_id = int(pending_raw) if pending_raw.isdigit() else 0
+    if pending_card_id:
+        card = le.get_card(pending_card_id, work_dir=work_dir)
+        if not card:
+            le.set_meta("pending_daily_lesson_card_id", "", work_dir=work_dir)
+            pending_card_id = 0
+        else:
+            lesson_payload = {
+                "card_id": int(card["id"]),
+                "domain": str(card.get("domain_name") or ""),
+                "domain_level": int(card.get("domain_level") or 1),
+                "title": str(card.get("title") or ""),
+                "content": str(card.get("content") or ""),
+            }
+            sent = send_lesson_card_to_telegram(
+                lesson_payload,
+                chat_id,
+                token=token,
+                allowed_chat_ids=allowed_chat_ids,
+                client=client,
+                work_dir=work_dir,
+            )
+            if sent.get("ok"):
+                le.set_meta("pending_daily_lesson_card_id", "", work_dir=work_dir)
+                le.set_meta("last_daily_lesson_date", today_key, work_dir=work_dir)
+                le.reschedule_card_next_review(pending_card_id, now=ts, work_dir=work_dir)
+                log_background_event(
+                    "learning",
+                    "daily_lesson_sent",
+                    ok=True,
+                    detail=f"card#{pending_card_id} (outbox_retry)",
+                    work_dir=work_dir,
+                )
+                return {"ok": True, "action": "daily_lesson_sent", "card_id": pending_card_id, "retried": True}
+            log_background_event(
+                "learning",
+                "daily_lesson_delivery_retry_failed",
+                ok=False,
+                detail=f"card#{pending_card_id}",
+                work_dir=work_dir,
+            )
+            return {"ok": False, "action": "daily_lesson_delivery_failed", "card_id": pending_card_id}
+
+    # 1. Highest priority: quiz a newly-taught card once its delay (default 4h) has elapsed
+    # (never quiz an undelivered card still in outbox).
+    due_all = [
+        c for c in le.select_due_cards(limit=3, now=ts, work_dir=work_dir, include_taught=True)
+        if int(c.get("id") or 0) != pending_card_id
+    ]
     due_taught = [c for c in due_all if c.get("state") == "taught"]
     if due_taught:
         quiz = le.create_quiz_for_card(int(due_taught[0]["id"]), chat_id=chat_id, generate=learn_generate_fn, now=ts, work_dir=work_dir)
         if quiz.get("ok"):
             sent = send_quiz_to_telegram(quiz, chat_id, token=token, allowed_chat_ids=allowed_chat_ids, client=client, work_dir=work_dir)
+            if not sent.get("ok"):
+                le.clear_active_session(chat_id, work_dir=work_dir)
             log_background_event("learning", "scheduled_quiz_sent", ok=bool(sent.get("ok")), detail=f"card#{quiz['card_id']}", work_dir=work_dir)
             return {"ok": bool(sent.get("ok")), "action": "scheduled_quiz_sent", "card_id": quiz["card_id"]}
 
     # 2. Morning/daytime new micro-lesson (once per day after JARVIS_LEARN_MORNING_HOUR, default 10:00).
+    # Stamp last_daily_lesson_date ONLY after verified Telegram delivery; otherwise queue in outbox.
     morning_hour = int(os.getenv("JARVIS_LEARN_MORNING_HOUR", "10") or "10")
     if local_dt.hour >= morning_hour and le.get_meta("last_daily_lesson_date", work_dir=work_dir) != today_key:
-        le.set_meta("last_daily_lesson_date", today_key, work_dir=work_dir)
         lesson = le.generate_new_lesson("", generate=learn_generate_fn, now=ts, work_dir=work_dir)
         if lesson.get("ok"):
             sent = send_lesson_card_to_telegram(lesson, chat_id, token=token, allowed_chat_ids=allowed_chat_ids, client=client, work_dir=work_dir)
-            log_background_event("learning", "daily_lesson_sent", ok=bool(sent.get("ok")), detail=f"card#{lesson['card_id']}", work_dir=work_dir)
-            return {"ok": bool(sent.get("ok")), "action": "daily_lesson_sent", "card_id": lesson["card_id"]}
+            if sent.get("ok"):
+                le.set_meta("pending_daily_lesson_card_id", "", work_dir=work_dir)
+                le.set_meta("last_daily_lesson_date", today_key, work_dir=work_dir)
+                log_background_event("learning", "daily_lesson_sent", ok=True, detail=f"card#{lesson['card_id']}", work_dir=work_dir)
+                return {"ok": True, "action": "daily_lesson_sent", "card_id": lesson["card_id"]}
+            le.set_meta("pending_daily_lesson_card_id", str(lesson["card_id"]), work_dir=work_dir)
+            log_background_event("learning", "daily_lesson_queued_for_retry", ok=False, detail=f"card#{lesson['card_id']}", work_dir=work_dir)
+            return {"ok": False, "action": "daily_lesson_queued_for_retry", "card_id": lesson["card_id"]}
 
     # 3. Evening spaced-repetition review (once per day after JARVIS_LEARN_EVENING_HOUR, default 20:00).
+    # Stamp last_evening_review_date ONLY after verified Telegram delivery.
     evening_hour = int(os.getenv("JARVIS_LEARN_EVENING_HOUR", "20") or "20")
     due_reviews = [c for c in due_all if c.get("state") != "taught"]
     if local_dt.hour >= evening_hour and due_reviews and le.get_meta("last_evening_review_date", work_dir=work_dir) != today_key:
-        le.set_meta("last_evening_review_date", today_key, work_dir=work_dir)
         quiz = le.create_quiz_for_card(int(due_reviews[0]["id"]), chat_id=chat_id, generate=learn_generate_fn, now=ts, work_dir=work_dir)
         if quiz.get("ok"):
             sent = send_quiz_to_telegram(quiz, chat_id, token=token, allowed_chat_ids=allowed_chat_ids, client=client, work_dir=work_dir)
+            if sent.get("ok"):
+                le.set_meta("last_evening_review_date", today_key, work_dir=work_dir)
+            else:
+                le.clear_active_session(chat_id, work_dir=work_dir)
             log_background_event("learning", "evening_review_sent", ok=bool(sent.get("ok")), detail=f"card#{quiz['card_id']}", work_dir=work_dir)
             return {"ok": bool(sent.get("ok")), "action": "evening_review_sent", "card_id": quiz["card_id"]}
 

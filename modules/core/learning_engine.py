@@ -1165,6 +1165,24 @@ def set_meta(key: str, value: str, *, work_dir: Path | None = None) -> None:
         conn.execute("INSERT OR REPLACE INTO learning_meta(key, value) VALUES(?, ?)", (str(key), str(value)))
 
 
+def reschedule_card_next_review(
+    card_id: int,
+    delay_hours: float | None = None,
+    *,
+    now: float | None = None,
+    work_dir: Path | None = None,
+) -> None:
+    """Shift a card's next_review_at relative to actual delivery time."""
+    ts = time.time() if now is None else float(now)
+    hours = float(
+        delay_hours
+        if delay_hours is not None
+        else float(os.getenv("JARVIS_LEARN_QUIZ_DELAY_HOURS", str(DEFAULT_QUIZ_DELAY_HOURS)) or DEFAULT_QUIZ_DELAY_HOURS)
+    )
+    with _LOCK, _connect(work_dir) as conn:
+        conn.execute("UPDATE learning_cards SET next_review_at=? WHERE id=?", (ts + max(0.0, hours) * 3600.0, int(card_id)))
+
+
 def format_topics_summary(*, work_dir: Path | None = None) -> str:
     domains = list_domains(work_dir=work_dir)
     total_cards = sum(d["card_count"] for d in domains)
