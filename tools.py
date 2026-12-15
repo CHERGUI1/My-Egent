@@ -754,7 +754,7 @@ TOOL_DECLARATIONS = [
 
                         "action": {
                             "type": "STRING",
-                            "description": "One of: status, apps, key, set_volume, open_app, play_youtube, skip_ad, open_url, type, cast_media.",
+                            "description": "One of: status, apps, key, set_volume, open_app, play_youtube, skip_ad, open_url, type, cast_media, stop_cast.",
                         },
                         "target": {
                             "type": "STRING",

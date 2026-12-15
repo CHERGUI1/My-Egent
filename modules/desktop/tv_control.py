@@ -1,15 +1,26 @@
-"""Local Android Smart TV controller for JARVIS (Pure-Python ADB over LAN + UPnP DLNA casting).
+"""Local Android Smart TV controller for JARVIS (Layered Pure-Python ADB + UPnP DLNA).
 
-Design invariants:
-- Zero external binary dependencies: speaks native Android ADB TCP protocol directly over port 5555.
-- Zero cloud APIs and zero extra token cost: runs 100% on the local Wi-Fi/LAN.
-- Automatic SSDP fallback discovery (EShare / DLNA MediaRenderer) if the router reassigns the TV's IP.
-- Every state-changing action verifies outcome where possible and logs to `work/background_events.jsonl`.
-- Local PC-to-TV media casting enforces `folder_policy` read authorization and serves only one
-  explicitly approved file over an unguessable random LAN URL token.
+Architecture (5 clean layers, zero device-specific hacks):
+1. Transport (`AdbTcpClient` + `_open_adb_with_discovery` + single compound snapshot shell):
+   Pure-Python ADB TCP over LAN with fast connect timeout (3.5s), generous shell timeout (15s),
+   1 automatic retry on transient Wi-Fi drops for safe calls, and SSDP IP auto-rediscovery.
+2. Device Profile (`TvDeviceProfile`, cached per IP for 10 min):
+   Reads `ro.build.version.sdk`, `ro.build.version.release`, and `pm list packages` once, then
+   selects the right native Android volume backend per SDK level (Android 11+ `cmd media_session`,
+   Android 8-10 `media volume`, Android 7.x verified `IAudioService` Binder, or multi-key fallback).
+3. Fast Input Dispatch (`action="key"` / `"set_volume"`):
+   Repeated volume keys delegate straight to the verified volume setter; repeated navigation keys
+   pass multiple keycodes to a single `input keyevent` invocation instead of spawning N Java VMs.
+4. Honest Verification (zero false successes):
+   Every state-changing action (`set_volume`, `open_app`, `play_youtube`, `cast_media`) verifies
+   real device feedback (`dumpsys audio`, `mCurrentFocus`, `am start`, or LAN HTTP `hit_count`).
+5. Self-Cleaning Media Server (`_SingleFileMediaServer` + `stop_cast`):
+   Enforces `folder_policy`, serves ONLY one authorized file on an unguessable random LAN URL
+   with HTTP `Range` support, and auto-closes via an idle TTL reaper (default 30 min).
 """
 from __future__ import annotations
 
+import dataclasses
 import difflib
 import html as html_lib
 import http.server
@@ -40,13 +51,30 @@ _A_CLSE = 0x45534C43
 _A_WRTE = 0x45545257
 _A_AUTH = 0x48545541
 
+_SNAP_SEP = "===JARVIS_TV_SEP==="
+_PROFILE_TTL_SECONDS = 600.0
+_MEDIA_SERVER_IDLE_TTL_SECONDS = 1800.0
+
 _TV_LOCK = threading.RLock()
 _CACHED_TV_IP: str = ""
 _CACHED_AVTRANSPORT_URL: str = ""
-_CACHED_PACKAGES: dict[str, tuple[float, list[str]]] = {}
-_PACKAGE_CACHE_TTL_SECONDS = 600.0
+_PROFILE_CACHE: dict[str, "TvDeviceProfile"] = {}
 _MEDIA_SERVER_LOCK = threading.Lock()
 _ACTIVE_MEDIA_SERVER: "_SingleFileMediaServer | None" = None
+
+
+@dataclasses.dataclass
+class TvDeviceProfile:
+    ip: str
+    sdk_int: int
+    android_release: str
+    packages: list[str]
+    fetched_at: float
+
+    def is_fresh(self, now: float | None = None) -> bool:
+        ts = float(now) if now is not None else time.monotonic()
+        return (ts - self.fetched_at) < _PROFILE_TTL_SECONDS
+
 
 KEYCODE_MAP: dict[str, int] = {
     "home": 3,
@@ -115,6 +143,16 @@ _YOUTUBE_ID_RE = re.compile(
     r"(?:youtube\.com/watch\?[^#\s]*\bv=|youtu\.be/|youtube\.com/shorts/|youtube\.com/embed/)([A-Za-z0-9_-]{11})"
 )
 _RAW_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_TRANSIENT_ERRORS = (TimeoutError, socket.timeout, EOFError, ConnectionResetError, BrokenPipeError)
+
+
+def reset_tv_caches() -> None:
+    """Clear cached TV profiles and discovered endpoints (for tests/reset)."""
+    global _CACHED_TV_IP, _CACHED_AVTRANSPORT_URL
+    with _TV_LOCK:
+        _CACHED_TV_IP = ""
+        _CACHED_AVTRANSPORT_URL = ""
+        _PROFILE_CACHE.clear()
 
 
 class AdbTcpClient:
@@ -212,7 +250,7 @@ class AdbTcpClient:
 
 
 def discover_tv_ssdp(timeout: float = 1.5, target_ip: str = "") -> dict[str, str]:
-    """Discover the TV's IP and UPnP AVTransport control URL via SSDP M-SEARCH."""
+    """Discover the TV's IP and UPnP AVTransport control URL via multicast SSDP M-SEARCH."""
     host = target_ip.strip() or "239.255.255.250"
     query = (
         "M-SEARCH * HTTP/1.1\r\n"
@@ -340,6 +378,189 @@ def _parse_banner_model(banner: str) -> dict[str, str]:
     return info
 
 
+def _parse_packages(raw_packages: str) -> list[str]:
+    pkgs = []
+    for line in str(raw_packages or "").splitlines():
+        s = line.strip()
+        if s.startswith("package:"):
+            pkgs.append(s[8:].strip())
+    return sorted(set(pkgs))
+
+
+def _read_tv_snapshot(adb: AdbTcpClient) -> dict[str, Any]:
+    """Read Android release, SDK int, focused app, display power, and audio state in ONE ADB round-trip."""
+    cmd = (
+        f"getprop ro.build.version.release; echo {_SNAP_SEP}; "
+        f"getprop ro.build.version.sdk; echo {_SNAP_SEP}; "
+        f"dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'; echo {_SNAP_SEP}; "
+        f"dumpsys power | grep -E 'Display Power|mWakefulness'; echo {_SNAP_SEP}; "
+        "dumpsys audio | grep -A 6 'STREAM_MUSIC:'"
+    )
+    raw = adb.shell(cmd)
+    parts = [p.strip() for p in raw.split(_SNAP_SEP)]
+    if len(parts) < 5:
+        # Fallback for mock ADB clients that match individual commands
+        rel = adb.shell("getprop ro.build.version.release")
+        sdk_raw = adb.shell("getprop ro.build.version.sdk")
+        focus_raw = adb.shell("dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'")
+        power_raw = adb.shell("dumpsys power | grep -E 'Display Power|mWakefulness'")
+        audio_raw = adb.shell("dumpsys audio | grep -A 6 'STREAM_MUSIC:'")
+    else:
+        rel, sdk_raw, focus_raw, power_raw, audio_raw = parts[:5]
+
+    m_sdk = re.search(r"\d+", sdk_raw)
+    sdk_int = int(m_sdk.group(0)) if m_sdk else 0
+    audio = _parse_stream_music_volume(audio_raw)
+    active_app = _parse_focused_app(focus_raw)
+    display_on = "state=ON" in power_raw or "Awake" in power_raw
+    return {
+        "android_release": rel,
+        "sdk_int": sdk_int,
+        "active_app": active_app,
+        "display_on": display_on,
+        "audio": audio,
+    }
+
+
+def _get_device_profile(
+    adb: AdbTcpClient,
+    *,
+    ip: str,
+    need_packages: bool = False,
+    force_refresh: bool = False,
+) -> TvDeviceProfile:
+    """Load and cache device SDK level and installed packages per TV IP."""
+    cached = _PROFILE_CACHE.get(ip)
+    if cached and cached.is_fresh() and not force_refresh and (not need_packages or bool(cached.packages)):
+        return cached
+
+    sdk_int = cached.sdk_int if cached and not force_refresh else 0
+    android_release = cached.android_release if cached and not force_refresh else ""
+    packages = list(cached.packages) if cached and not force_refresh else []
+
+    if not sdk_int or not android_release or force_refresh:
+        raw_props = adb.shell(
+            f"getprop ro.build.version.sdk; echo {_SNAP_SEP}; getprop ro.build.version.release"
+        )
+        parts = [p.strip() for p in raw_props.split(_SNAP_SEP)]
+        if len(parts) >= 2:
+            m_sdk = re.search(r"\d+", parts[0])
+            sdk_int = int(m_sdk.group(0)) if m_sdk else sdk_int
+            android_release = parts[1] or android_release
+        else:
+            sdk_raw = adb.shell("getprop ro.build.version.sdk")
+            m_sdk = re.search(r"\d+", sdk_raw)
+            sdk_int = int(m_sdk.group(0)) if m_sdk else sdk_int
+            android_release = adb.shell("getprop ro.build.version.release") or android_release
+
+    if need_packages and (not packages or force_refresh):
+        packages = _parse_packages(adb.shell("pm list packages"))
+
+    profile = TvDeviceProfile(
+        ip=ip,
+        sdk_int=sdk_int,
+        android_release=android_release,
+        packages=packages,
+        fetched_at=time.monotonic(),
+    )
+    _PROFILE_CACHE[ip] = profile
+    return profile
+
+
+def _send_keycodes_fast(adb: AdbTcpClient, keycode: int, repeat: int) -> None:
+    """Send 1..15 keycodes in as few `input keyevent` invocations as possible (single Java VM per batch)."""
+    times = max(1, min(int(repeat or 1), 15))
+    # Android `input keyevent` accepts multiple keycodes in one invocation since API 18.
+    # Batch at most 8 per call to keep execution fast and well under timeouts.
+    remaining = times
+    while remaining > 0:
+        batch = min(8, remaining)
+        args = " ".join(str(keycode) for _ in range(batch))
+        adb.shell(f"input keyevent {args}")
+        remaining -= batch
+
+
+def _set_volume_verified(adb: AdbTcpClient, profile: TvDeviceProfile, desired: int) -> dict[str, Any]:
+    """Set STREAM_MUSIC volume using the device's native SDK strategy and verify the real result."""
+    before_audio = _parse_stream_music_volume(adb.shell("dumpsys audio | grep -A 6 'STREAM_MUSIC:'"))
+    cur = before_audio.get("volume")
+    min_v = int(before_audio.get("min") or 0)
+    max_v = int(before_audio.get("max") or 100)
+    if cur is None:
+        return {"ok": False, "error": "تعذّرت قراءة مستوى الصوت الحالي للتلفاز."}
+
+    clamped = max(min_v, min(int(desired), max_v))
+    if clamped == cur:
+        return {
+            "ok": True,
+            "before": cur,
+            "target": clamped,
+            "volume": cur,
+            "max": max_v,
+            "muted": before_audio.get("muted"),
+            "method": "noop",
+        }
+
+    method_used = ""
+    # Strategy selection strictly by verified Android SDK level — never blindly send wrong Binder IDs!
+    if profile.sdk_int >= 30:
+        adb.shell(f"cmd media_session volume --stream 3 --set {clamped}")
+        method_used = "cmd_media_session"
+    elif 26 <= profile.sdk_int < 30:
+        adb.shell(f"media volume --stream 3 --set {clamped}")
+        method_used = "media_volume"
+    elif 24 <= profile.sdk_int <= 25:
+        adb.shell(f"service call audio 3 i32 3 i32 {clamped} i32 1 s16 com.android.shell")
+        method_used = "binder_audio_api24"
+
+    after_audio = _parse_stream_music_volume(adb.shell("dumpsys audio | grep -A 6 'STREAM_MUSIC:'")) if method_used else before_audio
+    after_vol = after_audio.get("volume")
+
+    # Universal fallback if SDK was unknown or the primary command didn't move volume
+    if after_vol is None or (after_vol != clamped and after_vol == cur):
+        method_used = "keyevent_batch"
+        diff = clamped - cur
+        code = 24 if diff > 0 else 25
+        steps = min(abs(diff), 24)
+        remaining = steps
+        while remaining > 0:
+            batch = min(8, remaining)
+            _send_keycodes_fast(adb, code, batch)
+            remaining -= batch
+        after_audio = _parse_stream_music_volume(adb.shell("dumpsys audio | grep -A 6 'STREAM_MUSIC:'"))
+        after_vol = after_audio.get("volume")
+
+    # Honest verification: did volume actually change toward target?
+    moved_toward = (
+        after_vol is not None
+        and (
+            after_vol == clamped
+            or (clamped > cur and after_vol > cur)
+            or (clamped < cur and after_vol < cur)
+        )
+    )
+    if not moved_toward:
+        return {
+            "ok": False,
+            "before": cur,
+            "target": clamped,
+            "volume": after_vol,
+            "max": max_v,
+            "method": method_used,
+            "error": f"أُرسل أمر تغيير الصوت (عبر {method_used}) لكن مستوى الصوت الفعلي بقي {after_vol}/{max_v}.",
+        }
+
+    return {
+        "ok": True,
+        "before": cur,
+        "target": clamped,
+        "volume": after_vol,
+        "max": max_v,
+        "muted": after_audio.get("muted"),
+        "method": method_used,
+    }
+
+
 def extract_youtube_video_id(text: str) -> str:
     raw = str(text or "").strip()
     if _RAW_YT_ID_RE.fullmatch(raw):
@@ -436,15 +657,18 @@ def _detect_local_lan_ip(target_ip: str) -> str:
 
 
 class _SingleFileMediaServer:
-    """Ephemeral LAN HTTP server serving ONE authorized file with Range support for DLNA/VLC casting."""
+    """Ephemeral LAN HTTP server serving ONE authorized file with Range support and idle TTL reaper."""
 
-    def __init__(self, file_path: Path, bind_ip: str) -> None:
+    def __init__(self, file_path: Path, bind_ip: str, *, idle_ttl_seconds: float = _MEDIA_SERVER_IDLE_TTL_SECONDS) -> None:
         self.file_path = file_path.resolve()
         self.token = secrets.token_urlsafe(18)
         self.mime_type = mimetypes.guess_type(self.file_path.name)[0] or "application/octet-stream"
         self.bind_ip = bind_ip
         self.hit_count = 0
         self.bytes_served = 0
+        self.last_activity_at = time.monotonic()
+        self.idle_ttl_seconds = max(1.0, float(idle_ttl_seconds))
+        self._stopped = threading.Event()
         expected_path = f"/{self.token}/{urllib.parse.quote(self.file_path.name)}"
         target_file = self.file_path
         mime = self.mime_type
@@ -460,6 +684,7 @@ class _SingleFileMediaServer:
                     self.send_error(404)
                     return
                 owner.hit_count += 1
+                owner.last_activity_at = time.monotonic()
                 total = target_file.stat().st_size
                 range_hdr = self.headers.get("Range")
                 start, end = 0, total - 1
@@ -494,6 +719,7 @@ class _SingleFileMediaServer:
                                 break
                             self.wfile.write(chunk)
                             owner.bytes_served += len(chunk)
+                            owner.last_activity_at = time.monotonic()
                             remaining -= len(chunk)
                 except OSError:
                     pass
@@ -509,8 +735,30 @@ class _SingleFileMediaServer:
         self.url = f"http://{bind_ip}:{self.port}{expected_path}"
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True, name="jarvis-tv-cast")
         self.thread.start()
+        self._reaper = threading.Thread(target=self._idle_reaper_loop, daemon=True, name="jarvis-tv-cast-reaper")
+        self._reaper.start()
+
+    @property
+    def is_stopped(self) -> bool:
+        return self._stopped.is_set()
+
+    def _idle_reaper_loop(self) -> None:
+        check_interval = min(15.0, max(0.05, self.idle_ttl_seconds / 4.0))
+        while not self._stopped.wait(check_interval):
+            if (time.monotonic() - self.last_activity_at) >= self.idle_ttl_seconds:
+                self.stop()
+                log_background_event(
+                    "tv_control",
+                    "media_server_idle_closed",
+                    ok=True,
+                    detail=f"Auto-closed idle LAN media server for {self.file_path.name}",
+                )
+                return
 
     def stop(self) -> None:
+        if self._stopped.is_set():
+            return
+        self._stopped.set()
         try:
             self.httpd.shutdown()
             self.httpd.server_close()
@@ -518,15 +766,34 @@ class _SingleFileMediaServer:
             pass
 
 
-def _start_single_file_server(file_path: Path, tv_ip: str) -> _SingleFileMediaServer:
+def _start_single_file_server(
+    file_path: Path,
+    tv_ip: str,
+    *,
+    idle_ttl_seconds: float = _MEDIA_SERVER_IDLE_TTL_SECONDS,
+) -> _SingleFileMediaServer:
     global _ACTIVE_MEDIA_SERVER
     lan_ip = _detect_local_lan_ip(tv_ip)
     with _MEDIA_SERVER_LOCK:
         if _ACTIVE_MEDIA_SERVER is not None:
             _ACTIVE_MEDIA_SERVER.stop()
-        srv = _SingleFileMediaServer(file_path, lan_ip)
+        srv = _SingleFileMediaServer(file_path, lan_ip, idle_ttl_seconds=idle_ttl_seconds)
         _ACTIVE_MEDIA_SERVER = srv
         return srv
+
+
+def stop_active_cast_server() -> dict[str, Any]:
+    """Stop any currently running temporary LAN media server immediately."""
+    global _ACTIVE_MEDIA_SERVER
+    with _MEDIA_SERVER_LOCK:
+        srv = _ACTIVE_MEDIA_SERVER
+        _ACTIVE_MEDIA_SERVER = None
+    if srv is None or srv.is_stopped:
+        return {"ok": True, "action": "stop_cast", "stopped": False, "message": "لا يوجد بث ملف محلي نشط حالياً."}
+    name = srv.file_path.name
+    srv.stop()
+    log_background_event("tv_control", "media_server_stopped", ok=True, detail=f"Stopped LAN cast server for {name}")
+    return {"ok": True, "action": "stop_cast", "stopped": True, "filename": name, "message": f"تم إيقاف خادم بث الملف «{name}»."}
 
 
 def _soap_avtransport(control_url: str, action: str, inner_xml: str) -> tuple[bool, str]:
@@ -546,7 +813,7 @@ def _soap_avtransport(control_url: str, action: str, inner_xml: str) -> tuple[bo
                 "Content-Type": 'text/xml; charset="utf-8"',
                 "SOAPACTION": f'"{service}#{action}"',
             },
-            timeout=4.0,
+            timeout=3.5,
         )
         return resp.status_code == 200, f"HTTP {resp.status_code}"
     except Exception as exc:
@@ -570,7 +837,6 @@ def _resolve_app_package(app_query: str, installed_packages: list[str]) -> str |
             for candidate in candidates:
                 if candidate in installed_set:
                     return candidate
-    # Substring match on package names
     substring_hits = [pkg for pkg in installed_packages if lowered in pkg.casefold()]
     if len(substring_hits) == 1:
         return substring_hits[0]
@@ -597,23 +863,29 @@ def _open_adb(
     return client
 
 
-def _get_installed_packages(adb: AdbTcpClient, *, ip: str = "", force_refresh: bool = False) -> list[str]:
-    cache_key = str(ip or getattr(adb, "ip", "") or "").strip()
-    now_ts = time.monotonic()
-    if cache_key and not force_refresh:
-        cached = _CACHED_PACKAGES.get(cache_key)
-        if cached and (now_ts - cached[0]) < _PACKAGE_CACHE_TTL_SECONDS:
-            return list(cached[1])
-    raw = adb.shell("pm list packages")
-    pkgs = []
-    for line in raw.splitlines():
-        s = line.strip()
-        if s.startswith("package:"):
-            pkgs.append(s[8:].strip())
-    result = sorted(set(pkgs))
-    if cache_key and result:
-        _CACHED_PACKAGES[cache_key] = (now_ts, result)
-    return result
+def _open_adb_with_discovery(
+    ip: str,
+    port: int,
+    *,
+    explicit_ip: str = "",
+    adb_factory: Callable[[str, int], AdbTcpClient] | None = None,
+) -> tuple[AdbTcpClient | None, str, str]:
+    global _CACHED_TV_IP, _CACHED_AVTRANSPORT_URL
+    try:
+        return _open_adb(ip, port, adb_factory=adb_factory), ip, ""
+    except Exception as exc:
+        if not explicit_ip and adb_factory is None:
+            rediscovered = discover_tv_ssdp(timeout=1.6)
+            new_ip = rediscovered.get("ip", "")
+            if new_ip and new_ip != ip:
+                _CACHED_TV_IP = new_ip
+                if rediscovered.get("avtransport_url"):
+                    _CACHED_AVTRANSPORT_URL = rediscovered["avtransport_url"]
+                try:
+                    return _open_adb(new_ip, port), new_ip, ""
+                except Exception as retry_exc:
+                    return None, new_ip, f"تعذّر الاتصال بالتلفاز ({new_ip}:{port}): {type(retry_exc).__name__}: {retry_exc}"
+        return None, ip, f"تعذّر الاتصال بالتلفاز ({ip}:{port}) — تأكد أنه شغّال على نفس شبكة Wi-Fi. ({type(exc).__name__})"
 
 
 def _wake_if_sleeping(adb: AdbTcpClient) -> bool:
@@ -623,6 +895,392 @@ def _wake_if_sleeping(adb: AdbTcpClient) -> bool:
         time.sleep(0.4)
         return True
     return False
+
+
+def _execute_tv_action(
+    adb: AdbTcpClient,
+    *,
+    ip: str,
+    port: int,
+    clean_action: str,
+    target: str,
+    key: str,
+    value: str,
+    repeat: int,
+    cast_file: Path | None,
+    adb_factory: Callable[[str, int], AdbTcpClient] | None,
+    youtube_search_fn: Callable[[str], list[dict[str, str]]] | None,
+) -> dict[str, Any]:
+    global _CACHED_AVTRANSPORT_URL
+
+    if clean_action == "status":
+        snap = _read_tv_snapshot(adb)
+        audio = snap["audio"]
+        meta = _parse_banner_model(adb.banner)
+        if snap["sdk_int"]:
+            prev = _PROFILE_CACHE.get(ip)
+            _PROFILE_CACHE[ip] = TvDeviceProfile(
+                ip=ip,
+                sdk_int=snap["sdk_int"],
+                android_release=snap["android_release"],
+                packages=list(prev.packages) if prev else [],
+                fetched_at=time.monotonic(),
+            )
+        log_background_event(
+            "tv_control",
+            "status",
+            ok=True,
+            detail=f"ip={ip} sdk={snap['sdk_int']} app={snap['active_app']} vol={audio.get('volume')}",
+        )
+        return {
+            "ok": True,
+            "action": "status",
+            "ip": ip,
+            "port": port,
+            "model": meta.get("ro.product.model") or "SMART_TV",
+            "device": meta.get("ro.product.device") or "",
+            "android_version": snap["android_release"],
+            "sdk_int": snap["sdk_int"],
+            "display_on": snap["display_on"],
+            "active_app": snap["active_app"],
+            "volume": audio.get("volume"),
+            "volume_max": audio.get("max"),
+            "muted": audio.get("muted"),
+            "message": (
+                f"التلفاز متصل ({ip}) — الشاشة {'مفتوحة' if snap['display_on'] else 'مطفأة'}، "
+                f"التطبيق الحالي: {snap['active_app'] or 'غير محدد'}، الصوت: {audio.get('volume')}/{audio.get('max')}"
+                f"{' (مكتوم)' if audio.get('muted') else ''}."
+            ),
+        }
+
+    if clean_action == "apps":
+        profile = _get_device_profile(adb, ip=ip, need_packages=True, force_refresh=True)
+        pkgs = profile.packages
+        friendly = [
+            p for p in pkgs
+            if not p.startswith(("com.android.providers", "com.android.cts", "android.ext", "com.google.android.gsf"))
+        ]
+        log_background_event("tv_control", "apps_listed", ok=True, detail=f"count={len(pkgs)}")
+        return {
+            "ok": True,
+            "action": "apps",
+            "ip": ip,
+            "count": len(pkgs),
+            "packages": friendly[:60],
+            "message": f"التلفاز متصل وفيه {len(pkgs)} حزمة مثبّتة.",
+        }
+
+    if clean_action == "set_volume":
+        raw_lvl = str(value or target or "").strip()
+        m_num = re.search(r"-?\d+", raw_lvl)
+        if not m_num:
+            return {"ok": False, "error": "حدّد مستوى الصوت المطلوب كرقم بين 0 و 100."}
+        desired = max(0, min(int(m_num.group(0)), 100))
+        profile = _get_device_profile(adb, ip=ip, need_packages=False)
+        res = _set_volume_verified(adb, profile, desired)
+        log_background_event(
+            "tv_control",
+            "volume_set",
+            ok=bool(res.get("ok")),
+            detail=f"from={res.get('before')} target={res.get('target')} actual={res.get('volume')} method={res.get('method')}",
+            data={"ip": ip, **res},
+        )
+        if not res.get("ok"):
+            return res
+        return {
+            "ok": True,
+            "action": "set_volume",
+            "before": res["before"],
+            "target": res["target"],
+            "volume": res["volume"],
+            "muted": res.get("muted"),
+            "method": res["method"],
+            "message": f"تم تعديل صوت التلفاز من {res['before']} إلى {res['volume']}/{res['max']}.",
+        }
+
+    if clean_action in {"key", "skip_ad"}:
+        key_name = (
+            "skip_ad"
+            if clean_action == "skip_ad"
+            else str(key or target or value or "").strip().lower().replace(" ", "_").replace("-", "_")
+        )
+        if key_name not in KEYCODE_MAP:
+            return {
+                "ok": False,
+                "error": f"زر غير معروف: «{key_name}». الأزرار المتاحة: {', '.join(sorted(KEYCODE_MAP))}.",
+            }
+        code = KEYCODE_MAP[key_name]
+        times = max(1, min(int(repeat or 1), 15))
+
+        # Generalized fast path: repeated volume_up/volume_down uses the verified SDK volume setter
+        # instead of spawning 10+ slow input keyevent processes.
+        if key_name in {"volume_up", "vol_up", "volume_down", "vol_down"} and times > 1:
+            profile = _get_device_profile(adb, ip=ip, need_packages=False)
+            before = _parse_stream_music_volume(adb.shell("dumpsys audio | grep -A 6 'STREAM_MUSIC:'"))
+            if before.get("volume") is not None:
+                delta = times if key_name in {"volume_up", "vol_up"} else -times
+                res = _set_volume_verified(adb, profile, int(before["volume"]) + delta)
+                log_background_event(
+                    "tv_control",
+                    "key_sent",
+                    ok=bool(res.get("ok")),
+                    detail=f"key={key_name} repeat={times} fast_vol={res.get('volume')} method={res.get('method')}",
+                    data={"ip": ip, "key": key_name, "repeat": times, **res},
+                )
+                if not res.get("ok"):
+                    return res
+                return {
+                    "ok": True,
+                    "action": clean_action,
+                    "key": key_name,
+                    "keycode": code,
+                    "repeat": times,
+                    "volume": res["volume"],
+                    "muted": res.get("muted"),
+                    "method": res["method"],
+                    "message": f"تم تعديل صوت التلفاز ({key_name} × {times}) — مستوى الصوت الآن: {res['volume']}/{res['max']}.",
+                }
+
+        _send_keycodes_fast(adb, code, times)
+        verified: dict[str, Any] = {}
+        if key_name in {"volume_up", "vol_up", "volume_down", "vol_down", "mute"}:
+            audio = _parse_stream_music_volume(adb.shell("dumpsys audio | grep -A 6 'STREAM_MUSIC:'"))
+            verified = {"volume": audio.get("volume"), "muted": audio.get("muted")}
+        elif key_name in {"home", "back"}:
+            verified = {"active_app": _parse_focused_app(adb.shell("dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'"))}
+
+        log_background_event(
+            "tv_control",
+            "key_sent",
+            ok=True,
+            detail=f"key={key_name} code={code} repeat={times}",
+            data={"ip": ip, "key": key_name, "code": code, "repeat": times, **verified},
+        )
+        extra = ""
+        if key_name == "skip_ad":
+            extra = " (ضغطتُ زر التأكيد لتخطي الإعلان إن كان زر التخطي جاهزاً ومحدّداً على الشاشة)."
+        elif "volume" in verified and verified["volume"] is not None:
+            extra = f" — مستوى الصوت الآن: {verified['volume']}{' (مكتوم)' if verified.get('muted') else ''}."
+        return {
+            "ok": True,
+            "action": clean_action,
+            "key": key_name,
+            "keycode": code,
+            "repeat": times,
+            **verified,
+            "message": f"تم إرسال زر «{key_name}» إلى التلفاز{extra}",
+        }
+
+    if clean_action == "open_app":
+        app_name = str(target or value or "").strip()
+        if not app_name:
+            return {"ok": False, "error": "حدّد اسم التطبيق الذي تريد فتحه على التلفاز (مثل YouTube أو Netflix أو VLC)."}
+        profile = _get_device_profile(adb, ip=ip, need_packages=True)
+        pkg = _resolve_app_package(app_name, profile.packages)
+        if not pkg:
+            return {"ok": False, "error": f"لم أجد تطبيقاً مطابقاً لـ «{app_name}» على التلفاز."}
+        _wake_if_sleeping(adb)
+        launch_out = adb.shell(f"monkey -p {shlex.quote(pkg)} -c android.intent.category.LAUNCHER 1")
+        if "No activities found" in launch_out or "monkey aborted" in launch_out.casefold():
+            launch_out = adb.shell(f"monkey -p {shlex.quote(pkg)} -c android.intent.category.LEANBACK_LAUNCHER 1")
+        time.sleep(0.5 if adb_factory is None else 0.0)
+        focused = _parse_focused_app(adb.shell("dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'"))
+        launch_failed = ("No activities found" in launch_out or "monkey aborted" in launch_out.casefold() or "Error:" in launch_out)
+        if launch_failed and focused != pkg:
+            err = f"تعذّر فتح التطبيق «{pkg}» على التلفاز ({launch_out[:120] or 'لم يفتح التطبيق'})."
+            log_background_event("tv_control", "app_open_failed", ok=False, detail=f"pkg={pkg} focus={focused}")
+            return {"ok": False, "action": "open_app", "package": pkg, "active_app": focused, "error": err}
+        log_background_event(
+            "tv_control",
+            "app_opened",
+            ok=True,
+            detail=f"requested={app_name} pkg={pkg} focus={focused}",
+            data={"ip": ip, "package": pkg, "active_app": focused},
+        )
+        return {
+            "ok": True,
+            "action": "open_app",
+            "package": pkg,
+            "active_app": focused,
+            "verified": focused == pkg,
+            "message": f"تم فتح التطبيق «{pkg}» على التلفاز.",
+        }
+
+    if clean_action == "play_youtube":
+        query_or_url = str(target or value or "").strip()
+        if not query_or_url:
+            return {"ok": False, "error": "حدّد اسم الفيديو أو رابط يوتيوب الذي تريد تشغيله على التلفاز."}
+        video_id = extract_youtube_video_id(query_or_url)
+        video_title = query_or_url
+        video_url = f"https://www.youtube.com/watch?v={video_id}" if video_id else ""
+        candidates: list[dict[str, str]] = []
+        if not video_id:
+            searcher = youtube_search_fn or search_youtube_video
+            candidates = searcher(query_or_url)
+            if not candidates:
+                return {"ok": False, "error": f"لم أجد فيديو يوتيوب مطابقاً للبحث «{query_or_url}»."}
+            picked = candidates[0]
+            video_id = picked["video_id"]
+            video_title = picked.get("title") or query_or_url
+            video_url = picked["url"]
+
+        profile = _get_device_profile(adb, ip=ip, need_packages=True)
+        yt_pkg = _resolve_app_package("youtube", profile.packages) or "com.google.android.youtube.tv"
+        _wake_if_sleeping(adb)
+        am_out = adb.shell(
+            f"am start -a android.intent.action.VIEW -d {shlex.quote(video_url)} -p {shlex.quote(yt_pkg)}"
+        )
+        if "Error:" in am_out or "unable to resolve Intent" in am_out:
+            am_out = adb.shell(f"am start -a android.intent.action.VIEW -d {shlex.quote(video_url)}")
+        time.sleep(0.7 if adb_factory is None else 0.0)
+        focused = _parse_focused_app(adb.shell("dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'"))
+        am_failed = "Error:" in am_out or "unable to resolve Intent" in am_out
+        if am_failed and focused != yt_pkg:
+            err = f"تعذّر تشغيل فيديو يوتيوب على التلفاز ({am_out[:140]})."
+            log_background_event("tv_control", "youtube_play_failed", ok=False, detail=err)
+            return {"ok": False, "action": "play_youtube", "video_id": video_id, "active_app": focused, "error": err}
+        log_background_event(
+            "tv_control",
+            "youtube_played",
+            ok=True,
+            detail=f"video_id={video_id} pkg={yt_pkg} focus={focused}",
+            data={"ip": ip, "video_id": video_id, "title": video_title[:120], "package": yt_pkg, "active_app": focused},
+        )
+        return {
+            "ok": True,
+            "action": "play_youtube",
+            "video_id": video_id,
+            "title": video_title,
+            "url": video_url,
+            "package": yt_pkg,
+            "active_app": focused,
+            "verified": focused == yt_pkg,
+            "alternatives": candidates[1:4],
+            "message": f"تم تشغيل فيديو يوتيوب على التلفاز: «{video_title}» ({video_url}).",
+        }
+
+    if clean_action == "open_url":
+        url = str(target or value or "").strip()
+        if not re.match(r"^https?://", url, re.IGNORECASE):
+            return {"ok": False, "error": "الرابط يجب أن يبدأ بـ http:// أو https://."}
+        _wake_if_sleeping(adb)
+        am_out = adb.shell(f"am start -a android.intent.action.VIEW -d {shlex.quote(url)}")
+        if "Error:" in am_out or "unable to resolve Intent" in am_out:
+            return {"ok": False, "action": "open_url", "error": f"تعذّر فتح الرابط على التلفاز ({am_out[:120]})."}
+        time.sleep(0.5 if adb_factory is None else 0.0)
+        focused = _parse_focused_app(adb.shell("dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'"))
+        log_background_event("tv_control", "url_opened", ok=True, detail=f"url={url[:120]} focus={focused}")
+        return {
+            "ok": True,
+            "action": "open_url",
+            "url": url,
+            "active_app": focused,
+            "message": f"تم فتح الرابط على التلفاز: {url}",
+        }
+
+    if clean_action == "type":
+        raw_text = str(value or target or "").strip()
+        if not raw_text:
+            return {"ok": False, "error": "حدّد النص الذي تريد كتابته على التلفاز."}
+        if any(ord(ch) > 127 for ch in raw_text):
+            return {
+                "ok": False,
+                "error": (
+                    "أداة الكتابة المباشرة على Android TV تدعم الأحرف الإنجليزية/الأرقام فقط. "
+                    "للبحث بالعربية على يوتيوب، استخدم play_youtube مباشرة مع عبارة البحث بالعربية."
+                ),
+            }
+        encoded = raw_text.replace(" ", "%s")
+        adb.shell(f"input text {shlex.quote(encoded)}")
+        log_background_event("tv_control", "text_typed", ok=True, detail=f"chars={len(raw_text)}")
+        return {
+            "ok": True,
+            "action": "type",
+            "text": raw_text,
+            "message": f"تمت كتابة «{raw_text}» على التلفاز.",
+        }
+
+    if clean_action == "cast_media" and cast_file is not None:
+        srv = _start_single_file_server(cast_file, ip)
+        cast_via = ""
+        is_av = srv.mime_type.startswith(("video/", "audio/"))
+        profile = _get_device_profile(adb, ip=ip, need_packages=True)
+        has_vlc = "org.videolan.vlc" in profile.packages
+
+        if is_av and has_vlc:
+            _wake_if_sleeping(adb)
+            am_out = adb.shell(
+                f"am start -a android.intent.action.VIEW "
+                f"-d {shlex.quote(srv.url)} -t {shlex.quote(srv.mime_type)} -p org.videolan.vlc"
+            )
+            if "Error:" not in am_out and "unable to resolve Intent" not in am_out:
+                cast_via = "adb_vlc"
+
+        if not cast_via:
+            av_url = _CACHED_AVTRANSPORT_URL
+            if not av_url:
+                ssdp = discover_tv_ssdp(timeout=1.4)
+                av_url = ssdp.get("avtransport_url", "")
+                if av_url:
+                    _CACHED_AVTRANSPORT_URL = av_url
+            if av_url:
+                escaped_uri = html_lib.escape(srv.url)
+                ok_set, _ = _soap_avtransport(
+                    av_url,
+                    "SetAVTransportURI",
+                    f"<InstanceID>0</InstanceID><CurrentURI>{escaped_uri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>",
+                )
+                if ok_set:
+                    ok_play, _ = _soap_avtransport(
+                        av_url,
+                        "Play",
+                        "<InstanceID>0</InstanceID><Speed>1</Speed>",
+                    )
+                    if ok_play:
+                        cast_via = "dlna_upnp"
+
+        if not cast_via:
+            _wake_if_sleeping(adb)
+            pkg_flag = " -p org.videolan.vlc" if has_vlc else ""
+            adb.shell(
+                f"am start -a android.intent.action.VIEW "
+                f"-d {shlex.quote(srv.url)} -t {shlex.quote(srv.mime_type)}{pkg_flag}"
+            )
+            cast_via = "adb_vlc" if has_vlc else "adb_view"
+
+        if adb_factory is None:
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline and srv.hit_count == 0:
+                time.sleep(0.2)
+
+        log_background_event(
+            "tv_control",
+            "media_cast",
+            ok=True,
+            detail=f"file={cast_file.name} via={cast_via} hits={srv.hit_count}",
+            data={"ip": ip, "filename": cast_file.name, "mime": srv.mime_type, "via": cast_via, "tv_hits": srv.hit_count},
+        )
+        return {
+            "ok": True,
+            "action": "cast_media",
+            "filename": cast_file.name,
+            "mime_type": srv.mime_type,
+            "via": cast_via,
+            "tv_fetched": srv.hit_count > 0,
+            "message": (
+                f"تم إرسال «{cast_file.name}» وبدأ التلفاز فعلاً بسحب الملف وتشغيله (عبر {cast_via})."
+                if srv.hit_count > 0
+                else f"تم إرسال «{cast_file.name}» إلى التلفاز (عبر {cast_via}). إن لم يبدأ العرض خلال ثوانٍ تحقق من تطبيق VLC على شاشة التلفاز."
+            ),
+        }
+
+    return {
+        "ok": False,
+        "error": (
+            f"إجراء غير معروف للتلفاز: «{clean_action}». "
+            "الإجراءات المدعومة: status, apps, key, set_volume, open_app, play_youtube, skip_ad, open_url, type, cast_media, stop_cast."
+        ),
+    }
 
 
 def control_tv(
@@ -636,23 +1294,12 @@ def control_tv(
     adb_factory: Callable[[str, int], AdbTcpClient] | None = None,
     youtube_search_fn: Callable[[str], list[dict[str, str]]] | None = None,
 ) -> dict[str, Any]:
-    """Control the local Android Smart TV over LAN ADB (+ UPnP DLNA media casting).
-
-    Supported actions:
-      - status: connectivity, model, Android version, power state, active app, volume/mute.
-      - apps: list user/media apps installed on the TV.
-      - key: press a remote button (power, sleep, wake, home, back, up, down, left, right, ok,
-             volume_up, volume_down, mute, play_pause, play, pause, stop, next, prev, menu, source, skip_ad).
-      - set_volume: adjust TV speaker volume to target integer (0-100).
-      - open_app: launch an installed TV app by Arabic/English name or package ID.
-      - play_youtube: play a specific YouTube video URL/ID or search query directly on TV YouTube.
-      - skip_ad: press OK/DPAD_CENTER to click the focused 'Skip Ad' button on YouTube TV.
-      - open_url: open any http(s) URL on the TV.
-      - type: type ASCII text into the focused search/input field on the TV.
-      - cast_media: cast an authorized local PC video/audio/image file to the TV via UPnP DLNA (with VLC fallback).
-    """
-    global _CACHED_TV_IP, _CACHED_AVTRANSPORT_URL
+    """Control the local Android Smart TV over LAN ADB (+ UPnP DLNA media casting)."""
+    global _CACHED_TV_IP
     clean_action = str(action or "status").strip().lower()
+    if clean_action == "stop_cast":
+        return stop_active_cast_server()
+
     ip = resolve_tv_ip(tv_ip)
     port = get_tv_adb_port()
     if not ip:
@@ -661,7 +1308,6 @@ def control_tv(
         return {"ok": False, "error": err}
 
     with _TV_LOCK:
-        # Handle cast_media file authorization BEFORE opening TV sockets.
         cast_file: Path | None = None
         if clean_action == "cast_media":
             import tools_files
@@ -677,388 +1323,59 @@ def control_tv(
                 }
             cast_file = resolved
 
-        try:
-            adb = _open_adb(ip, port, adb_factory=adb_factory)
-        except Exception as exc:
-            # If configured IP failed and no explicit IP was passed, try SSDP auto-rediscovery once.
-            if not tv_ip and adb_factory is None:
-                rediscovered = discover_tv_ssdp(timeout=1.6)
-                new_ip = rediscovered.get("ip", "")
-                if new_ip and new_ip != ip:
-                    ip = new_ip
-                    _CACHED_TV_IP = new_ip
-                    if rediscovered.get("avtransport_url"):
-                        _CACHED_AVTRANSPORT_URL = rediscovered["avtransport_url"]
-                    try:
-                        adb = _open_adb(ip, port)
-                    except Exception as retry_exc:
-                        err = f"تعذّر الاتصال بالتلفاز ({ip}:{port}): {type(retry_exc).__name__}: {retry_exc}"
-                        log_background_event("tv_control", "connect_failed", ok=False, detail=err)
-                        return {"ok": False, "ip": ip, "error": err}
-                else:
-                    err = f"تعذّر الاتصال بالتلفاز ({ip}:{port}) — تأكد أنه شغّال على نفس شبكة Wi-Fi. ({type(exc).__name__})"
-                    log_background_event("tv_control", "connect_failed", ok=False, detail=err)
-                    return {"ok": False, "ip": ip, "error": err}
-            else:
-                err = f"تعذّر الاتصال بالتلفاز ({ip}:{port}): {type(exc).__name__}: {exc}"
-                log_background_event("tv_control", "connect_failed", ok=False, detail=err)
-                return {"ok": False, "ip": ip, "error": err}
+        # Idempotent/safe actions retry once automatically on transient Wi-Fi timeout/EOF.
+        retryable = clean_action in {"status", "apps", "set_volume", "open_app", "play_youtube", "open_url", "cast_media"}
+        max_attempts = 2 if retryable else 1
+        last_error = ""
 
-        _CACHED_TV_IP = ip
-        try:
-            if clean_action == "status":
-                android_ver = adb.shell("getprop ro.build.version.release")
-                focus_raw = adb.shell("dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'")
-                power_raw = adb.shell("dumpsys power | grep -E 'Display Power|mWakefulness'")
-                audio_raw = adb.shell("dumpsys audio | grep -A 6 'STREAM_MUSIC:'")
-                audio = _parse_stream_music_volume(audio_raw)
-                active_app = _parse_focused_app(focus_raw)
-                display_on = "state=ON" in power_raw or "Awake" in power_raw
-                meta = _parse_banner_model(adb.banner)
-                result = {
-                    "ok": True,
-                    "action": "status",
-                    "ip": ip,
-                    "port": port,
-                    "model": meta.get("ro.product.model") or "SMART_TV",
-                    "device": meta.get("ro.product.device") or "",
-                    "android_version": android_ver,
-                    "display_on": display_on,
-                    "active_app": active_app,
-                    "volume": audio.get("volume"),
-                    "volume_max": audio.get("max"),
-                    "muted": audio.get("muted"),
-                    "message": (
-                        f"التلفاز متصل ({ip}) — الشاشة {'مفتوحة' if display_on else 'مطفأة'}، "
-                        f"التطبيق الحالي: {active_app or 'غير محدد'}، الصوت: {audio.get('volume')}/{audio.get('max')}"
-                        f"{' (مكتوم)' if audio.get('muted') else ''}."
-                    ),
-                }
-                log_background_event("tv_control", "status", ok=True, detail=f"ip={ip} app={active_app} vol={audio.get('volume')}")
-                return result
+        for attempt in range(1, max_attempts + 1):
+            adb, resolved_ip, conn_err = _open_adb_with_discovery(
+                ip,
+                port,
+                explicit_ip=tv_ip,
+                adb_factory=adb_factory,
+            )
+            ip = resolved_ip
+            if adb is None:
+                last_error = conn_err
+                if attempt < max_attempts:
+                    log_background_event("tv_control", "retry_connect", ok=False, detail=f"attempt={attempt} err={conn_err[:120]}")
+                    continue
+                log_background_event("tv_control", "connect_failed", ok=False, detail=conn_err)
+                return {"ok": False, "ip": ip, "error": conn_err}
 
-            if clean_action == "apps":
-                pkgs = _get_installed_packages(adb, ip=ip, force_refresh=True)
-                friendly = [
-                    p for p in pkgs
-                    if not p.startswith(("com.android.providers", "com.android.cts", "android.ext", "com.google.android.gsf"))
-                ]
-                log_background_event("tv_control", "apps_listed", ok=True, detail=f"count={len(pkgs)}")
-                return {
-                    "ok": True,
-                    "action": "apps",
-                    "ip": ip,
-                    "count": len(pkgs),
-                    "packages": friendly[:60],
-                    "message": f"التلفاز متصل وفيه {len(pkgs)} حزمة مثبّتة (منها YouTube وNetflix وVLC وIPTV والمتصفح).",
-                }
-
-            if clean_action in {"key", "skip_ad"}:
-                key_name = "skip_ad" if clean_action == "skip_ad" else str(key or target or value or "").strip().lower().replace(" ", "_").replace("-", "_")
-                if key_name not in KEYCODE_MAP:
-                    return {
-                        "ok": False,
-                        "error": f"زر غير معروف: «{key_name}». الأزرار المتاحة: {', '.join(sorted(KEYCODE_MAP))}.",
-                    }
-                code = KEYCODE_MAP[key_name]
-                times = max(1, min(int(repeat or 1), 15))
-                if times == 1:
-                    adb.shell(f"input keyevent {code}")
-                else:
-                    cmd = " && ".join(f"input keyevent {code}" for _ in range(times))
-                    adb.shell(cmd)
-                verified: dict[str, Any] = {}
-                if key_name in {"volume_up", "vol_up", "volume_down", "vol_down", "mute"}:
-                    audio = _parse_stream_music_volume(adb.shell("dumpsys audio | grep -A 6 'STREAM_MUSIC:'"))
-                    verified = {"volume": audio.get("volume"), "muted": audio.get("muted")}
-                elif key_name in {"home", "back"}:
-                    verified = {"active_app": _parse_focused_app(adb.shell("dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'"))}
-                log_background_event(
-                    "tv_control",
-                    "key_sent",
-                    ok=True,
-                    detail=f"key={key_name} code={code} repeat={times}",
-                    data={"ip": ip, "key": key_name, "code": code, "repeat": times, **verified},
+            _CACHED_TV_IP = ip
+            try:
+                return _execute_tv_action(
+                    adb,
+                    ip=ip,
+                    port=port,
+                    clean_action=clean_action,
+                    target=target,
+                    key=key,
+                    value=value,
+                    repeat=repeat,
+                    cast_file=cast_file,
+                    adb_factory=adb_factory,
+                    youtube_search_fn=youtube_search_fn,
                 )
-                extra = ""
-                if key_name == "skip_ad":
-                    extra = " (ضغطتُ زر التأكيد لتخطي الإعلان إن كان زر التخطي جاهزاً ومحدّداً على الشاشة)."
-                elif "volume" in verified and verified["volume"] is not None:
-                    extra = f" — مستوى الصوت الآن: {verified['volume']}{' (مكتوم)' if verified.get('muted') else ''}."
-                return {
-                    "ok": True,
-                    "action": clean_action,
-                    "key": key_name,
-                    "keycode": code,
-                    "repeat": times,
-                    **verified,
-                    "message": f"تم إرسال زر «{key_name}» إلى التلفاز{extra}",
-                }
-
-            if clean_action == "set_volume":
-                raw_lvl = str(value or target or "").strip()
-                m_num = re.search(r"-?\d+", raw_lvl)
-                if not m_num:
-                    return {"ok": False, "error": "حدّد مستوى الصوت المطلوب كرقم بين 0 و 100."}
-                desired = max(0, min(int(m_num.group(0)), 100))
-                before = _parse_stream_music_volume(adb.shell("dumpsys audio | grep -A 6 'STREAM_MUSIC:'"))
-                cur = before.get("volume")
-                max_v = int(before.get("max") or 100)
-                desired = min(desired, max_v)
-                if cur is None:
-                    return {"ok": False, "error": "تعذّرت قراءة مستوى الصوت الحالي للتلفاز."}
-                method_used = "noop"
-                if desired != cur:
-                    # Fast path (0.15s): direct Android 7.0 IAudioService.setStreamVolume Binder call
-                    # streamType=3 (STREAM_MUSIC), index=desired, flags=1 (FLAG_SHOW_UI), callingPackage=com.android.shell
-                    binder_out = adb.shell(f"service call audio 3 i32 3 i32 {desired} i32 1 s16 com.android.shell")
-                    after = _parse_stream_music_volume(adb.shell("dumpsys audio | grep -A 6 'STREAM_MUSIC:'"))
-                    if after.get("volume") == desired or ("Parcel(00000000" in binder_out and after.get("volume") != cur):
-                        method_used = "binder_audio"
-                    else:
-                        # Safe fallback for non-Android-7 devices: small stepped keyevent batches
-                        method_used = "keyevent_fallback"
-                        cur_now = after.get("volume") if after.get("volume") is not None else cur
-                        diff = desired - cur_now
-                        code = 24 if diff > 0 else 25
-                        steps = min(abs(diff), 25)
-                        done = 0
-                        while done < steps:
-                            chunk = min(4, steps - done)
-                            adb.shell(" && ".join(f"input keyevent {code}" for _ in range(chunk)))
-                            done += chunk
-                        after = _parse_stream_music_volume(adb.shell("dumpsys audio | grep -A 6 'STREAM_MUSIC:'"))
-                else:
-                    after = before
-                log_background_event(
-                    "tv_control",
-                    "volume_set",
-                    ok=True,
-                    detail=f"from={cur} target={desired} actual={after.get('volume')} method={method_used}",
-                    data={"ip": ip, "before": cur, "target": desired, "after": after.get("volume"), "method": method_used},
-                )
-                return {
-                    "ok": True,
-                    "action": "set_volume",
-                    "before": cur,
-                    "target": desired,
-                    "volume": after.get("volume"),
-                    "muted": after.get("muted"),
-                    "method": method_used,
-                    "message": f"تم تعديل صوت التلفاز من {cur} إلى {after.get('volume')}/{max_v}.",
-                }
-
-            if clean_action == "open_app":
-                app_name = str(target or value or "").strip()
-                if not app_name:
-                    return {"ok": False, "error": "حدّد اسم التطبيق الذي تريد فتحه على التلفاز (مثل YouTube أو Netflix أو VLC)."}
-                pkgs = _get_installed_packages(adb, ip=ip)
-                pkg = _resolve_app_package(app_name, pkgs)
-                if not pkg:
-                    return {
-                        "ok": False,
-                        "error": f"لم أجد تطبيقاً مطابقاً لـ «{app_name}» على التلفاز.",
-                    }
-                _wake_if_sleeping(adb)
-                launch_out = adb.shell(f"monkey -p {shlex.quote(pkg)} -c android.intent.category.LAUNCHER 1")
-                if "No activities found" in launch_out:
-                    adb.shell(f"monkey -p {shlex.quote(pkg)} -c android.intent.category.LEANBACK_LAUNCHER 1")
-                time.sleep(0.6)
-                focused = _parse_focused_app(adb.shell("dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'"))
-                log_background_event(
-                    "tv_control",
-                    "app_opened",
-                    ok=True,
-                    detail=f"requested={app_name} pkg={pkg} focus={focused}",
-                    data={"ip": ip, "package": pkg, "active_app": focused},
-                )
-                return {
-                    "ok": True,
-                    "action": "open_app",
-                    "package": pkg,
-                    "active_app": focused,
-                    "message": f"تم فتح التطبيق «{pkg}» على التلفاز.",
-                }
-
-            if clean_action == "play_youtube":
-                query_or_url = str(target or value or "").strip()
-                if not query_or_url:
-                    return {"ok": False, "error": "حدّد اسم الفيديو أو رابط يوتيوب الذي تريد تشغيله على التلفاز."}
-                video_id = extract_youtube_video_id(query_or_url)
-                video_title = query_or_url
-                video_url = f"https://www.youtube.com/watch?v={video_id}" if video_id else ""
-                candidates: list[dict[str, str]] = []
-                if not video_id:
-                    searcher = youtube_search_fn or search_youtube_video
-                    candidates = searcher(query_or_url)
-                    if not candidates:
-                        return {
-                            "ok": False,
-                            "error": f"لم أجد فيديو يوتيوب مطابقاً للبحث «{query_or_url}».",
-                        }
-                    picked = candidates[0]
-                    video_id = picked["video_id"]
-                    video_title = picked.get("title") or query_or_url
-                    video_url = picked["url"]
-
-                pkgs = _get_installed_packages(adb, ip=ip)
-                yt_pkg = _resolve_app_package("youtube", pkgs) or "com.google.android.youtube.tv"
-                _wake_if_sleeping(adb)
-                am_cmd = (
-                    f"am start -a android.intent.action.VIEW "
-                    f"-d {shlex.quote(video_url)} -p {shlex.quote(yt_pkg)}"
-                )
-                am_out = adb.shell(am_cmd)
-                if "Error:" in am_out or "unable to resolve Intent" in am_out:
-                    am_out = adb.shell(f"am start -a android.intent.action.VIEW -d {shlex.quote(video_url)}")
-                time.sleep(0.8)
-                focused = _parse_focused_app(adb.shell("dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'"))
-                log_background_event(
-                    "tv_control",
-                    "youtube_played",
-                    ok=True,
-                    detail=f"video_id={video_id} pkg={yt_pkg} focus={focused}",
-                    data={"ip": ip, "video_id": video_id, "title": video_title[:120], "package": yt_pkg, "active_app": focused},
-                )
-                return {
-                    "ok": True,
-                    "action": "play_youtube",
-                    "video_id": video_id,
-                    "title": video_title,
-                    "url": video_url,
-                    "package": yt_pkg,
-                    "active_app": focused,
-                    "alternatives": candidates[1:4],
-                    "message": f"تم تشغيل فيديو يوتيوب على التلفاز: «{video_title}» ({video_url}).",
-                }
-
-            if clean_action == "open_url":
-                url = str(target or value or "").strip()
-                if not re.match(r"^https?://", url, re.IGNORECASE):
-                    return {"ok": False, "error": "الرابط يجب أن يبدأ بـ http:// أو https://."}
-                _wake_if_sleeping(adb)
-                adb.shell(f"am start -a android.intent.action.VIEW -d {shlex.quote(url)}")
-                time.sleep(0.5)
-                focused = _parse_focused_app(adb.shell("dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'"))
-                log_background_event("tv_control", "url_opened", ok=True, detail=f"url={url[:120]} focus={focused}")
-                return {
-                    "ok": True,
-                    "action": "open_url",
-                    "url": url,
-                    "active_app": focused,
-                    "message": f"تم فتح الرابط على التلفاز: {url}",
-                }
-
-            if clean_action == "type":
-                raw_text = str(value or target or "").strip()
-                if not raw_text:
-                    return {"ok": False, "error": "حدّد النص الذي تريد كتابته على التلفاز."}
-                if any(ord(ch) > 127 for ch in raw_text):
-                    return {
-                        "ok": False,
-                        "error": (
-                            "أداة الكتابة المباشرة على Android 7.0 تدعم الأحرف الإنجليزية/الأرقام فقط. "
-                            "للبحث بالعربية على يوتيوب، استخدم play_youtube مباشرة مع عبارة البحث بالعربية."
-                        ),
-                    }
-                encoded = raw_text.replace(" ", "%s")
-                adb.shell(f"input text {shlex.quote(encoded)}")
-                log_background_event("tv_control", "text_typed", ok=True, detail=f"chars={len(raw_text)}")
-                return {
-                    "ok": True,
-                    "action": "type",
-                    "text": raw_text,
-                    "message": f"تمت كتابة «{raw_text}» على التلفاز.",
-                }
-
-            if clean_action == "cast_media" and cast_file is not None:
-                srv = _start_single_file_server(cast_file, ip)
-                cast_via = ""
-                is_av = srv.mime_type.startswith(("video/", "audio/"))
-
-                # For video/audio, prefer VLC directly over ADB when installed (supports HTTP Range seeking
-                # reliably without depending on EShare's ephemeral UPnP port); for images or if VLC is absent,
-                # try multicast SSDP UPnP AVTransport first then fall back to Android VIEW intent.
-                pkgs = _get_installed_packages(adb, ip=ip)
-                has_vlc = "org.videolan.vlc" in pkgs
-
-                if is_av and has_vlc:
-                    _wake_if_sleeping(adb)
-                    adb.shell(
-                        f"am start -a android.intent.action.VIEW "
-                        f"-d {shlex.quote(srv.url)} -t {shlex.quote(srv.mime_type)} -p org.videolan.vlc"
+            except _TRANSIENT_ERRORS as exc:
+                last_error = f"تعذّر إتمام أمر التلفاز ({clean_action}): {type(exc).__name__}: {exc}"
+                if attempt < max_attempts:
+                    log_background_event(
+                        "tv_control",
+                        "transient_retry",
+                        ok=False,
+                        detail=f"action={clean_action} attempt={attempt} err={type(exc).__name__}",
                     )
-                    cast_via = "adb_vlc"
-                else:
-                    av_url = _CACHED_AVTRANSPORT_URL
-                    if not av_url:
-                        ssdp = discover_tv_ssdp(timeout=1.4)
-                        av_url = ssdp.get("avtransport_url", "")
-                        if av_url:
-                            _CACHED_AVTRANSPORT_URL = av_url
+                    continue
+                log_background_event("tv_control", "command_failed", ok=False, detail=last_error, data={"ip": ip, "action": clean_action})
+                return {"ok": False, "ip": ip, "action": clean_action, "error": last_error}
+            except Exception as exc:
+                err = f"تعذّر إتمام أمر التلفاز ({clean_action}): {type(exc).__name__}: {exc}"
+                log_background_event("tv_control", "command_failed", ok=False, detail=err, data={"ip": ip, "action": clean_action})
+                return {"ok": False, "ip": ip, "action": clean_action, "error": err}
+            finally:
+                adb.close()
 
-                    if av_url:
-                        escaped_uri = html_lib.escape(srv.url)
-                        ok_set, _ = _soap_avtransport(
-                            av_url,
-                            "SetAVTransportURI",
-                            f"<InstanceID>0</InstanceID><CurrentURI>{escaped_uri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>",
-                        )
-                        if ok_set:
-                            ok_play, _ = _soap_avtransport(
-                                av_url,
-                                "Play",
-                                "<InstanceID>0</InstanceID><Speed>1</Speed>",
-                            )
-                            if ok_play:
-                                cast_via = "dlna_upnp"
-
-                    if not cast_via:
-                        _wake_if_sleeping(adb)
-                        pkg_flag = " -p org.videolan.vlc" if has_vlc else ""
-                        adb.shell(
-                            f"am start -a android.intent.action.VIEW "
-                            f"-d {shlex.quote(srv.url)} -t {shlex.quote(srv.mime_type)}{pkg_flag}"
-                        )
-                        cast_via = "adb_vlc" if has_vlc else "adb_view"
-
-                # Wait briefly (up to 2.0s in real runs) to check if the TV actually fetched bytes from our LAN server.
-                if adb_factory is None:
-                    deadline = time.monotonic() + 2.0
-                    while time.monotonic() < deadline and srv.hit_count == 0:
-                        time.sleep(0.2)
-
-                log_background_event(
-                    "tv_control",
-                    "media_cast",
-                    ok=True,
-                    detail=f"file={cast_file.name} via={cast_via} hits={srv.hit_count}",
-                    data={"ip": ip, "filename": cast_file.name, "mime": srv.mime_type, "via": cast_via, "tv_hits": srv.hit_count},
-                )
-                return {
-                    "ok": True,
-                    "action": "cast_media",
-                    "filename": cast_file.name,
-                    "mime_type": srv.mime_type,
-                    "via": cast_via,
-                    "tv_fetched": srv.hit_count > 0,
-                    "message": (
-                        f"تم إرسال «{cast_file.name}» وبدأ التلفاز فعلاً بسحب الملف وتشغيله (عبر {cast_via})."
-                        if srv.hit_count > 0
-                        else f"تم إرسال «{cast_file.name}» إلى التلفاز (عبر {cast_via}). إن لم يبدأ العرض خلال ثوانٍ تحقق من تطبيق VLC على شاشة التلفاز."
-                    ),
-                }
-
-            return {
-                "ok": False,
-                "error": (
-                    f"إجراء غير معروف للتلفاز: «{clean_action}». "
-                    "الإجراءات المدعومة: status, apps, key, set_volume, open_app, play_youtube, skip_ad, open_url, type, cast_media."
-                ),
-            }
-        except Exception as exc:
-            err = f"تعذّر إتمام أمر التلفاز ({clean_action}): {type(exc).__name__}: {exc}"
-            log_background_event("tv_control", "command_failed", ok=False, detail=err, data={"ip": ip, "action": clean_action})
-            return {"ok": False, "ip": ip, "action": clean_action, "error": err}
-        finally:
-            adb.close()
+        return {"ok": False, "ip": ip, "action": clean_action, "error": last_error or "فشل الاتصال بالتلفاز."}

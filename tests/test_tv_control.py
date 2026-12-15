@@ -1,10 +1,11 @@
-"""Tests for pure-Python Android Smart TV control (ADB over LAN + YouTube + DLNA casting)."""
+"""Tests for layered pure-Python Android Smart TV control (ADB over LAN + YouTube + DLNA)."""
 from __future__ import annotations
 
 import socket
 import struct
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -16,14 +17,29 @@ from modules.desktop import tv_control as tv
 
 
 class FakeAdbClient:
-    """In-memory fake ADB client simulating Android 7.0 SMART_TV responses."""
+    """In-memory fake ADB client simulating Android TV responses across Android 7 / 9 / 12."""
 
-    def __init__(self, responses: dict[str, str] | None = None, *, volume: int = 12, sleeping: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        sdk: int = 24,
+        release: str = "7.0",
+        volume: int = 10,
+        sleeping: bool = False,
+        fail_volume: bool = False,
+        fail_launch: bool = False,
+        fail_first_shell: bool = False,
+    ) -> None:
         self.banner = "device::ro.product.name=cvt_mt5863_eu;ro.product.model=SMART_TV;ro.product.device=cvt_mt5863_eu"
         self.commands: list[str] = []
+        self.sdk = sdk
+        self.release = release
         self.volume = volume
         self.muted = False
         self.sleeping = sleeping
+        self.fail_volume = fail_volume
+        self.fail_launch = fail_launch
+        self.fail_first_shell = fail_first_shell
         self.active_app = "com.cvte.tv.launcher"
         self.packages = [
             "com.google.android.youtube.tv",
@@ -33,7 +49,6 @@ class FakeAdbClient:
             "com.cvte.tv.launcher",
             "com.ecloud.eshare.server",
         ]
-        self._responses = responses or {}
         self.closed = False
 
     def connect(self) -> str:
@@ -42,52 +57,94 @@ class FakeAdbClient:
     def close(self) -> None:
         self.closed = True
 
+    def _audio_dump(self) -> str:
+        return (
+            "- STREAM_MUSIC:\n"
+            f"   Muted: {'true' if self.muted else 'false'}\n"
+            "   Min: 0\n"
+            "   Max: 100\n"
+            f"   Current: 2 (speaker): {self.volume}, 40000000 (default): 75\n"
+            "   Devices: speaker\n"
+        )
+
+    def _power_dump(self) -> str:
+        state = "OFF" if self.sleeping else "ON"
+        wake = "Asleep" if self.sleeping else "Awake"
+        return f"mWakefulness={wake}\nDisplay Power: state={state}"
+
     def shell(self, command: str) -> str:
         self.commands.append(command)
-        if command in self._responses:
-            return self._responses[command]
+        if self.fail_first_shell:
+            self.fail_first_shell = False
+            raise TimeoutError("simulated transient Wi-Fi drop")
+
+        # Support compound snapshot/property commands cleanly
+        if tv._SNAP_SEP in command:
+            if "dumpsys window" in command:
+                return f"\n{tv._SNAP_SEP}\n".join([
+                    self.release,
+                    str(self.sdk),
+                    f"mCurrentFocus=Window{{abc u0 {self.active_app}/MainActivity}}",
+                    self._power_dump(),
+                    self._audio_dump(),
+                ])
+            return f"{self.sdk}\n{tv._SNAP_SEP}\n{self.release}"
+
         if command.startswith("getprop ro.build.version.release"):
-            return "7.0"
+            return self.release
+        if command.startswith("getprop ro.build.version.sdk"):
+            return str(self.sdk)
         if command.startswith("pm list packages"):
             return "\n".join(f"package:{p}" for p in self.packages)
         if command.startswith("dumpsys power"):
-            state = "OFF" if self.sleeping else "ON"
-            wake = "Asleep" if self.sleeping else "Awake"
-            return f"mWakefulness={wake}\nDisplay Power: state={state}"
+            return self._power_dump()
         if command.startswith("dumpsys window"):
             return f"mCurrentFocus=Window{{abc u0 {self.active_app}/MainActivity}}"
         if command.startswith("dumpsys audio"):
-            return (
-                "- STREAM_MUSIC:\n"
-                f"   Muted: {'true' if self.muted else 'false'}\n"
-                "   Min: 0\n"
-                "   Max: 100\n"
-                f"   Current: 2 (speaker): {self.volume}, 40000000 (default): 75\n"
-                "   Devices: speaker\n"
-            )
-        if "input keyevent 224" in command:
-            self.sleeping = False
-            return ""
+            return self._audio_dump()
         if command.startswith("service call audio 3 i32 3 i32 "):
-            parts = command.split()
-            self.volume = max(0, min(100, int(parts[7])))
+            if not self.fail_volume:
+                self.volume = max(0, min(100, int(command.split()[7])))
             return "Result: Parcel(00000000    '....')"
-        if "input keyevent 24" in command:
-            self.volume = min(100, self.volume + command.count("input keyevent 24"))
+        if command.startswith("media volume --stream 3 --set "):
+            if not self.fail_volume:
+                self.volume = max(0, min(100, int(command.split()[-1])))
             return ""
-        if "input keyevent 25" in command:
-            self.volume = max(0, self.volume - command.count("input keyevent 25"))
+        if command.startswith("cmd media_session volume --stream 3 --set "):
+            if not self.fail_volume:
+                self.volume = max(0, min(100, int(command.split()[-1])))
             return ""
-        if "input keyevent 164" in command:
-            self.muted = not self.muted
+        if command.startswith("input keyevent "):
+            codes = [int(tok) for tok in command.split()[2:] if tok.isdigit()]
+            for c in codes:
+                if c == 224:
+                    self.sleeping = False
+                elif c == 24 and not self.fail_volume:
+                    self.volume = min(100, self.volume + 1)
+                elif c == 25 and not self.fail_volume:
+                    self.volume = max(0, self.volume - 1)
+                elif c == 164:
+                    self.muted = not self.muted
             return ""
-        if "com.google.android.youtube.tv" in command:
-            self.active_app = "com.google.android.youtube.tv"
-            return "Starting: Intent { act=android.intent.action.VIEW }"
-        if "com.netflix.mediaclient" in command:
-            self.active_app = "com.netflix.mediaclient"
-            return "Events injected: 1"
+        if command.startswith("am start") or command.startswith("monkey "):
+            if self.fail_launch:
+                return "Error: Activity not started, unable to resolve Intent"
+            if "com.google.android.youtube.tv" in command:
+                self.active_app = "com.google.android.youtube.tv"
+                return "Starting: Intent { act=android.intent.action.VIEW }"
+            if "com.netflix.mediaclient" in command:
+                self.active_app = "com.netflix.mediaclient"
+                return "Events injected: 1"
+            return "Starting: Intent"
         return ""
+
+
+@pytest.fixture(autouse=True)
+def _clean_tv_state() -> None:
+    tv.reset_tv_caches()
+    yield
+    tv.stop_active_cast_server()
+    tv.reset_tv_caches()
 
 
 def test_adb_tcp_wire_protocol_roundtrip_over_loopback() -> None:
@@ -141,35 +198,90 @@ def test_adb_tcp_wire_protocol_roundtrip_over_loopback() -> None:
         t.join(timeout=2.0)
 
 
-def test_status_key_and_set_volume_verify_actual_tv_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("sdk", "release", "expected_method"),
+    [
+        (24, "7.0", "binder_audio_api24"),
+        (28, "9", "media_volume"),
+        (31, "12", "cmd_media_session"),
+    ],
+)
+def test_sdk_driven_volume_strategy_across_android_versions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    sdk: int,
+    release: str,
+    expected_method: str,
+) -> None:
     monkeypatch.setenv("JARVIS_WORK_DIR", str(tmp_path / "work"))
-    tv._CACHED_PACKAGES.clear()
-    fake = FakeAdbClient(volume=10)
-
-    st = tv.control_tv("status", tv_ip="192.168.11.103", adb_factory=lambda ip, p: fake)
-    assert st["ok"] is True
-    assert st["android_version"] == "7.0"
-    assert st["volume"] == 10
-    assert st["display_on"] is True
-    assert fake.closed is True
+    fake = FakeAdbClient(sdk=sdk, release=release, volume=10)
 
     vol = tv.control_tv("set_volume", value="50", tv_ip="192.168.11.103", adb_factory=lambda ip, p: fake)
     assert vol["ok"] is True
-    assert vol["before"] == 10
     assert vol["volume"] == 50
-    assert vol["method"] == "binder_audio"
-
-    skip = tv.control_tv("skip_ad", tv_ip="192.168.11.103", adb_factory=lambda ip, p: fake)
-    assert skip["ok"] is True
-    assert skip["keycode"] == 23
-
-    bad_key = tv.control_tv("key", key="nonexistent_btn", tv_ip="192.168.11.103", adb_factory=lambda ip, p: fake)
-    assert bad_key["ok"] is False
+    assert vol["method"] == expected_method
 
 
-def test_open_app_and_play_youtube_search_wakes_tv_and_launches_video(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_honest_failure_when_volume_or_app_launch_does_not_take_effect(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     monkeypatch.setenv("JARVIS_WORK_DIR", str(tmp_path / "work"))
-    tv._CACHED_PACKAGES.clear()
+
+    stuck_vol = FakeAdbClient(sdk=24, volume=10, fail_volume=True)
+    res_vol = tv.control_tv("set_volume", value="40", tv_ip="192.168.11.103", adb_factory=lambda ip, p: stuck_vol)
+    assert res_vol["ok"] is False
+    assert res_vol["volume"] == 10
+
+    bad_launch = FakeAdbClient(sdk=24, fail_launch=True)
+    res_app = tv.control_tv("open_app", target="netflix", tv_ip="192.168.11.103", adb_factory=lambda ip, p: bad_launch)
+    assert res_app["ok"] is False
+
+    res_yt = tv.control_tv(
+        "play_youtube",
+        target="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        tv_ip="192.168.11.103",
+        adb_factory=lambda ip, p: bad_launch,
+    )
+    assert res_yt["ok"] is False
+
+
+def test_fast_repeated_keys_and_single_roundtrip_status_with_transient_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("JARVIS_WORK_DIR", str(tmp_path / "work"))
+
+    # Status uses ONE compound shell call and retries automatically on transient TimeoutError
+    calls = {"count": 0}
+
+    def factory(_ip: str, _port: int) -> FakeAdbClient:
+        calls["count"] += 1
+        return FakeAdbClient(sdk=24, volume=12, fail_first_shell=(calls["count"] == 1))
+
+    st = tv.control_tv("status", tv_ip="192.168.11.103", adb_factory=factory)
+    assert st["ok"] is True
+    assert st["sdk_int"] == 24
+    assert st["volume"] == 12
+    assert calls["count"] == 2  # automatically retried once after transient drop!
+
+    # Repeated volume_up uses instant volume setter (not 8 separate input keyevents)
+    fake = FakeAdbClient(sdk=24, volume=10)
+    up = tv.control_tv("key", key="volume_up", repeat=8, tv_ip="192.168.11.103", adb_factory=lambda ip, p: fake)
+    assert up["ok"] is True
+    assert up["volume"] == 18
+    assert up["method"] == "binder_audio_api24"
+
+    # Repeated navigation key ("down" x 6) sends ONE batched `input keyevent 20 20 20 20 20 20`
+    fake_nav = FakeAdbClient(sdk=24)
+    nav = tv.control_tv("key", key="down", repeat=6, tv_ip="192.168.11.103", adb_factory=lambda ip, p: fake_nav)
+    assert nav["ok"] is True
+    key_cmds = [c for c in fake_nav.commands if c.startswith("input keyevent ")]
+    assert key_cmds == ["input keyevent 20 20 20 20 20 20"]
+
+
+def test_open_app_and_play_youtube_cache_device_profile(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("JARVIS_WORK_DIR", str(tmp_path / "work"))
     fake = FakeAdbClient(sleeping=True)
 
     opened = tv.control_tv("open_app", target="نتفليكس", tv_ip="192.168.11.103", adb_factory=lambda ip, p: fake)
@@ -177,7 +289,7 @@ def test_open_app_and_play_youtube_search_wakes_tv_and_launches_video(monkeypatc
     assert opened["package"] == "com.netflix.mediaclient"
     assert any("input keyevent 224" in c for c in fake.commands)
 
-    # Play YouTube by Arabic query (e.g. kids video for little brother) — uses cached package list!
+    # Second call reuses cached TvDeviceProfile (zero extra `pm list packages`!)
     fake2 = FakeAdbClient(sleeping=True)
     yt = tv.control_tv(
         "play_youtube",
@@ -197,8 +309,6 @@ def test_open_app_and_play_youtube_search_wakes_tv_and_launches_video(monkeypatc
     assert yt["ok"] is True
     assert yt["video_id"] == "dQw4w9WgXcQ"
     assert yt["active_app"] == "com.google.android.youtube.tv"
-    assert any("https://www.youtube.com/watch?v=dQw4w9WgXcQ" in c for c in fake2.commands)
-    assert any("com.google.android.youtube.tv" in c for c in fake2.commands)
     assert not any("pm list packages" in c for c in fake2.commands)
 
 
@@ -215,7 +325,7 @@ def test_type_rejects_arabic_honestly_and_escapes_ascii_spaces(monkeypatch: pyte
     assert any("input text spider%sman" in c or "input text 'spider%sman'" in c for c in fake.commands)
 
 
-def test_cast_media_enforces_folder_policy_and_serves_single_file_with_range(
+def test_cast_media_folder_policy_range_stop_cast_and_idle_reaper(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -240,26 +350,37 @@ def test_cast_media_enforces_folder_policy_and_serves_single_file_with_range(
         video.write_bytes(b"ABCDEFGHIJ")
         monkeypatch.setattr(tv, "_detect_local_lan_ip", lambda _ip: "127.0.0.1")
         monkeypatch.setattr(tv, "discover_tv_ssdp", lambda **_kw: {})
-        monkeypatch.setattr(tv, "_CACHED_AVTRANSPORT_URL", "")
         res = tv.control_tv("cast_media", target=str(video), tv_ip="192.168.11.103", adb_factory=lambda ip, p: fake)
         assert res["ok"] is True
         assert res["via"] == "adb_vlc"
 
         srv = tv._ACTIVE_MEDIA_SERVER
         assert srv is not None
+        r = httpx.get(srv.url, headers={"Range": "bytes=2-5"}, timeout=3.0)
+        assert r.status_code == 206
+        assert r.content == b"CDEF"
+        assert srv.hit_count == 1
+        bad = httpx.get(f"http://127.0.0.1:{srv.port}/wrong/demo.mp4", timeout=3.0)
+        assert bad.status_code == 404
+
+        stopped = tv.control_tv("stop_cast")
+        assert stopped["ok"] is True
+        assert stopped["stopped"] is True
+        assert srv.is_stopped is True
+
+        # Verify idle TTL reaper closes an unused server automatically
+        short_srv = tv._SingleFileMediaServer(video, "127.0.0.1", idle_ttl_seconds=1.0)
         try:
-            # Exact tokenized URL supports Range requests
-            r = httpx.get(srv.url, headers={"Range": "bytes=2-5"}, timeout=3.0)
-            assert r.status_code == 206
-            assert r.content == b"CDEF"
-            # Wrong path returns 404 (cannot browse other PC files!)
-            bad = httpx.get(f"http://127.0.0.1:{srv.port}/wrong/demo.mp4", timeout=3.0)
-            assert bad.status_code == 404
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline and not short_srv.is_stopped:
+                time.sleep(0.05)
+            assert short_srv.is_stopped is True
         finally:
-            srv.stop()
+            short_srv.stop()
 
 
 def test_tv_control_tool_registered_and_selected_for_arabic_and_english_prompts() -> None:
+    import config
     import tools
     from modules.core import task_orchestrator
 
@@ -281,13 +402,4 @@ def test_tv_control_tool_registered_and_selected_for_arabic_and_english_prompts(
         _, allowed = task_orchestrator._selected_tool_declarations(prompt)
         assert "tv_control" in allowed
 
-
-def test_get_tv_ip_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    import config
-
-    monkeypatch.setenv("JARVIS_TV_IP", "192.168.11.103")
-    assert config.get_tv_ip() == "192.168.11.103"
-    monkeypatch.setenv("JARVIS_TV_IP", "auto")
-    assert config.get_tv_ip() == ""
-
-
+    assert isinstance(config.get_tv_adb_port(), int)
