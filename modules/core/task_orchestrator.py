@@ -945,7 +945,9 @@ def _resolve_dynamic_tools(
 
 def _system_prompt(task: str, context: str, allowed: set[str]) -> str:
     names = ", ".join(sorted(allowed))
+    today_str = time.strftime("%Y-%m-%d (%A)")
     return f"""You are JARVIS Task Planner, a careful, bilingual executor for one user request.
+Current local date: {today_str}. For any question about recent news, releases, prices, or current events, call `search_web` with `recency='month'` or `'week'` instead of relying on stale training knowledge.
 Reply in the language of the request. Execution order: (1) use a direct tool when one fits; (2) use sandbox code only for calculations, conversions, and content processing; (3) use screen interaction last. Always use manage_file, read_text_file, list_files, or search_files for user-file creation, reading, editing, listing, or searching. Never use generated Python to perform those user-file operations. Perform and verify the work. Never claim an action happened unless a tool result confirms it.
 
 Task: {task}

@@ -34,10 +34,24 @@ _SEARCH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _SEARCH_CACHE_TTL = 300.0
 
 
-def _public_search_results(query: str, limit: int = 6) -> list[dict[str, str]]:
+_DDG_RECENCY_MAP = {"day": "d", "week": "w", "month": "m", "year": "y"}
+_RSS_RECENCY_DAYS = {"day": 2, "week": 7, "month": 30, "year": 365}
+_FRESHNESS_QUERY_RE = re.compile(
+    r"(?i)\b(?:latest|newest|recent|recently|news|today|yesterday|current|currently|update|updates|patch|release|released|price|prices|score|scores|match|2025|2026|2027|now)\b"
+    r"|(?:أخبار|اخبار|آخر|اخر|أحدث|احدث|جديد|تحديث|تحديثات|اليوم|البارحة|مؤخراً|مؤخرا|حالياً|حاليا|سعر|أسعار|اسعار|إصدار|اصدار|الآن|الان)"
+)
+
+
+def _is_freshness_sensitive_query(query: str) -> bool:
+    return bool(_FRESHNESS_QUERY_RE.search(str(query or "")))
+
+
+def _public_search_results(query: str, limit: int = 6, *, recency: str = "") -> list[dict[str, str]]:
     """Read public search results without bypassing site access controls."""
     try:
-        url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"
+        df = _DDG_RECENCY_MAP.get(str(recency or "").strip().lower(), "")
+        df_param = f"&df={df}" if df else ""
+        url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}{df_param}"
         with httpx.Client(timeout=10, follow_redirects=True) as client:
             response = client.get(url, headers={"User-Agent": "Mozilla/5.0 (Jarvis research)"})
         if response.status_code not in {200, 202}:
@@ -59,12 +73,33 @@ def _public_search_results(query: str, limit: int = 6) -> list[dict[str, str]]:
         return []
 
 
-def search_web(query: str) -> dict[str, Any]:
+def _fresh_news_results(query: str, *, recency: str = "month", limit: int = 5) -> list[dict[str, str]]:
+    """Fetch dated fresh news items from Google News RSS for current-events search."""
+    try:
+        from interest_radar import _fetch_news_items
+
+        days = _RSS_RECENCY_DAYS.get(str(recency or "month").strip().lower(), 30)
+        return _fetch_news_items(query, limit=limit, max_age_days=days)
+    except Exception:
+        return []
+
+
+def search_web(query: str, recency: str = "auto") -> dict[str, Any]:
     search_term = query.strip()
     if not search_term:
         return {"ok": False, "error": "Query cannot be empty."}
 
-    cache_key = search_term.casefold()
+    clean_recency = str(recency or "auto").strip().lower()
+    if clean_recency not in {"auto", "day", "week", "month", "year", "any"}:
+        clean_recency = "auto"
+    effective_recency = (
+        ("month" if _is_freshness_sensitive_query(search_term) else "")
+        if clean_recency == "auto"
+        else ("" if clean_recency == "any" else clean_recency)
+    )
+    today_str = dt.datetime.now().strftime("%Y-%m-%d")
+
+    cache_key = f"{search_term.casefold()}::{effective_recency}"
     cached = _SEARCH_CACHE.get(cache_key)
     if cached and time.time() - cached[0] < _SEARCH_CACHE_TTL:
         return {**cached[1], "cached": True}
@@ -72,24 +107,39 @@ def search_web(query: str) -> dict[str, Any]:
     results: list[dict[str, str]] = []
     linkedin_fallback = "linkedin" in search_term.casefold()
 
-    try:
-        ddg_url = f"https://api.duckduckgo.com/?q={quote_plus(search_term)}&format=json&no_html=1&skip_disambig=1"
-        with httpx.Client(timeout=6) as client:
-            resp = client.get(ddg_url, headers={"User-Agent": "Jarvis/2.0"})
-            if resp.status_code == 200:
-                data = resp.json()
-                abstract = data.get("AbstractText", "")
-                heading = data.get("Heading", "")
-                source_url = data.get("AbstractURL", "")
-                if abstract:
-                    results.append({"title": heading or search_term, "summary": abstract, "source": source_url})
-                for topic in data.get("RelatedTopics", [])[:3]:
-                    if isinstance(topic, dict) and "Text" in topic:
-                        results.append({"title": "Related Fact", "summary": topic["Text"], "source": topic.get("FirstURL", "")})
-    except Exception:
-        pass
+    # For recent/news/current-event queries, prioritize dated Google News RSS + time-filtered web results
+    # BEFORE static encyclopedias (Wikipedia / DDG Instant Answer).
+    if effective_recency and not linkedin_fallback:
+        for item in _fresh_news_results(search_term, recency=effective_recency, limit=5):
+            results.append(item)
+        seen_sources = {str(item.get("source", "")) for item in results}
+        if len(results) < 5:
+            for item in _public_search_results(search_term, limit=5, recency=effective_recency):
+                if item["source"] not in seen_sources:
+                    results.append(item)
+                    seen_sources.add(item["source"])
+                if len(results) >= 8:
+                    break
 
-    if len(results) < 2:
+    if not results:
+        try:
+            ddg_url = f"https://api.duckduckgo.com/?q={quote_plus(search_term)}&format=json&no_html=1&skip_disambig=1"
+            with httpx.Client(timeout=6) as client:
+                resp = client.get(ddg_url, headers={"User-Agent": "Jarvis/2.0"})
+                if resp.status_code == 200:
+                    data = resp.json()
+                    abstract = data.get("AbstractText", "")
+                    heading = data.get("Heading", "")
+                    source_url = data.get("AbstractURL", "")
+                    if abstract:
+                        results.append({"title": heading or search_term, "summary": abstract, "source": source_url})
+                    for topic in data.get("RelatedTopics", [])[:3]:
+                        if isinstance(topic, dict) and "Text" in topic:
+                            results.append({"title": "Related Fact", "summary": topic["Text"], "source": topic.get("FirstURL", "")})
+        except Exception:
+            pass
+
+    if len(results) < 2 and not effective_recency:
         try:
             wiki_search_url = f"https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={quote_plus(search_term)}&utf8=&format=json"
             with httpx.Client(timeout=6) as client:
@@ -115,7 +165,7 @@ def search_web(query: str) -> dict[str, Any]:
             ]
         seen_sources = {str(item.get("source", "")) for item in results}
         for public_query in broad_queries:
-            for item in _public_search_results(public_query, limit=5):
+            for item in _public_search_results(public_query, limit=5, recency=effective_recency):
                 if item["source"] not in seen_sources:
                     results.append(item)
                     seen_sources.add(item["source"])
@@ -125,9 +175,9 @@ def search_web(query: str) -> dict[str, Any]:
                 break
 
     if results:
-        result = {"ok": True, "query": search_term, "results": results}
+        result = {"ok": True, "query": search_term, "current_date": today_str, "recency": effective_recency or "any", "results": results}
     else:
-        result = {"ok": True, "query": search_term, "message": f"No direct instant summary found for '{search_term}'. Ask a specific question or specify a topic."}
+        result = {"ok": True, "query": search_term, "current_date": today_str, "recency": effective_recency or "any", "message": f"No direct instant summary found for '{search_term}'. Ask a specific question or specify a topic."}
 
     _SEARCH_CACHE[cache_key] = (time.time(), result)
     return result

@@ -7,16 +7,21 @@ or updates to Jarvis without waiting for the user to ask.
 
 from __future__ import annotations
 
+import email.utils
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from modules.core.background_log import log_background_event
+
 INTERESTS_FILE = Path(__file__).resolve().parent / "work" / "user-interests.json"
+MAX_ARTICLE_AGE_DAYS = max(1, min(int(os.getenv("JARVIS_RADAR_MAX_AGE_DAYS", "14") or "14"), 90))
 _LOCK = threading.RLock()
 
 
@@ -28,50 +33,104 @@ def _hash_item(text: str) -> str:
     return hashlib.sha256(text.strip().lower().encode("utf-8")).hexdigest()[:16]
 
 
-def _fetch_news_items(query: str, limit: int = 5) -> list[dict[str, str]]:
-    """Fetch structured news items via Google News RSS with search fallback."""
+def _parse_pub_date(raw: str) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _is_fresh_pub_date(
+    pub_dt: datetime | None,
+    *,
+    max_age_days: int = MAX_ARTICLE_AGE_DAYS,
+    now: datetime | None = None,
+) -> bool:
+    if pub_dt is None:
+        return False
+    ref = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+    age_seconds = (ref - pub_dt).total_seconds()
+    # Reject stale items older than max_age_days (allow slight clock skew up to 24h in future)
+    return -86400.0 <= age_seconds <= max(1, int(max_age_days)) * 86400.0
+
+
+def _fetch_news_items(
+    query: str,
+    limit: int = 5,
+    *,
+    max_age_days: int = MAX_ARTICLE_AGE_DAYS,
+    now: datetime | None = None,
+    client: Any = None,
+) -> list[dict[str, str]]:
+    """Fetch strictly fresh, dated news items via Google News RSS (rejecting stale/undated articles)."""
     from urllib.parse import quote_plus
     import xml.etree.ElementTree as ET
     import httpx
 
-    items: list[dict[str, str]] = []
+    window_days = max(1, min(int(max_age_days), 30))
+    dated_query = f"{str(query or '').strip()} when:{window_days}d"
+    rss_url = f"https://news.google.com/rss/search?q={quote_plus(dated_query)}&hl=en-US&gl=US&ceid=US:en"
+    candidates: list[tuple[datetime, dict[str, str]]] = []
+    stale_skipped = 0
 
-    # 1. Google News RSS feed (fast, clean, reliable)
     try:
-        rss_url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=en-US&gl=US&ceid=US:en"
-        with httpx.Client(timeout=8, follow_redirects=True) as client:
-            resp = client.get(rss_url, headers={"User-Agent": "Mozilla/5.0 (Jarvis Radar)"})
-            if resp.status_code == 200:
-                root = ET.fromstring(resp.content)
-                for item in root.findall(".//item")[:limit]:
-                    title_elem = item.find("title")
-                    link_elem = item.find("link")
-                    desc_elem = item.find("description")
-                    pub_elem = item.find("pubDate")
-                    title = title_elem.text if title_elem is not None and title_elem.text else ""
-                    link = link_elem.text if link_elem is not None and link_elem.text else ""
-                    desc = desc_elem.text if desc_elem is not None and desc_elem.text else ""
-                    # strip html from description if present
-                    if "<" in desc:
-                        import re
-                        desc = re.sub(r"<[^>]+>", " ", desc).strip()
-                    if title:
-                        items.append({
-                            "title": title,
-                            "summary": desc or f"Published: {pub_elem.text if pub_elem is not None else ''}",
-                            "source": link,
-                        })
-                if items:
-                    return items
+        if client is not None:
+            resp = client.get(rss_url, headers={"User-Agent": "Mozilla/5.0 (Jarvis Radar)"}, timeout=8)
+        else:
+            with httpx.Client(timeout=8, follow_redirects=True) as local_client:
+                resp = local_client.get(rss_url, headers={"User-Agent": "Mozilla/5.0 (Jarvis Radar)"})
+        if resp.status_code == 200:
+            root = ET.fromstring(resp.content)
+            for item in root.findall(".//item")[: max(limit * 4, 20)]:
+                title_elem = item.find("title")
+                link_elem = item.find("link")
+                desc_elem = item.find("description")
+                pub_elem = item.find("pubDate")
+                title = title_elem.text.strip() if title_elem is not None and title_elem.text else ""
+                link = link_elem.text.strip() if link_elem is not None and link_elem.text else ""
+                desc = desc_elem.text.strip() if desc_elem is not None and desc_elem.text else ""
+                pub_raw = pub_elem.text.strip() if pub_elem is not None and pub_elem.text else ""
+                if not title:
+                    continue
+                pub_dt = _parse_pub_date(pub_raw)
+                if not _is_fresh_pub_date(pub_dt, max_age_days=max_age_days, now=now):
+                    stale_skipped += 1
+                    continue
+                assert pub_dt is not None
+                if "<" in desc:
+                    desc = re.sub(r"<[^>]+>", " ", desc).strip()
+                pub_date_str = pub_dt.strftime("%Y-%m-%d")
+                candidates.append((
+                    pub_dt,
+                    {
+                        "title": title,
+                        "summary": desc or f"Published: {pub_date_str}",
+                        "source": link,
+                        "published_at": pub_date_str,
+                    },
+                ))
     except Exception as exc:
-        pass
-
-    # 2. Fallback to public search results
-    try:
-        from tools_web import _public_search_results
-        return _public_search_results(query, limit=limit)
-    except Exception:
+        log_background_event("interest_radar", "rss_fetch_failed", ok=False, detail=f"q={query[:60]} err={type(exc).__name__}")
         return []
+
+    if stale_skipped:
+        log_background_event(
+            "interest_radar",
+            "stale_items_filtered",
+            ok=True,
+            detail=f"q={query[:60]} kept={len(candidates)} filtered={stale_skipped} max_days={max_age_days}",
+        )
+
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return [entry for _, entry in candidates[: max(1, int(limit))]]
 
 
 class InterestRadar:
@@ -209,6 +268,7 @@ class InterestRadar:
                                 "summary": summary,
                                 "source": source,
                                 "keyword": kw,
+                                "published_at": res.get("published_at", ""),
                             })
                 except Exception as exc:
                     print(f"[radar scan error] kw='{kw}': {exc}")
@@ -268,8 +328,10 @@ def _radar_loop() -> None:
                     topic = item["topic"]
                     title = item["title"]
                     summary = item.get("summary", "")
+                    pub = item.get("published_at", "")
+                    date_tag = f" ({pub})" if pub else ""
                     msg = (
-                        f"تحديث جديد يهمك بخصوص [{topic}]: '{title}'. "
+                        f"تحديث جديد{date_tag} يهمك بخصوص [{topic}]: '{title}'. "
                         f"التفاصيل: {summary[:160]}... "
                         f"إذا تحب أطلعك على تفاصيل أكثر أو مصادر ثانية قولي."
                     )

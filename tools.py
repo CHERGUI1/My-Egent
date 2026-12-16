@@ -305,7 +305,10 @@ TOOL_DECLARATIONS = [
 
                     "type": "OBJECT",
 
-                    "properties": {"query": {"type": "STRING", "description": "The search query to look up on the web."}},
+                    "properties": {
+                        "query": {"type": "STRING", "description": "The search query to look up on the web."},
+                        "recency": {"type": "STRING", "description": "Optional freshness filter: 'auto' (default), 'day', 'week', 'month', 'year', or 'any'. Use 'week' or 'month' for current news, releases, prices, and recent events."},
+                    },
 
                     "required": ["query"],
 
@@ -3911,7 +3914,10 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
 
         "get_jarvis_diagnostics": lambda: get_jarvis_diagnostics(),
 
-        "search_web": lambda: search_web(str(arguments.get("query", ""))),
+        "search_web": lambda: search_web(
+            str(arguments.get("query", "")),
+            recency=str(arguments.get("recency", "auto") or "auto"),
+        ),
 
         "github_search": lambda: github_search(
 
