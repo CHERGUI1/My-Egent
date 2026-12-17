@@ -20,12 +20,15 @@ Architecture (5 clean layers, zero device-specific hacks):
 """
 from __future__ import annotations
 
+import concurrent.futures
 import dataclasses
 import difflib
 import html as html_lib
 import http.server
+import ipaddress
 import json
 import mimetypes
+import os
 import re
 import secrets
 import shlex
@@ -310,17 +313,112 @@ def _fetch_avtransport_control_url(location_url: str) -> str:
     return ""
 
 
+def _tv_state_file() -> Path:
+    env_dir = os.environ.get("JARVIS_WORK_DIR")
+    work = Path(env_dir).expanduser().resolve() if env_dir else (Path(__file__).resolve().parents[2] / "work").resolve()
+    return work / "tv_state.json"
+
+
+def _load_persisted_tv_ip() -> str:
+    path = _tv_state_file()
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            ip = str((data or {}).get("last_verified_ip") or "").strip()
+            if ip:
+                return ip
+    except Exception:
+        pass
+    return ""
+
+
+def _save_persisted_tv_ip(ip: str, *, banner: str = "") -> None:
+    clean = str(ip or "").strip()
+    if not clean:
+        return
+    path = _tv_state_file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"last_verified_ip": clean, "banner": str(banner or "")[:180], "updated_at": time.time()}
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def _is_private_ipv4(ip: str) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(ip)
+        return addr.is_private and not addr.is_loopback
+    except ValueError:
+        return False
+
+
+def discover_tv_adb_subnet(
+    *,
+    port: int = 5555,
+    probe_timeout: float = 0.4,
+    local_ip_hint: str = "",
+) -> dict[str, str]:
+    """Scan the local private /24 LAN subnet (~1.5s) for an Android Smart TV listening on ADB port 5555."""
+    local_ip = str(local_ip_hint or "").strip() or _detect_local_lan_ip("8.8.8.8")
+    if not _is_private_ipv4(local_ip):
+        return {}
+    prefix = ".".join(local_ip.split(".")[:3])
+    candidates = [f"{prefix}.{i}" for i in range(1, 255) if f"{prefix}.{i}" != local_ip]
+
+    def _probe_tcp(host: str) -> str | None:
+        try:
+            with socket.create_connection((host, int(port)), timeout=probe_timeout):
+                return host
+        except OSError:
+            return None
+
+    open_hosts: list[str] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=64) as pool:
+        for host in pool.map(_probe_tcp, candidates):
+            if host:
+                open_hosts.append(host)
+
+    if not open_hosts:
+        return {}
+
+    # Verify ADB banner and prefer Smart TV devices (e.g. SMART_TV / cvt_ / tv) over phones if multiple ADB hosts exist.
+    verified: list[tuple[int, str, str]] = []
+    for host in open_hosts:
+        try:
+            with AdbTcpClient(host, int(port), timeout=2.5, connect_timeout=1.5) as client:
+                banner = client.banner
+            low = banner.casefold()
+            priority = 2 if any(tag in low for tag in ("smart_tv", "cvt_", "androidtv", "tv")) else 1
+            verified.append((priority, host, banner))
+        except Exception:
+            continue
+
+    if not verified:
+        return {}
+    verified.sort(key=lambda item: item[0], reverse=True)
+    _, best_ip, best_banner = verified[0]
+    return {"ip": best_ip, "banner": best_banner}
+
+
 def resolve_tv_ip(explicit_ip: str = "") -> str:
-    """Resolve TV IP: explicit arg -> configured JARVIS_TV_IP -> cached -> SSDP discovery."""
+    """Resolve TV IP: explicit -> cached -> persisted last_verified_ip -> .env JARVIS_TV_IP -> SSDP -> LAN ADB scan."""
     global _CACHED_TV_IP, _CACHED_AVTRANSPORT_URL
-    candidate = str(explicit_ip or "").strip() or get_tv_ip() or _CACHED_TV_IP
+    candidate = str(explicit_ip or "").strip() or _CACHED_TV_IP or _load_persisted_tv_ip() or get_tv_ip()
     if candidate:
         return candidate
-    found = discover_tv_ssdp(timeout=1.6)
+    found = discover_tv_ssdp(timeout=1.2)
     if found.get("ip"):
         _CACHED_TV_IP = found["ip"]
         if found.get("avtransport_url"):
             _CACHED_AVTRANSPORT_URL = found["avtransport_url"]
+        return _CACHED_TV_IP
+    lan = discover_tv_adb_subnet(port=get_tv_adb_port())
+    if lan.get("ip"):
+        _CACHED_TV_IP = lan["ip"]
+        _save_persisted_tv_ip(_CACHED_TV_IP, banner=lan.get("banner", ""))
         return _CACHED_TV_IP
     return ""
 
@@ -872,17 +970,46 @@ def _open_adb_with_discovery(
 ) -> tuple[AdbTcpClient | None, str, str]:
     global _CACHED_TV_IP, _CACHED_AVTRANSPORT_URL
     try:
-        return _open_adb(ip, port, adb_factory=adb_factory), ip, ""
+        client = _open_adb(ip, port, adb_factory=adb_factory)
+        if not explicit_ip and adb_factory is None:
+            _save_persisted_tv_ip(ip, banner=getattr(client, "banner", ""))
+        return client, ip, ""
     except Exception as exc:
         if not explicit_ip and adb_factory is None:
-            rediscovered = discover_tv_ssdp(timeout=1.6)
-            new_ip = rediscovered.get("ip", "")
-            if new_ip and new_ip != ip:
-                _CACHED_TV_IP = new_ip
-                if rediscovered.get("avtransport_url"):
-                    _CACHED_AVTRANSPORT_URL = rediscovered["avtransport_url"]
+            # 1) Try configured .env IP if we were trying a stale persisted IP
+            env_ip = get_tv_ip()
+            if env_ip and env_ip != ip:
                 try:
-                    return _open_adb(new_ip, port), new_ip, ""
+                    client = _open_adb(env_ip, port)
+                    _CACHED_TV_IP = env_ip
+                    _save_persisted_tv_ip(env_ip, banner=getattr(client, "banner", ""))
+                    return client, env_ip, ""
+                except Exception:
+                    pass
+            # 2) Try fast SSDP discovery (instant when EShare is active)
+            rediscovered = discover_tv_ssdp(timeout=1.0)
+            new_ip = rediscovered.get("ip", "")
+            via = "ssdp"
+            if rediscovered.get("avtransport_url"):
+                _CACHED_AVTRANSPORT_URL = rediscovered["avtransport_url"]
+            # 3) Fallback: fast 1.5s local /24 subnet ADB port-5555 scan (works even when EShare is closed!)
+            if not new_ip or new_ip == ip:
+                lan_found = discover_tv_adb_subnet(port=port)
+                new_ip = lan_found.get("ip", "")
+                via = "lan_adb_scan"
+            if new_ip and new_ip != ip:
+                try:
+                    client = _open_adb(new_ip, port)
+                    _CACHED_TV_IP = new_ip
+                    _save_persisted_tv_ip(new_ip, banner=getattr(client, "banner", ""))
+                    log_background_event(
+                        "tv_control",
+                        "tv_ip_rediscovered",
+                        ok=True,
+                        detail=f"{ip} -> {new_ip} via={via}",
+                        data={"old_ip": ip, "new_ip": new_ip, "via": via},
+                    )
+                    return client, new_ip, ""
                 except Exception as retry_exc:
                     return None, new_ip, f"تعذّر الاتصال بالتلفاز ({new_ip}:{port}): {type(retry_exc).__name__}: {retry_exc}"
         return None, ip, f"تعذّر الاتصال بالتلفاز ({ip}:{port}) — تأكد أنه شغّال على نفس شبكة Wi-Fi. ({type(exc).__name__})"

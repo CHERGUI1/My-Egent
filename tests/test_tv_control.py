@@ -403,3 +403,38 @@ def test_tv_control_tool_registered_and_selected_for_arabic_and_english_prompts(
         assert "tv_control" in allowed
 
     assert isinstance(config.get_tv_adb_port(), int)
+
+
+def test_dhcp_ip_drift_auto_rediscovers_tv_over_lan_and_persists(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("JARVIS_WORK_DIR", str(tmp_path / "work"))
+    monkeypatch.setenv("JARVIS_TV_IP", "192.168.11.103")
+    tv.reset_tv_caches()
+
+    # Old IP .103 times out; SSDP is silent; LAN ADB scan finds new DHCP IP .107!
+    monkeypatch.setattr(tv, "discover_tv_ssdp", lambda **_kw: {})
+    monkeypatch.setattr(
+        tv,
+        "discover_tv_adb_subnet",
+        lambda **_kw: {"ip": "192.168.11.107", "banner": "device::ro.product.model=SMART_TV"},
+    )
+    fake_new = FakeAdbClient(sdk=24, volume=11)
+
+    def fake_open(ip: str, port: int, *, adb_factory=None):
+        if ip == "192.168.11.103":
+            raise TimeoutError("old DHCP IP dead")
+        if ip == "192.168.11.107":
+            return fake_new
+        raise AssertionError(f"unexpected ip {ip}")
+
+    monkeypatch.setattr(tv, "_open_adb", fake_open)
+
+    res = tv.control_tv("status")
+    assert res["ok"] is True
+    assert res["ip"] == "192.168.11.107"
+    # Persisted to work/tv_state.json so subsequent restarts immediately use .107!
+    tv.reset_tv_caches()
+    assert tv.resolve_tv_ip() == "192.168.11.107"
+
