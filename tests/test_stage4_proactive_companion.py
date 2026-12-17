@@ -217,3 +217,26 @@ def test_companion_tools_are_available_to_voice_and_phone():
     assert new_tools <= _PRIVATE_TOOLS
     assert new_tools <= PHONE_ALLOWED_TOOL_NAMES
     assert "get_companion_briefing" in SAFE_READ_ONLY_TOOLS
+
+
+def test_scheduled_upcoming_reminder_visible_in_briefing_after_restart_and_across_processes(monkeypatch, tmp_path):
+    _set_work(monkeypatch, tmp_path)
+    monkeypatch.setattr(local_reminder.threading, "Timer", FakeTimer)
+    created = local_reminder.schedule_local_reminder(1440, "Attend study support session after Friday prayer", "normal")
+    assert created["ok"] is True
+
+    # Simulate another process (e.g. phone_dashboard/Telegram) where _ACTIVE_TIMERS is empty
+    with local_reminder._TIMERS_LOCK:
+        local_reminder._ACTIVE_TIMERS.clear()
+    briefing_cross_proc = companion_notebook.build_companion_briefing(include_radar=False)
+    assert len(briefing_cross_proc["scheduled_reminders"]) == 1
+    assert briefing_cross_proc["scheduled_reminders"][0]["message"] == "Attend study support session after Friday prayer"
+    assert "1 scheduled upcoming reminder(s)" in briefing_cross_proc["summary"]
+
+    # Simulate main.py restart calling restore_persisted_reminders()
+    restored = local_reminder.restore_persisted_reminders()
+    assert restored == {"ok": True, "restored": 1}
+    briefing_after_restore = companion_notebook.build_companion_briefing(include_radar=False)
+    assert len(briefing_after_restore["scheduled_reminders"]) == 1
+    assert briefing_after_restore["scheduled_reminders"][0]["reminder_id"] == created["reminder_id"]
+

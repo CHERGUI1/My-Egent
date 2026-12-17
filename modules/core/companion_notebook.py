@@ -216,9 +216,14 @@ def build_companion_briefing(include_radar: bool = True) -> dict[str, Any]:
     """Build a concise local-only briefing without invoking an LLM."""
     from modules.core.local_reminder import list_local_reminders
 
+    all_reminders = list_local_reminders()
     reminders = [
-        row for row in list_local_reminders()
+        row for row in all_reminders
         if row.get("state") == "awaiting_confirmation"
+    ]
+    scheduled_reminders = [
+        row for row in all_reminders
+        if row.get("state") == "scheduled"
     ]
     commitments = list_commitments("open", 5)
     checkpoints = get_latest_checkpoints(1)
@@ -227,6 +232,8 @@ def build_companion_briefing(include_radar: bool = True) -> dict[str, Any]:
     sections = []
     if reminders:
         sections.append(f"{len(reminders)} reminder(s) awaiting confirmation")
+    if scheduled_reminders:
+        sections.append(f"{len(scheduled_reminders)} scheduled upcoming reminder(s)")
     if commitments:
         sections.append(f"{len(commitments)} open commitment(s)")
     if where_we_left_off:
@@ -237,6 +244,7 @@ def build_companion_briefing(include_radar: bool = True) -> dict[str, Any]:
     return {
         "ok": True,
         "awaiting_reminders": reminders,
+        "scheduled_reminders": scheduled_reminders,
         "open_commitments": commitments,
         "where_we_left_off": where_we_left_off,
         "interest_radar": radar,

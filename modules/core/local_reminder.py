@@ -170,8 +170,44 @@ def _format_reminder(item: dict[str, Any], now: dt.datetime) -> dict[str, Any]:
     }
 
 
+def _load_persisted_rows_readonly() -> list[dict[str, Any]]:
+    """Read persisted reminders from disk without mutating in-memory timers (for cross-process listing)."""
+    path = _reminders_path()
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(saved, list):
+        return []
+    now = dt.datetime.now().astimezone()
+    rows: list[dict[str, Any]] = []
+    for row in saved:
+        if not isinstance(row, dict):
+            continue
+        state = str(row.get("state", "scheduled"))
+        if state not in {"scheduled", "awaiting_confirmation"}:
+            continue
+        try:
+            due_dt = dt.datetime.fromisoformat(str(row["due_dt"]))
+            if due_dt.tzinfo is None:
+                due_dt = due_dt.astimezone()
+            rows.append(_format_reminder({
+                "reminder_id": str(row["reminder_id"]),
+                "message": str(row["message"]).strip(),
+                "due_dt": due_dt,
+                "due_at": due_dt.isoformat(timespec="minutes"),
+                "due_hhmm": due_dt.strftime("%H:%M"),
+                "state": state,
+                "priority": str(row.get("priority", "normal")),
+                "followups_sent": int(row.get("followups_sent", 0)),
+            }, now))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return rows
+
+
 def list_local_reminders() -> list[dict[str, Any]]:
-    """Return scheduled and awaiting-confirmation reminders sorted by due time."""
+    """Return scheduled and awaiting-confirmation reminders sorted by due time (cross-process safe)."""
     now = dt.datetime.now().astimezone()
     with _TIMERS_LOCK:
         rows = [
@@ -179,6 +215,8 @@ def list_local_reminders() -> list[dict[str, Any]]:
             for item in _ACTIVE_TIMERS.values()
             if item.get("state") in {"scheduled", "awaiting_confirmation"}
         ]
+    if not rows:
+        rows = _load_persisted_rows_readonly()
     rows.sort(key=lambda row: row["remaining_seconds"])
     return rows
 
@@ -394,4 +432,10 @@ def restore_persisted_reminders() -> dict[str, Any]:
     for reminder_id, delay_seconds, state, followups_sent in restored:
         if state == "scheduled" or (state == "awaiting_confirmation" and followups_sent < _MAX_FOLLOWUPS):
             _start_timer(reminder_id, delay_seconds)
+    try:
+        from modules.core.background_log import log_background_event
+        if restored:
+            log_background_event("local_reminder", "reminders_restored", ok=True, detail=f"restored={len(restored)}")
+    except Exception:
+        pass
     return {"ok": True, "restored": len(restored)}

@@ -2155,7 +2155,7 @@ TOOL_DECLARATIONS = [
             },
             {
                 "name": "get_companion_briefing",
-                "description": "Return local awaiting reminders, open commitments, and the latest resume checkpoint for today's briefing or resuming prior work.",
+                "description": "Return upcoming scheduled reminders, awaiting reminders, open commitments, and the latest resume checkpoint for today's briefing or checking scheduled reminders.",
                 "parameters": {"type": "OBJECT", "properties": {}},
             },
             {
