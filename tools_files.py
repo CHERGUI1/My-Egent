@@ -583,12 +583,27 @@ def _move_to_jarvis_trash(path: Path) -> Path:
 # Long-Term Persistent Memory Integration (context_store)
 # ------------------------------------------------------------
 
-def remember_fact(key: str, value: Any, kind: str = "fact", importance: int = 60) -> dict[str, Any]:
-    """Store a permanent fact, preference, rule, or piece of knowledge in JARVIS's SQLite brain."""
+def remember_fact(
+    key: str,
+    value: Any,
+    kind: str = "fact",
+    importance: int = 60,
+    confirm_overwrite: bool = False,
+    lock: bool | None = None,
+) -> dict[str, Any]:
+    """Store a permanent fact, preference, rule, or piece of knowledge in JARVIS's SQLite brain (locked-fact guarded)."""
     try:
         import context_store
-        context_store.remember(key, value, kind=kind, importance=importance)
-        return {"ok": True, "message": f"I have permanently committed that to my memory banks, sir: [{kind}] {key} = {value}"}
+
+        return context_store.remember_guarded(
+            key,
+            value,
+            kind=kind,
+            importance=importance,
+            source="voice_tool",
+            confirm_overwrite=bool(confirm_overwrite),
+            lock=lock,
+        )
     except Exception as exc:
         return {"ok": False, "error": f"Failed to record memory: {exc}"}
 
@@ -616,11 +631,20 @@ def get_stored_memories(kind: str = "") -> dict[str, Any]:
         return {"ok": False, "error": f"Failed to list memories: {exc}"}
 
 
-def remove_memory(key: str, kind: str = "fact") -> dict[str, Any]:
-    """Delete a memory."""
+def remove_memory(key: str, kind: str = "fact", confirm_delete: bool = False) -> dict[str, Any]:
+    """Delete a memory (locked core memories require confirm_delete=True)."""
     try:
         import context_store
-        ok = context_store.delete_memory(key, kind=kind)
+
+        ok = context_store.delete_memory(key, kind=kind, confirm_delete=bool(confirm_delete))
+        if not ok:
+            existing = [m for m in context_store.list_memories(kind=kind, limit=100) if m.get("key") == key]
+            if existing and existing[0].get("locked"):
+                return {
+                    "ok": False,
+                    "locked": True,
+                    "error": f"Memory '{key}' is locked. Ask the user to confirm deletion explicitly, then pass confirm_delete=true.",
+                }
         return {"ok": ok, "message": f"Removed '{key}' from memory." if ok else f"Key '{key}' not found."}
     except Exception as exc:
         return {"ok": False, "error": f"Failed to delete memory: {exc}"}

@@ -16,7 +16,21 @@ from typing import Any
 
 DB_PATH = Path(os.environ.get("JARVIS_WORK_DIR") or Path(__file__).resolve().parent / "work").expanduser().resolve() / "jarvis-context.sqlite3"
 _LOCK = threading.RLock()
-_SECRET_PATTERN = re.compile(r"(?:AIza[0-9A-Za-z_-]{12,}|AQ\.[0-9A-Za-z_-]{12,}|sk-or-[0-9A-Za-z_-]{12,}|password\s*=|api[_-]?key\s*=)", re.IGNORECASE)
+_SECRET_PATTERN = re.compile(
+    r"(?:AIza[0-9A-Za-z_-]{12,}|AQ\.[0-9A-Za-z_-]{12,}|sk-or-[0-9A-Za-z_-]{12,}|gsk_[0-9A-Za-z_-]{12,}|"
+    r"\d{8,12}:AA[0-9A-Za-z_-]{20,}|password\s*=|api[_-]?key\s*=|app[_-]?password\s*=|file_send_pin\s*=)",
+    re.IGNORECASE,
+)
+# Core identity keys that become locked (100% verified) once populated, preventing accidental STT/extractor overwrites.
+CORE_LOCKED_KEYS: frozenset[str] = frozenset({
+    "user_name",
+    "full_name",
+    "academic_profile",
+    "user_academic_info",
+    "home_city",
+    "university",
+    "major",
+})
 
 
 def _db_path() -> Path:
@@ -39,6 +53,8 @@ def _connect() -> sqlite3.Connection:
       key TEXT NOT NULL,
       value TEXT NOT NULL,
       importance INTEGER NOT NULL DEFAULT 50,
+      locked INTEGER NOT NULL DEFAULT 0,
+      source TEXT NOT NULL DEFAULT 'legacy',
       updated_at REAL NOT NULL
     );
     CREATE UNIQUE INDEX IF NOT EXISTS memories_kind_key ON memories(kind, key);
@@ -83,16 +99,154 @@ def _connect() -> sqlite3.Connection:
     );
     CREATE INDEX IF NOT EXISTS idx_learned_rules_scope ON learned_rules(scope, status);
     """)
+    # Safe in-place migration for existing databases lacking locked/source columns.
+    existing_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
+    if "locked" not in existing_cols:
+        conn.execute("ALTER TABLE memories ADD COLUMN locked INTEGER NOT NULL DEFAULT 0")
+    if "source" not in existing_cols:
+        conn.execute("ALTER TABLE memories ADD COLUMN source TEXT NOT NULL DEFAULT 'legacy'")
+    # Auto-lock already-established core identity rows (and importance=100 profile facts) so STT noise cannot overwrite them.
+    placeholders = ",".join("?" for _ in CORE_LOCKED_KEYS)
+    conn.execute(
+        f"UPDATE memories SET locked = 1 WHERE locked = 0 AND TRIM(value) != '' AND (LOWER(key) IN ({placeholders}) OR (kind = 'profile' AND importance >= 100))",
+        tuple(sorted(CORE_LOCKED_KEYS)),
+    )
     return conn
 
 
-def remember(key: str, value: Any, *, kind: str = "preference", importance: int = 50) -> None:
+def remember(
+    key: str,
+    value: Any,
+    *,
+    kind: str = "preference",
+    importance: int = 50,
+    locked: bool | None = None,
+    source: str = "system",
+) -> None:
     encoded = json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value
+    clean_imp = max(0, min(100, int(importance)))
+    clean_key = str(key or "").strip()
+    is_core = clean_key.casefold() in CORE_LOCKED_KEYS
+    lock_int = int(bool(locked)) if locked is not None else (1 if (is_core and encoded.strip()) else 0)
     with _LOCK, _connect() as conn:
-        conn.execute("""INSERT INTO memories(kind,key,value,importance,updated_at)
-          VALUES(?,?,?,?,?) ON CONFLICT(kind,key) DO UPDATE SET value=excluded.value,
-          importance=excluded.importance,updated_at=excluded.updated_at""",
-          (kind, key, encoded, max(0, min(100, int(importance))), time.time()))
+        conn.execute(
+            """INSERT INTO memories(kind,key,value,importance,locked,source,updated_at)
+               VALUES(?,?,?,?,?,?,?) ON CONFLICT(kind,key) DO UPDATE SET value=excluded.value,
+               importance=excluded.importance,
+               locked=CASE WHEN excluded.locked=1 THEN 1 ELSE memories.locked END,
+               source=excluded.source,
+               updated_at=excluded.updated_at""",
+            (kind, clean_key, encoded, clean_imp, lock_int, str(source or "system")[:40], time.time()),
+        )
+
+
+def remember_guarded(
+    key: str,
+    value: Any,
+    *,
+    kind: str = "fact",
+    importance: int = 60,
+    source: str = "voice_tool",
+    confirm_overwrite: bool = False,
+    lock: bool | None = None,
+) -> dict[str, Any]:
+    """Write a durable memory with strict epistemic locking, secret filtering, and audit logging.
+
+    Locking rules (what makes a fact 100% known / locked):
+    - Core identity keys (`user_name`, `academic_profile`, etc.) lock automatically once stored by a direct user action.
+    - Explicit `lock=True` (only from direct user/confirmed calls, NEVER from `source='extractor'`).
+    - Locked rows CANNOT be overwritten silently by STT glitches or background extractors; they require
+      `confirm_overwrite=True` from a direct user-confirmed call.
+    """
+    from modules.core.background_log import log_background_event
+
+    clean_key = str(key or "").strip()
+    clean_kind = str(kind or "fact").strip().lower() or "fact"
+    encoded = json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value.strip()
+    clean_source = str(source or "voice_tool").strip().lower()
+
+    if not clean_key or not encoded:
+        return {"ok": False, "error": "Memory key and value are required."}
+    if _SECRET_PATTERN.search(f"{clean_key}={encoded}"):
+        log_background_event("memory", "secret_write_blocked", ok=False, detail=f"key={clean_key} source={clean_source}")
+        return {"ok": False, "secret_blocked": True, "error": "Refusing to store secrets, passwords, tokens, or API keys in memory."}
+
+    is_core = clean_key.casefold() in CORE_LOCKED_KEYS
+    is_extractor = clean_source == "extractor"
+
+    # Background extractor can NEVER touch core identity keys, lock facts, or exceed importance 78.
+    if is_extractor and is_core:
+        log_background_event("memory", "extractor_core_key_blocked", ok=False, detail=f"key={clean_key}")
+        return {"ok": False, "overwrite_blocked": True, "locked": True, "error": f"Extractor cannot modify core identity key '{clean_key}'."}
+
+    clean_imp = max(0, min(78 if is_extractor else 100, int(importance)))
+
+    with _LOCK, _connect() as conn:
+        existing = conn.execute(
+            "SELECT id, kind, key, value, importance, locked, source FROM memories WHERE LOWER(key)=LOWER(?) AND (kind=? OR locked=1) ORDER BY locked DESC, importance DESC LIMIT 1",
+            (clean_key, clean_kind),
+        ).fetchone()
+
+        if existing is not None:
+            old_val = str(existing["value"])
+            is_locked = bool(existing["locked"]) or (str(existing["key"]).casefold() in CORE_LOCKED_KEYS and bool(old_val.strip()))
+            same_value = old_val.strip().casefold() == encoded.strip().casefold()
+
+            if is_locked and not same_value and (is_extractor or not confirm_overwrite):
+                log_background_event(
+                    "memory",
+                    "locked_memory_overwrite_blocked",
+                    ok=False,
+                    detail=f"key={existing['key']} source={clean_source} blocked_new={encoded[:60]}",
+                    data={"key": existing["key"], "kind": existing["kind"], "source": clean_source},
+                )
+                return {
+                    "ok": False,
+                    "overwrite_blocked": True,
+                    "locked": True,
+                    "key": existing["key"],
+                    "current_value": old_val,
+                    "error": (
+                        f"المعلومة الأساسية «{existing['key']}» مقفلة حالياً على القيمة «{old_val}». "
+                        "لا تستبدلها من جملة عابرة أو خطأ تفريغ صوتي — اسأل المستخدم صراحةً أولاً، ثم مرّر confirm_overwrite=true فقط بعد تأكيده."
+                    ),
+                }
+
+        should_lock = False
+        if not is_extractor:
+            if lock is not None:
+                should_lock = bool(lock)
+            elif is_core or (existing is not None and bool(existing["locked"])):
+                should_lock = True
+
+        now_ts = time.time()
+        conn.execute(
+            """INSERT INTO memories(kind,key,value,importance,locked,source,updated_at)
+               VALUES(?,?,?,?,?,?,?) ON CONFLICT(kind,key) DO UPDATE SET value=excluded.value,
+               importance=excluded.importance,
+               locked=CASE WHEN excluded.locked=1 THEN 1 ELSE memories.locked END,
+               source=excluded.source,
+               updated_at=excluded.updated_at""",
+            (clean_kind, clean_key, encoded, clean_imp, int(should_lock), clean_source[:40], now_ts),
+        )
+
+    log_background_event(
+        "memory",
+        "memory_saved",
+        ok=True,
+        detail=f"[{clean_kind}] {clean_key} (source={clean_source}, locked={should_lock})",
+        data={"kind": clean_kind, "key": clean_key, "source": clean_source, "locked": should_lock, "importance": clean_imp},
+    )
+    return {
+        "ok": True,
+        "kind": clean_kind,
+        "key": clean_key,
+        "value": encoded,
+        "importance": clean_imp,
+        "locked": should_lock,
+        "source": clean_source,
+        "message": f"Saved memory [{clean_kind}] {clean_key} = {encoded}" + (" (locked)" if should_lock else ""),
+    }
 
 
 def normalize_alias_key(raw: str) -> str:
@@ -519,7 +673,7 @@ def search_memories(query: str, limit: int = 6) -> list[dict[str, Any]]:
         tokens = [query.strip().lower()]
     
     with _LOCK, _connect() as conn:
-        all_rows = conn.execute("SELECT kind, key, value, importance, updated_at FROM memories ORDER BY importance DESC, updated_at DESC").fetchall()
+        all_rows = conn.execute("SELECT kind, key, value, importance, locked, source, updated_at FROM memories ORDER BY locked DESC, importance DESC, updated_at DESC").fetchall()
     
     scored = []
     for r in all_rows:
@@ -536,15 +690,20 @@ def list_memories(kind: str | None = None, limit: int = 50) -> list[dict[str, An
     """List all stored long-term memories."""
     with _LOCK, _connect() as conn:
         if kind:
-            rows = conn.execute("SELECT kind, key, value, importance, updated_at FROM memories WHERE kind=? ORDER BY importance DESC, updated_at DESC LIMIT ?", (kind, limit)).fetchall()
+            rows = conn.execute("SELECT kind, key, value, importance, locked, source, updated_at FROM memories WHERE kind=? ORDER BY locked DESC, importance DESC, updated_at DESC LIMIT ?", (kind, limit)).fetchall()
         else:
-            rows = conn.execute("SELECT kind, key, value, importance, updated_at FROM memories ORDER BY importance DESC, updated_at DESC LIMIT ?", (limit,)).fetchall()
+            rows = conn.execute("SELECT kind, key, value, importance, locked, source, updated_at FROM memories ORDER BY locked DESC, importance DESC, updated_at DESC LIMIT ?", (limit,)).fetchall()
     return [dict(r) for r in rows]
 
 
-def delete_memory(key: str, kind: str = "fact") -> bool:
-    """Delete a memory by key."""
+def delete_memory(key: str, kind: str = "fact", *, confirm_delete: bool = False) -> bool:
+    """Delete a memory by key, refusing locked core memories unless confirm_delete=True."""
     with _LOCK, _connect() as conn:
+        row = conn.execute("SELECT locked FROM memories WHERE key=? AND kind=?", (key, kind)).fetchone()
+        if row is None:
+            return False
+        if bool(row["locked"]) and not confirm_delete:
+            return False
         cur = conn.execute("DELETE FROM memories WHERE key=? AND kind=?", (key, kind))
         return cur.rowcount > 0
 

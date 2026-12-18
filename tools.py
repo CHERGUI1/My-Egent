@@ -2374,14 +2374,16 @@ TOOL_DECLARATIONS = [
             },
             {
                 "name": "remember_fact",
-                "description": "Save a durable, non-sensitive fact or preference to JARVIS's local long-term memory. Use this when the user explicitly asks you to remember something, or when they clearly state stable profile information such as their name or preferred form of address. For the user's name, use key 'user_name', kind 'profile', and importance 100. Never store passwords, API keys, or other secrets.",
+                "description": "Save a durable, non-sensitive fact or preference to JARVIS's local long-term memory. Core identity facts (like user_name, academic_profile) are LOCKED once saved and cannot be overwritten from a passing utterance — ask the user to confirm explicitly before passing confirm_overwrite=true. Never store passwords, API keys, or other secrets.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
                         "key": {"type": "STRING", "description": "Stable memory key, e.g. user_name or preferred_language."},
                         "value": {"type": "STRING", "description": "The exact non-sensitive fact or preference to remember."},
                         "kind": {"type": "STRING", "description": "Memory category, such as profile, preference, fact, or project."},
-                        "importance": {"type": "INTEGER", "description": "Importance from 0 to 100; use 100 for identity and 80 for durable preferences."}
+                        "importance": {"type": "INTEGER", "description": "Importance from 0 to 100; use 100 for identity and 80 for durable preferences."},
+                        "confirm_overwrite": {"type": "BOOLEAN", "description": "Set true ONLY after the user explicitly confirmed replacing an already-locked core fact."},
+                        "lock": {"type": "BOOLEAN", "description": "Set true ONLY when the user explicitly asks to lock a 100%-certain permanent fact."},
                     },
                     "required": ["key", "value"]
                 }
@@ -4563,7 +4565,14 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
         ),
         "confirm_action": lambda: _confirm_action_with_mcp(str(arguments.get("confirmation_token", ""))),
         "delegate_task": lambda: __import__("modules.core.task_orchestrator", fromlist=["run_task"]).run_task(str(arguments.get("task", ""))),
-        "remember_fact": lambda: remember_fact(str(arguments.get("key", "")), arguments.get("value", ""), str(arguments.get("kind", "fact")), int(arguments.get("importance", 60))),
+        "remember_fact": lambda: remember_fact(
+            str(arguments.get("key", "")),
+            arguments.get("value", ""),
+            str(arguments.get("kind", "fact")),
+            int(arguments.get("importance", 60)),
+            confirm_overwrite=bool(arguments.get("confirm_overwrite", False)),
+            lock=arguments.get("lock") if "lock" in arguments else None,
+        ),
         "learn_correction": lambda: __import__("context_store").learn_correction(
             str(arguments.get("domain") or "general"),
             str(arguments.get("heard_or_alias") or ""),
@@ -4597,7 +4606,11 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             int(arguments.get("limit") or 6),
         ),
         "list_memories": lambda: get_stored_memories(str(arguments.get("kind", ""))),
-        "delete_memory": lambda: remove_memory(str(arguments.get("key", "")), str(arguments.get("kind", "fact"))),
+        "delete_memory": lambda: remove_memory(
+            str(arguments.get("key", "")),
+            str(arguments.get("kind", "fact")),
+            confirm_delete=bool(arguments.get("confirm_delete", False)),
+        ),
         "save_routine": lambda: _handle_save_routine(arguments),
         "run_routine": lambda: _handle_run_routine(str(arguments.get("name", ""))),
         "list_routines": lambda: _handle_list_routines(),
