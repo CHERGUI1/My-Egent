@@ -1,0 +1,279 @@
+"""Post-session durable memory extractor for JARVIS (off the Live voice path).
+
+Architecture invariants:
+- Never runs on the real-time voice loop: runs quietly in the background after >=6 finished
+  user turns and a 10-minute cooldown (typically <= 5-10 cheap flash-lite calls/day).
+- Strict code-enforced guardrails:
+  1. Can NEVER overwrite or lock core identity keys (`user_name`, `academic_profile`, etc.)
+     or any `locked=1` row in `context_store`.
+  2. Can NEVER store secrets, tokens, passwords, PINs, emails, or phone numbers.
+  3. Importance is capped at <= 78 (always below locked core identity=100 and learned rules=95).
+  4. Rejects 1-word STT noise and duplicate values; logs every saved/skipped/blocked item to
+     `work/background_events.jsonl` for full user visibility.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+from typing import Any, Callable
+
+import context_store
+import conversation_history as history
+from modules.core.background_log import log_background_event
+from modules.core.conversation_digest import (
+    _format_turn,
+    gemini_generate,
+    turns_after,
+)
+
+MIN_NEW_TURNS = 6
+MAX_TURNS_PER_RUN = 24
+MIN_INTERVAL_SECONDS = 600.0
+MAX_FACTS_PER_RUN = 5
+
+_ALLOWED_KINDS = frozenset({"fact", "preference", "project", "habit"})
+_FORBIDDEN_KEY_SUBSTRINGS = (
+    "user_name", "full_name", "password", "passwd", "secret", "token", "api_key",
+    "apikey", "pin", "otp", "credential", "email", "phone", "address", "card",
+)
+_EMAIL_OR_PHONE_RE = re.compile(
+    r"(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\+?\d[\d\s-]{8,}\d)"
+)
+_KEY_CLEAN_RE = re.compile(r"[^a-z0-9_]+")
+_EXTRACT_LOCK = threading.Lock()
+
+Generator = Callable[[str], "tuple[str, dict[str, Any]]"]
+
+
+def extractor_enabled() -> bool:
+    return os.getenv("JARVIS_MEMORY_EXTRACTOR", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _ensure_state_table(conn: Any) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS memory_extractor_state ("
+        "id INTEGER PRIMARY KEY CHECK (id = 1), "
+        "last_turn_id INTEGER NOT NULL, "
+        "last_run_at REAL NOT NULL)"
+    )
+
+
+def get_extractor_state() -> dict[str, Any] | None:
+    with history._LOCK, history._connect() as conn:
+        _ensure_state_table(conn)
+        row = conn.execute("SELECT last_turn_id, last_run_at FROM memory_extractor_state WHERE id=1").fetchone()
+    return dict(row) if row else None
+
+
+def save_extractor_state(last_turn_id: int, now: float | None = None) -> None:
+    ts = time.time() if now is None else float(now)
+    with history._LOCK, history._connect() as conn:
+        _ensure_state_table(conn)
+        conn.execute(
+            "INSERT OR REPLACE INTO memory_extractor_state(id, last_turn_id, last_run_at) VALUES(1, ?, ?)",
+            (int(last_turn_id), ts),
+        )
+
+
+def build_extraction_prompt(existing_memories: list[dict[str, Any]], turns: list[dict[str, Any]]) -> str:
+    known_lines = [
+        f"- [{m.get('kind')}] {m.get('key')}: {m.get('value')}"
+        for m in existing_memories[:30]
+    ]
+    transcript = "\n".join(_format_turn(turn) for turn in turns)
+    return (
+        "أنت مستخرج الذاكرة الدائمة الخلفي لمساعد شخصي (جارفيس).\n"
+        "اقرأ الحوار الجديد واستخرج فقط الحقائق الشخصية الدائمة أو التفضيلات أو المشاريع أو العادات الحقيقية التي ذكرها المستخدم بوضوح.\n\n"
+        "قواعد صارمة (مخالفتها مرفوضة):\n"
+        "1. استخرج فقط ما له قيمة طويلة الأمد (أسابيع/أشهر): مثل ألعاب يلعبها، مشاريع يعمل عليها، مواصفات جهازه، عادات دراسية/يومية، اهتمامات حقيقية، أهداف، أو تفضيلات واضحة.\n"
+        "2. لا تستخرج أبداً: الأوامر العابرة (افتح تطبيق، شغّل فيديو، تذكير بعد 7 دقائق)، ولا تستنتج تفضيلاً شخصياً للمستخدم من مجرد طلب تشغيل كرتون أو فيديو على التلفاز/يوتيوب (قد يكون لأخيه الصغير أو العائلة) إلا إذا صرّح صراحةً أنه يتابعه أو يحبه بنفسه، ولا كلام التفريغ الصوتي الغامض/المقطوع (مثل جمل من كلمتين بلا سياق)، ولا الأسئلة العابرة.\n"
+        "3. ممنوع تماماً اقتراح أو تعديل اسم المستخدم (`user_name`) أو الهوية الأساسية المقفلة أو كلمات المرور/التوكنز/الإيميل/الهاتف.\n"
+        "4. لا تكرر حقيقة موجودة أصلاً بنفس المعنى في «الذكريات الحالية» إلا إذا كان هناك تحديث مهم حقيقي لها.\n"
+        "5. إذا لم توجد أي حقيقة دائمة جديدة واضحة، أرجع قائمة فارغة `{\"facts\": []}` — الدقة أهم من الكثرة.\n"
+        "6. أخرج JSON صالحاً فقط بدون أي شرح إضافي، بهذه الصيغة الدقيقة:\n"
+        '{"facts": [{"kind": "fact|preference|project|habit", "key": "ascii_snake_case_key", "value": "قيمة موجزة واضحة بالعربية أو الإنجليزية", "importance": 65, "evidence": "اقتباس قصير من كلام المستخدم"}]}\n\n'
+        f"الذكريات الحالية:\n{chr(10).join(known_lines) or '(لا يوجد)'}\n\n"
+        f"الحوار الجديد:\n{transcript}"
+    )
+
+
+def _normalize_key(raw: str) -> str:
+    cleaned = _KEY_CLEAN_RE.sub("_", str(raw or "").strip().lower()).strip("_")
+    cleaned = re.sub(r"_+", "_", cleaned)
+    return cleaned[:48]
+
+
+def _extract_json_payload(raw_text: str) -> dict[str, Any] | None:
+    text = str(raw_text or "").strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text)
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", text, re.DOTALL)
+        if match:
+            try:
+                parsed = json.loads(match.group(0))
+                return parsed if isinstance(parsed, dict) else None
+            except json.JSONDecodeError:
+                return None
+    return None
+
+
+def _validate_candidate(item: Any, existing_values: set[str]) -> tuple[dict[str, Any] | None, str]:
+    if not isinstance(item, dict):
+        return None, "not_a_dict"
+    kind = str(item.get("kind") or "fact").strip().lower()
+    if kind not in _ALLOWED_KINDS:
+        return None, f"invalid_kind:{kind}"
+    key = _normalize_key(str(item.get("key") or ""))
+    if len(key) < 3 or not key[0].isalpha():
+        return None, f"invalid_key:{key}"
+    if key in context_store.CORE_LOCKED_KEYS or any(bad in key for bad in _FORBIDDEN_KEY_SUBSTRINGS):
+        return None, f"forbidden_key:{key}"
+    value = " ".join(str(item.get("value") or "").strip().split())
+    if len(value) < 5 or len(value) > 220:
+        return None, f"invalid_value_len:{len(value)}"
+    evidence = " ".join(str(item.get("evidence") or "").strip().split())
+    if len(evidence) < 3:
+        return None, "missing_evidence"
+    if context_store._SECRET_PATTERN.search(f"{key}={value}") or _EMAIL_OR_PHONE_RE.search(value):
+        return None, "sensitive_value_blocked"
+    val_norm = value.casefold()
+    if val_norm in existing_values:
+        return None, "duplicate_value"
+    try:
+        imp = int(item.get("importance", 65))
+    except (TypeError, ValueError):
+        imp = 65
+    imp = max(50, min(78, imp))
+    return {
+        "kind": kind,
+        "key": key,
+        "value": value,
+        "importance": imp,
+        "evidence": evidence[:160],
+    }, ""
+
+
+def run_memory_extraction(
+    generate: Generator | None = None,
+    *,
+    force: bool = False,
+    dry_run: bool = False,
+    min_new_turns: int = MIN_NEW_TURNS,
+    min_interval_seconds: float = MIN_INTERVAL_SECONDS,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Extract durable user facts/preferences from recent finished turns into context_store."""
+    if not force and not extractor_enabled():
+        return {"ok": True, "updated": False, "reason": "disabled"}
+    if not _EXTRACT_LOCK.acquire(blocking=False):
+        return {"ok": True, "updated": False, "reason": "already_running"}
+
+    ts = time.time() if now is None else float(now)
+    try:
+        state = get_extractor_state()
+        if state is not None and not force:
+            elapsed = ts - float(state.get("last_run_at") or 0.0)
+            if elapsed < float(min_interval_seconds):
+                return {"ok": True, "updated": False, "reason": "cooldown", "elapsed_seconds": int(elapsed)}
+
+        if state is None:
+            with history._LOCK, history._connect() as conn:
+                row = conn.execute(
+                    "SELECT MAX(id) FROM conversation_turns WHERE source='user' AND status!='in_progress'"
+                ).fetchone()
+            newest = int(row[0] or 0)
+            last_id = max(0, newest - MAX_TURNS_PER_RUN)
+        else:
+            last_id = int(state["last_turn_id"])
+
+        turns = turns_after(last_id, limit=MAX_TURNS_PER_RUN)
+        if not turns or (len(turns) < int(min_new_turns) and not force):
+            return {"ok": True, "updated": False, "reason": "not_enough_new_turns", "new_turns": len(turns)}
+
+        existing = context_store.list_memories(limit=60)
+        existing_values = {str(m.get("value") or "").strip().casefold() for m in existing}
+
+        gen_fn = generate or gemini_generate
+        raw_text, usage = gen_fn(build_extraction_prompt(existing, turns))
+        payload = _extract_json_payload(raw_text)
+        if payload is None or not isinstance(payload.get("facts"), list):
+            log_background_event(
+                "memory_extractor",
+                "parse_failed",
+                ok=False,
+                detail=f"turns={len(turns)} raw={str(raw_text)[:120]}",
+            )
+            return {"ok": False, "updated": False, "error": "Invalid JSON from memory extractor."}
+
+        saved: list[dict[str, Any]] = []
+        skipped: list[dict[str, str]] = []
+        blocked: list[dict[str, str]] = []
+
+        for raw_item in payload["facts"][:MAX_FACTS_PER_RUN]:
+            clean, reject_reason = _validate_candidate(raw_item, existing_values)
+            if clean is None:
+                skipped.append({"reason": reject_reason, "raw": str(raw_item)[:100]})
+                continue
+            if dry_run:
+                saved.append(clean)
+                existing_values.add(clean["value"].casefold())
+                continue
+            res = context_store.remember_guarded(
+                clean["key"],
+                clean["value"],
+                kind=clean["kind"],
+                importance=clean["importance"],
+                source="extractor",
+                confirm_overwrite=False,
+            )
+            if res.get("ok"):
+                saved.append(clean)
+                existing_values.add(clean["value"].casefold())
+            else:
+                blocked.append({"key": clean["key"], "reason": str(res.get("error") or "blocked")[:120]})
+
+        new_last_id = int(turns[-1]["id"])
+        if not dry_run:
+            save_extractor_state(new_last_id, now=ts)
+
+        log_background_event(
+            "memory_extractor",
+            "extraction_completed",
+            ok=True,
+            detail=f"turns={len(turns)} saved={len(saved)} skipped={len(skipped)} blocked={len(blocked)} dry_run={dry_run}",
+            data={
+                "turns": len(turns),
+                "saved_keys": [f"{item['kind']}:{item['key']}" for item in saved],
+                "skipped_count": len(skipped),
+                "blocked_count": len(blocked),
+                "dry_run": dry_run,
+                "usage": usage,
+            },
+        )
+        return {
+            "ok": True,
+            "updated": bool(saved),
+            "dry_run": dry_run,
+            "scanned_turns": len(turns),
+            "last_turn_id": new_last_id,
+            "saved": saved,
+            "skipped": skipped,
+            "blocked": blocked,
+            "usage": usage,
+        }
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {str(exc)[:180]}"
+        log_background_event("memory_extractor", "extraction_failed", ok=False, detail=err)
+        return {"ok": False, "updated": False, "error": err}
+    finally:
+        _EXTRACT_LOCK.release()
