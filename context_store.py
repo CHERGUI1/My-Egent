@@ -638,7 +638,7 @@ def recent_context(limit: int = 12) -> str:
         tasks = conn.execute("SELECT title,status FROM tasks WHERE status IN ('active','waiting') ORDER BY updated_at DESC LIMIT 8").fetchall()
         top_rules = conn.execute(
             "SELECT id, scope, when_trigger, do_action, verify_check, status FROM learned_rules "
-            "ORDER BY CASE WHEN status='verified' THEN 0 ELSE 1 END, hits DESC, updated_at DESC LIMIT 5"
+            "ORDER BY CASE WHEN status='verified' THEN 0 ELSE 1 END, hits DESC, updated_at DESC LIMIT 8"
         ).fetchall()
     lines = [f"- learned_correction: {c['value']}" for c in corrections]
     lines += [f"- {r['kind']} {r['key']}: {r['value']}" for r in rows]

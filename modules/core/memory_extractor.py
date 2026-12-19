@@ -33,6 +33,7 @@ MIN_NEW_TURNS = 6
 MAX_TURNS_PER_RUN = 24
 MIN_INTERVAL_SECONDS = 600.0
 MAX_FACTS_PER_RUN = 5
+MAX_LESSONS_PER_RUN = 3
 
 _ALLOWED_KINDS = frozenset({"fact", "preference", "project", "habit"})
 _FORBIDDEN_KEY_SUBSTRINGS = (
@@ -93,8 +94,14 @@ def build_extraction_prompt(existing_memories: list[dict[str, Any]], turns: list
         "3. ممنوع تماماً اقتراح أو تعديل اسم المستخدم (`user_name`) أو الهوية الأساسية المقفلة أو كلمات المرور/التوكنز/الإيميل/الهاتف.\n"
         "4. لا تكرر حقيقة موجودة أصلاً بنفس المعنى في «الذكريات الحالية» إلا إذا كان هناك تحديث مهم حقيقي لها.\n"
         "5. إذا لم توجد أي حقيقة دائمة جديدة واضحة، أرجع قائمة فارغة `{\"facts\": []}` — الدقة أهم من الكثرة.\n"
-        "6. أخرج JSON صالحاً فقط بدون أي شرح إضافي، بهذه الصيغة الدقيقة:\n"
-        '{"facts": [{"kind": "fact|preference|project|habit", "key": "ascii_snake_case_key", "value": "قيمة موجزة واضحة بالعربية أو الإنجليزية", "importance": 65, "evidence": "اقتباس قصير من كلام المستخدم"}]}\n\n'
+        "6. إضافةً إلى الحقائق، استخرج «دروساً سلوكية» (lessons): فقط حين يصحّح المستخدم نفسه سلوك جارفيس أو يطلب صراحةً طريقة مختلفة في المستقبل "
+        "(مثل: «أنت دائماً تفعل كذا وهذا خطأ» أو «المرة القادمة افعل كذا»). الدرس يجب أن يكون عاماً قابلاً للتطبيق على فئة من الطلبات، لا مرتبطاً باسم تطبيق أو شيء واحد، "
+        "ويصاغ كشرط عام: متى (حالة عامة) ← افعل (سلوك محدد) ← تحقق (كيف نعرف أنه طُبّق). "
+        "الدليل evidence يجب أن يكون اقتباساً حرفياً من كلام المستخدم (لا من كلام جارفيس): اعتذار جارفيس أو وعده لا يُعتبر دليلاً. "
+        "إن لم يصحّح المستخدم شيئاً فأرجع lessons فارغة.\n"
+        "7. أخرج JSON صالحاً فقط بدون أي شرح إضافي، بهذه الصيغة الدقيقة:\n"
+        '{"facts": [{"kind": "fact|preference|project|habit", "key": "ascii_snake_case_key", "value": "قيمة موجزة واضحة بالعربية أو الإنجليزية", "importance": 65, "evidence": "اقتباس قصير من كلام المستخدم"}], '
+        '"lessons": [{"scope": "apps|files|discord|telegram|schedule|browser|general", "when": "حالة عامة", "do": "السلوك المطلوب", "verify": "كيف نتحقق", "evidence": "اقتباس حرفي من كلام المستخدم"}]}\n\n'
         f"الذكريات الحالية:\n{chr(10).join(known_lines) or '(لا يوجد)'}\n\n"
         f"الحوار الجديد:\n{transcript}"
     )
@@ -159,6 +166,33 @@ def _validate_candidate(item: Any, existing_values: set[str]) -> tuple[dict[str,
         "key": key,
         "value": value,
         "importance": imp,
+        "evidence": evidence[:160],
+    }, ""
+
+
+def _validate_lesson(item: Any, user_texts_norm: list[str]) -> tuple[dict[str, str] | None, str]:
+    """A lesson is only accepted if the USER literally said its evidence (not the assistant)."""
+    if not isinstance(item, dict):
+        return None, "not_a_dict"
+    when = " ".join(str(item.get("when") or "").split())
+    do = " ".join(str(item.get("do") or "").split())
+    verify = " ".join(str(item.get("verify") or "").split())
+    evidence = " ".join(str(item.get("evidence") or "").split())
+    if len(when) < 8 or len(do) < 8:
+        return None, "too_short"
+    if len(evidence) < 8:
+        return None, "missing_evidence"
+    ev_norm = context_store._normalize_rule_text(evidence)
+    if not any(ev_norm in text for text in user_texts_norm):
+        return None, "evidence_not_said_by_user"
+    blob = f"{when} {do} {verify}"
+    if context_store._SECRET_PATTERN.search(blob) or _EMAIL_OR_PHONE_RE.search(blob):
+        return None, "sensitive_value_blocked"
+    return {
+        "scope": str(item.get("scope") or "general"),
+        "when": when,
+        "do": do,
+        "verify": verify,
         "evidence": evidence[:160],
     }, ""
 
@@ -242,6 +276,36 @@ def run_memory_extraction(
             else:
                 blocked.append({"key": clean["key"], "reason": str(res.get("error") or "blocked")[:120]})
 
+        lessons_saved: list[dict[str, Any]] = []
+        lessons_skipped: list[dict[str, str]] = []
+        raw_lessons = payload.get("lessons")
+        if isinstance(raw_lessons, list):
+            user_texts_norm = [
+                context_store._normalize_rule_text(str(t.get("user_text") or "")) for t in turns
+            ]
+            for raw_lesson in raw_lessons[:MAX_LESSONS_PER_RUN]:
+                lesson, why = _validate_lesson(raw_lesson, user_texts_norm)
+                if lesson is None:
+                    lessons_skipped.append({"reason": why, "raw": str(raw_lesson)[:100]})
+                    continue
+                if dry_run:
+                    lessons_saved.append(lesson)
+                    continue
+                res = context_store.learn_rule(lesson["scope"], lesson["when"], lesson["do"], lesson["verify"])
+                if res.get("ok"):
+                    lesson["rule_id"] = res.get("rule_id")
+                    lessons_saved.append(lesson)
+                else:
+                    lessons_skipped.append({"reason": str(res.get("error"))[:80], "raw": lesson["when"][:60]})
+            if lessons_saved or lessons_skipped:
+                log_background_event(
+                    "memory_extractor",
+                    "lessons_extracted",
+                    ok=True,
+                    detail=f"lessons_saved={len(lessons_saved)} skipped={len(lessons_skipped)} dry_run={dry_run}",
+                    data={"saved": lessons_saved, "skipped": lessons_skipped},
+                )
+
         new_last_id = int(turns[-1]["id"])
         if not dry_run:
             save_extractor_state(new_last_id, now=ts)
@@ -262,11 +326,12 @@ def run_memory_extraction(
         )
         return {
             "ok": True,
-            "updated": bool(saved),
+            "updated": bool(saved or lessons_saved),
             "dry_run": dry_run,
             "scanned_turns": len(turns),
             "last_turn_id": new_last_id,
             "saved": saved,
+            "lessons_saved": lessons_saved,
             "skipped": skipped,
             "blocked": blocked,
             "usage": usage,
