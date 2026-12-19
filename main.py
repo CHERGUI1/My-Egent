@@ -971,6 +971,9 @@ async def receive_responses(session: object, audio: AudioManager, state: LiveSes
         _ACTIVE_TOOL_CALL_COUNT = 0
 
 
+from modules.core.gaming_mode import skip_if_enabled as skip_gaming
+
+
 async def report_audio_diagnostics(audio: AudioManager) -> None:
     """Print signal/stream health line every few seconds when diagnostics is enabled."""
     while True:
@@ -988,6 +991,9 @@ async def report_audio_diagnostics(audio: AudioManager) -> None:
 async def daily_health_report_loop() -> None:
     """Generate one report at startup and refresh it every 24 hours."""
     while True:
+        if skip_gaming("daily_health_report"):
+            await asyncio.sleep(600)  # retry soon after gaming ends instead of waiting 24h
+            continue
         try:
             print(f"[health] {write_daily_health_report()}")
         except Exception as exc:
@@ -1000,6 +1006,9 @@ async def watch_phone_inbox(session: object) -> None:
     inbox = Path(os.getenv("JARVIS_PHONE_INBOX", str(get_desktop_path() / "from phone"))).expanduser()
     known: dict[str, tuple[int, int]] = {}
     while True:
+        if skip_gaming("phone_inbox_watcher"):
+            await asyncio.sleep(10)  # `known` is kept, so files that arrived meanwhile are announced afterwards
+            continue
         try:
             inbox.mkdir(parents=True, exist_ok=True)
             current: dict[str, tuple[int, int]] = {}
@@ -1253,6 +1262,8 @@ async def digest_update_loop() -> None:
     failures = 0
     while True:
         await asyncio.sleep(60 if failures == 0 else min(600, 60 * (2 ** failures)))
+        if skip_gaming("conversation_digest"):
+            continue  # also skips the memory extractor below; both resume after gaming
         try:
             result = await asyncio.to_thread(update_digest, digest_generate)
         except asyncio.CancelledError:
@@ -1451,7 +1462,6 @@ async def run() -> None:
                         prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
                     )
                 )
-                persistent_context = recent_context(limit=16)
                 # A resumed server session already contains this dialogue. Only
                 # rebuild recent turns when opening a fresh session.
                 dialogue_context = (
@@ -1459,10 +1469,12 @@ async def run() -> None:
                     if resume_handle_sent
                     else recent_dialogue_context(limit=10, max_chars=12_000)
                 )
-                local_context = combine_contexts(persistent_context, dialogue_context, max_chars=12_000)
                 # The digest keeps the gist of older talk (and what is pending) even when the server
                 # session or its sliding window has lost it; it is injected on resumed sessions too.
                 digest_block = digest_context() if digest_enabled() else ""
+                # What the conversation is about (digest + recent turns) decides which memories are
+                # injected: relevance-ranked retrieval instead of a fixed top-N.
+                persistent_context = recent_context(limit=16, query=f"{digest_block}\n{dialogue_context}")
                 pending_block = pending_now_context()
                 extra_blocks = "\n\n".join(block for block in (digest_block, pending_block) if block)
                 local_context = combine_contexts(

@@ -696,8 +696,8 @@ def _provider_messages(task: str, context: str, allowed: set[str]) -> list[dict[
     ]
 
 
-def _task_context() -> str:
-    persistent = recent_context(limit=12)
+def _task_context(query: str = "") -> str:
+    persistent = recent_context(limit=12, query=query)
     # Do not forward prior private-message turns as incidental context for an
     # unrelated request. Direct WhatsApp/Discord requests remain Gemini-only.
     dialogue = recent_dialogue_context(limit=6, max_chars=8_000)
@@ -1773,7 +1773,7 @@ def run_task(
         )
         return {"ok": False, "error": "OpenRouter remains blocked for private messages, screen content, credentials, and protected paths."}
 
-    context = _task_context() if not allow_approved_openrouter or approved_context is None else approved_context
+    context = _task_context(request) if not allow_approved_openrouter or approved_context is None else approved_context
     if not allow_approved_openrouter:
         matched_rules = match_learned_rules(request, selected_tools=allowed)
         if matched_rules:

@@ -625,15 +625,65 @@ def resolve_learned_alias(domain: str, query: str) -> str | None:
     return str(row["canonical"]) if row else None
 
 
-def recent_context(limit: int = 12) -> str:
+def _topic_memory_rows(query: str, limit: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """Topic-relevant (corrections, memories) for `query`, or None to use the importance fallback."""
+    from modules.core.memory_retrieval import retrieve_memories
+
+    relevant = retrieve_memories(query, limit=limit, exclude_kinds={"learned_correction"}, exclude_locked=True)
+    corrections = retrieve_memories(query, limit=6, kinds={"learned_correction"})
+    if relevant is None or corrections is None:
+        return None
+    return corrections, relevant
+
+
+def recent_context(limit: int = 12, query: str = "") -> str:
+    """Build the persistent-memory block injected into a session / task.
+
+    Without `query` (nothing known about the topic yet) it falls back to the importance ranking.
+    With `query` it injects: locked core identity (always) + the memories most relevant to the
+    topic + a few high-importance anchors, instead of a fixed top-N that crowds out relevant facts.
+    """
+    topical = _topic_memory_rows(query, limit) if str(query or "").strip() else None
     with _LOCK, _connect() as conn:
-        corrections = conn.execute(
-            "SELECT key, value FROM memories WHERE kind='learned_correction' ORDER BY updated_at DESC LIMIT 12"
-        ).fetchall()
-        rows = conn.execute(
-            "SELECT kind, key, value FROM memories WHERE kind != 'learned_correction' ORDER BY importance DESC, updated_at DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
+        if topical is None:
+            corrections = conn.execute(
+                "SELECT key, value FROM memories WHERE kind='learned_correction' ORDER BY updated_at DESC LIMIT 12"
+            ).fetchall()
+            rows = conn.execute(
+                "SELECT kind, key, value FROM memories WHERE kind != 'learned_correction' ORDER BY importance DESC, updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        else:
+            topic_corrections, topic_rows = topical
+            corrections = topic_corrections
+            core = [
+                dict(r) for r in conn.execute(
+                    "SELECT kind, key, value FROM memories WHERE locked=1 AND kind != 'learned_correction' "
+                    "ORDER BY importance DESC, updated_at DESC LIMIT 8"
+                ).fetchall()
+            ]
+            chosen = core + topic_rows
+            seen = {(r["kind"], r["key"]) for r in chosen}
+            anchors = [
+                dict(r) for r in conn.execute(
+                    "SELECT kind, key, value FROM memories WHERE locked=0 AND kind != 'learned_correction' "
+                    "ORDER BY importance DESC, updated_at DESC LIMIT 12"
+                ).fetchall()
+                if (r["kind"], r["key"]) not in seen
+            ][:3]
+            rows = chosen + anchors
+            try:
+                from modules.core.background_log import log_background_event
+
+                log_background_event(
+                    "memory",
+                    "memory_retrieved",
+                    ok=True,
+                    detail=f"topic={len(topic_rows)} core={len(core)} anchors={len(anchors)} corrections={len(corrections)}",
+                    data={"topic_keys": [r["key"] for r in topic_rows], "scores": [r.get("score") for r in topic_rows]},
+                )
+            except Exception:
+                pass
         events = conn.execute("SELECT kind,summary,ok FROM events ORDER BY id DESC LIMIT 8").fetchall()
         tasks = conn.execute("SELECT title,status FROM tasks WHERE status IN ('active','waiting') ORDER BY updated_at DESC LIMIT 8").fetchall()
         top_rules = conn.execute(
@@ -667,7 +717,14 @@ def upsert_task(title: str, status: str = "active", details: Any = None) -> int:
 
 
 def search_memories(query: str, limit: int = 6) -> list[dict[str, Any]]:
-    """Search stored long-term memories matching key or value tokens."""
+    """Search stored long-term memories (FTS5 hybrid ranking; substring scan only if FTS is unavailable)."""
+    from modules.core.memory_retrieval import query_tokens, retrieve_memories
+
+    ranked = retrieve_memories(query, limit=limit)
+    if ranked:
+        return [{k: v for k, v in r.items() if k not in {"id", "text_rel"}} for r in ranked]
+    if ranked == [] and query_tokens(query):
+        return []  # a real topical search found nothing
     tokens = [t.strip().lower() for t in query.split() if len(t.strip()) > 2]
     if not tokens:
         tokens = [query.strip().lower()]
