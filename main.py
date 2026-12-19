@@ -1299,10 +1299,14 @@ async def digest_update_loop() -> None:
         try:
             from modules.core.memory_extractor import run_memory_extraction
 
-            ext_res = await asyncio.to_thread(run_memory_extraction, digest_generate)
+            ext_res = await asyncio.to_thread(run_memory_extraction)
             if ext_res.get("updated"):
-                keys_str = ", ".join(item["key"] for item in ext_res.get("saved") or [])
-                print(f"[memory-extractor] learned {len(ext_res.get('saved') or [])} durable fact(s): {keys_str}")
+                added = len(ext_res.get("saved") or [])
+                upd = len(ext_res.get("updated_items") or [])
+                dele = len(ext_res.get("deleted_items") or [])
+                les = len(ext_res.get("lessons_saved") or [])
+                keys_str = ", ".join(item["key"] for item in (ext_res.get("saved") or []) + (ext_res.get("updated_items") or []))
+                print(f"[memory-extractor] added={added} updated={upd} deleted={dele} lessons={les}: {keys_str}")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
