@@ -34,6 +34,7 @@ MAX_TURNS_PER_RUN = 24
 MIN_INTERVAL_SECONDS = 600.0
 MAX_FACTS_PER_RUN = 5
 MAX_LESSONS_PER_RUN = 3
+MAX_RELATIONS_PER_RUN = 5
 
 _ALLOWED_KINDS = frozenset({"fact", "preference", "project", "habit"})
 _ALLOWED_OPS = frozenset({"ADD", "UPDATE", "DELETE", "NOOP"})
@@ -168,9 +169,11 @@ def build_extraction_prompt(existing_memories: list[dict[str, Any]], turns: list
         "ويصاغ كشرط عام: متى (حالة عامة) ← افعل (سلوك محدد) ← تحقق (كيف نعرف أنه طُبّق). "
         "الدليل evidence يجب أن يكون اقتباساً حرفياً من كلام المستخدم (لا من كلام جارفيس): اعتذار جارفيس أو وعده لا يُعتبر دليلاً. "
         "إن لم يصحّح المستخدم شيئاً فأرجع lessons فارغة.\n"
-        "7. أخرج JSON صالحاً فقط بدون أي شرح إضافي، بهذه الصيغة الدقيقة:\n"
+        "7. استخرج أيضاً «علاقات كيانات» خفيفة (`relations`) فقط للتمييز الدقيق بين الأشخاص والأشياء (مثلاً: «أخ محمد أمين» —[يشاهد]→ «سبايدر مان على التلفاز»، أو «محمد أمين» —[يدرس]→ «الهندسة الميكانيكية»)، حتى لا تُخلط تفضيلات العائلة أو الأصدقاء بتفضيلات المستخدم. إن لم توجد علاقة دائمة واضحة فأرجع `relations` فارغة.\n"
+        "8. أخرج JSON صالحاً فقط بدون أي شرح إضافي، بهذه الصيغة الدقيقة:\n"
         '{"facts": [{"op": "ADD|UPDATE|DELETE|NOOP", "kind": "fact|preference|project|habit", "key": "ascii_snake_case_key", "target_key": "existing_key_if_update_or_delete", "value": "قيمة موجزة واضحة بالعربية أو الإنجليزية", "importance": 65, "evidence": "اقتباس قصير من كلام المستخدم"}], '
-        '"lessons": [{"scope": "apps|files|discord|telegram|schedule|browser|general", "when": "حالة عامة", "do": "السلوك المطلوب", "verify": "كيف نتحقق", "evidence": "اقتباس حرفي من كلام المستخدم"}]}\n\n'
+        '"lessons": [{"scope": "apps|files|discord|telegram|schedule|browser|general", "when": "حالة عامة", "do": "السلوك المطلوب", "verify": "كيف نتحقق", "evidence": "اقتباس حرفي من كلام المستخدم"}], '
+        '"relations": [{"subject": "الفاعل", "subject_type": "person|project|device|place|topic|app|other", "predicate": "العلاقة", "object": "الهدف", "object_type": "person|project|device|place|topic|app|other", "evidence": "اقتباس قصير"}]}\n\n'
         f"الذكريات الحالية:\n{chr(10).join(known_lines) or '(لا يوجد)'}\n\n"
         f"الحوار الجديد:\n{transcript}"
     )
@@ -298,6 +301,30 @@ def _validate_lesson(item: Any, user_texts_norm: list[str]) -> tuple[dict[str, s
         "when": when,
         "do": do,
         "verify": verify,
+        "evidence": evidence[:160],
+    }, ""
+
+
+def _validate_relation(item: Any) -> tuple[dict[str, Any] | None, str]:
+    if not isinstance(item, dict):
+        return None, "not_a_dict"
+    subj = " ".join(str(item.get("subject") or "").strip().split())
+    pred = " ".join(str(item.get("predicate") or "").strip().split())
+    obj = " ".join(str(item.get("object") or "").strip().split())
+    evidence = " ".join(str(item.get("evidence") or "").strip().split())
+    if len(subj) < 2 or len(pred) < 2 or len(obj) < 2:
+        return None, "missing_relation_parts"
+    if len(evidence) < 3:
+        return None, "missing_evidence"
+    blob = f"{subj} {pred} {obj} {evidence}"
+    if context_store._SECRET_PATTERN.search(blob) or _EMAIL_OR_PHONE_RE.search(blob):
+        return None, "sensitive_value_blocked"
+    return {
+        "subject": subj[:100],
+        "subject_type": str(item.get("subject_type") or "other").strip().lower(),
+        "predicate": pred[:80],
+        "object": obj[:140],
+        "object_type": str(item.get("object_type") or "other").strip().lower(),
         "evidence": evidence[:160],
     }, ""
 
@@ -459,6 +486,34 @@ def run_memory_extraction(
                     data={"saved": lessons_saved, "skipped": lessons_skipped},
                 )
 
+        relations_saved: list[dict[str, Any]] = []
+        relations_skipped: list[dict[str, str]] = []
+        raw_relations = payload.get("relations")
+        if isinstance(raw_relations, list):
+            for raw_rel in raw_relations[:MAX_RELATIONS_PER_RUN]:
+                rel, why = _validate_relation(raw_rel)
+                if rel is None:
+                    relations_skipped.append({"reason": why, "raw": str(raw_rel)[:100]})
+                    continue
+                if dry_run:
+                    relations_saved.append(rel)
+                    continue
+                res = context_store.upsert_relation(
+                    rel["subject"],
+                    rel["predicate"],
+                    rel["object"],
+                    subject_type=rel["subject_type"],
+                    object_type=rel["object_type"],
+                    evidence=rel["evidence"],
+                    source="extractor",
+                    confidence=70,
+                )
+                if res.get("ok"):
+                    rel["id"] = res.get("id")
+                    relations_saved.append(rel)
+                else:
+                    relations_skipped.append({"reason": str(res.get("error") or "rejected")[:80], "raw": rel["subject"][:50]})
+
         new_last_id = int(turns[-1]["id"])
         if not dry_run:
             save_extractor_state(new_last_id, now=ts)
@@ -470,13 +525,14 @@ def run_memory_extraction(
             detail=(
                 f"turns={len(turns)} added={len(saved)} updated={len(updated_items)} "
                 f"deleted={len(deleted_items)} lessons={len(lessons_saved)} "
-                f"skipped={len(skipped)} blocked={len(blocked)} dry_run={dry_run}"
+                f"relations={len(relations_saved)} skipped={len(skipped)} blocked={len(blocked)} dry_run={dry_run}"
             ),
             data={
                 "turns": len(turns),
                 "saved_keys": [f"{item['kind']}:{item['key']}" for item in saved],
                 "updated_keys": [f"{item['kind']}:{item['key']}" for item in updated_items],
                 "deleted_keys": [f"{item['kind']}:{item['key']}" for item in deleted_items],
+                "relations_count": len(relations_saved),
                 "skipped_count": len(skipped),
                 "blocked_count": len(blocked),
                 "dry_run": dry_run,
@@ -485,7 +541,7 @@ def run_memory_extraction(
         )
         return {
             "ok": True,
-            "updated": bool(saved or updated_items or deleted_items or lessons_saved),
+            "updated": bool(saved or updated_items or deleted_items or lessons_saved or relations_saved),
             "dry_run": dry_run,
             "scanned_turns": len(turns),
             "last_turn_id": new_last_id,
@@ -493,6 +549,7 @@ def run_memory_extraction(
             "updated_items": updated_items,
             "deleted_items": deleted_items,
             "lessons_saved": lessons_saved,
+            "relations_saved": relations_saved,
             "skipped": skipped,
             "blocked": blocked,
             "usage": usage,

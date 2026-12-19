@@ -609,14 +609,25 @@ def remember_fact(
 
 
 def recall_memory(query: str) -> dict[str, Any]:
-    """Search and recall permanent facts and memories from JARVIS's memory banks."""
+    """Search and recall permanent facts, memories, and entity relations from JARVIS's memory banks."""
     try:
         import context_store
+        from modules.core.memory_retrieval import retrieve_relations
+
         results = context_store.search_memories(query)
-        if results:
+        relations = retrieve_relations(query, limit=5)
+        if results or relations:
             lines = [f"• [{r['kind']}] {r['key']}: {r['value']}" for r in results]
-            return {"ok": True, "count": len(results), "memories": results, "message": f"I recall the following from memory:\n" + "\n".join(lines)}
-        return {"ok": True, "count": 0, "memories": [], "message": f"I found no recorded memories matching '{query}', sir."}
+            for rel in relations:
+                lines.append(f"• [relation] ({rel['subject']}) —[{rel['predicate']}]→ ({rel['object']})")
+            return {
+                "ok": True,
+                "count": len(results) + len(relations),
+                "memories": results,
+                "relations": relations,
+                "message": "I recall the following from memory:\n" + "\n".join(lines),
+            }
+        return {"ok": True, "count": 0, "memories": [], "relations": [], "message": f"I found no recorded memories matching '{query}', sir."}
     except Exception as exc:
         return {"ok": False, "error": f"Failed to recall memory: {exc}"}
 

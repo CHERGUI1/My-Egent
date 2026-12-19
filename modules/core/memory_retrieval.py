@@ -190,3 +190,33 @@ def retrieve_memories(
     if exclude_locked:
         rows = [r for r in rows if not r["locked"]]
     return rank(rows, bm25, ts)[: max(1, int(limit))]
+
+
+def retrieve_relations(query: str, limit: int = 6, *, now: float | None = None) -> list[dict[str, Any]]:
+    """Return stored entity relations relevant to `query` (zero tokens, Arabic-tolerant)."""
+    tokens = query_tokens(query)
+    if not tokens:
+        return []
+    expanded: list[str] = []
+    for t in tokens:
+        expanded.append(t)
+        if len(t) >= 5 and t[0] in "وفبلك":
+            expanded.append(t[1:])
+        if len(t) >= 7:
+            expanded.append(t[:-2])
+    ts = time.time() if now is None else float(now)
+    rows = context_store.list_relations(limit=100)
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for r in rows:
+        hay = context_store._normalize_rule_text(f"{r['subject']} {r['predicate']} {r['object']}")
+        hits = sum(1 for tok in expanded if tok in hay)
+        if hits == 0:
+            continue
+        conf_score = max(0, min(100, int(r.get("confidence") or 70))) / 100.0
+        rec_score = _recency(r.get("updated_at") or ts, "fact", ts)
+        total = hits * 1.0 + 0.3 * conf_score + 0.2 * rec_score
+        item = dict(r)
+        item["score"] = round(total, 3)
+        scored.append((total, item))
+    scored.sort(key=lambda pair: (pair[0], pair[1]["confidence"]), reverse=True)
+    return [item for _, item in scored[: max(1, int(limit))]]

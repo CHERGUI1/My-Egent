@@ -98,6 +98,29 @@ def _connect() -> sqlite3.Connection:
       UNIQUE(scope, trigger_norm)
     );
     CREATE INDEX IF NOT EXISTS idx_learned_rules_scope ON learned_rules(scope, status);
+    CREATE TABLE IF NOT EXISTS memory_entities (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      name_norm TEXT NOT NULL UNIQUE,
+      entity_type TEXT NOT NULL DEFAULT 'other',
+      updated_at REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS memory_relations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      subject_id INTEGER NOT NULL,
+      predicate TEXT NOT NULL,
+      object_id INTEGER NOT NULL,
+      predicate_norm TEXT NOT NULL,
+      evidence TEXT NOT NULL DEFAULT '',
+      source TEXT NOT NULL DEFAULT 'extractor',
+      confidence INTEGER NOT NULL DEFAULT 70,
+      updated_at REAL NOT NULL,
+      UNIQUE(subject_id, predicate_norm, object_id),
+      FOREIGN KEY(subject_id) REFERENCES memory_entities(id) ON DELETE CASCADE,
+      FOREIGN KEY(object_id) REFERENCES memory_entities(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_memory_relations_subj ON memory_relations(subject_id);
+    CREATE INDEX IF NOT EXISTS idx_memory_relations_obj ON memory_relations(object_id);
     """)
     # Safe in-place migration for existing databases lacking locked/source columns.
     existing_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
@@ -696,6 +719,20 @@ def recent_context(limit: int = 12, query: str = "") -> str:
     lines += [f"- active task ({t['status']}): {t['title']}" for t in tasks]
     if top_rules:
         lines.append(format_rules_for_prompt([dict(r) for r in top_rules]))
+    rel_rows: list[dict[str, Any]] = []
+    try:
+        if str(query or "").strip():
+            from modules.core.memory_retrieval import retrieve_relations
+
+            rel_rows = retrieve_relations(query, limit=5)
+        else:
+            rel_rows = list_relations(limit=5)
+    except Exception:
+        rel_rows = []
+    if rel_rows:
+        lines.append("ENTITY RELATIONS:")
+        for rel in rel_rows:
+            lines.append(f"- ({rel['subject']}) —[{rel['predicate']}]→ ({rel['object']})")
     return "\n".join(lines)
 
 
@@ -763,6 +800,141 @@ def delete_memory(key: str, kind: str = "fact", *, confirm_delete: bool = False)
             return False
         cur = conn.execute("DELETE FROM memories WHERE key=? AND kind=?", (key, kind))
         return cur.rowcount > 0
+
+
+_ENTITY_TYPES = frozenset({"person", "project", "device", "place", "topic", "app", "other"})
+
+
+def upsert_relation(
+    subject: str,
+    predicate: str,
+    obj: str,
+    *,
+    subject_type: str = "other",
+    object_type: str = "other",
+    evidence: str = "",
+    source: str = "extractor",
+    confidence: int = 70,
+) -> dict[str, Any]:
+    """Store a lightweight directed relation (subject —[predicate]→ object) inside SQLite."""
+    clean_subj = " ".join(str(subject or "").strip().split())[:100]
+    clean_pred = " ".join(str(predicate or "").strip().split())[:80]
+    clean_obj = " ".join(str(obj or "").strip().split())[:140]
+    clean_ev = " ".join(str(evidence or "").strip().split())[:180]
+    if len(clean_subj) < 2 or len(clean_pred) < 2 or len(clean_obj) < 2:
+        return {"ok": False, "error": "Subject, predicate, and object are required."}
+    if _SECRET_PATTERN.search(f"{clean_subj} {clean_pred} {clean_obj} {clean_ev}"):
+        return {"ok": False, "secret_blocked": True, "error": "Refusing to store secrets in relations."}
+    subj_norm = _normalize_rule_text(clean_subj)
+    pred_norm = _normalize_rule_text(clean_pred)
+    obj_norm = _normalize_rule_text(clean_obj)
+    if not subj_norm or not pred_norm or not obj_norm or subj_norm == obj_norm:
+        return {"ok": False, "error": "Invalid or self-referential relation."}
+
+    s_type = str(subject_type or "other").strip().lower()
+    o_type = str(object_type or "other").strip().lower()
+    if s_type not in _ENTITY_TYPES:
+        s_type = "other"
+    if o_type not in _ENTITY_TYPES:
+        o_type = "other"
+    conf = max(40, min(100, int(confidence)))
+    now_ts = time.time()
+
+    with _LOCK, _connect() as conn:
+        def _upsert_entity(name: str, norm: str, etype: str) -> int:
+            conn.execute(
+                """INSERT INTO memory_entities(name, name_norm, entity_type, updated_at)
+                   VALUES(?, ?, ?, ?)
+                   ON CONFLICT(name_norm) DO UPDATE SET
+                     name=excluded.name,
+                     entity_type=CASE WHEN excluded.entity_type != 'other' THEN excluded.entity_type ELSE memory_entities.entity_type END,
+                     updated_at=excluded.updated_at""",
+                (name, norm, etype, now_ts),
+            )
+            row = conn.execute("SELECT id FROM memory_entities WHERE name_norm=?", (norm,)).fetchone()
+            return int(row["id"])
+
+        sid = _upsert_entity(clean_subj, subj_norm, s_type)
+        oid = _upsert_entity(clean_obj, obj_norm, o_type)
+        conn.execute(
+            """INSERT INTO memory_relations(subject_id, predicate, object_id, predicate_norm, evidence, source, confidence, updated_at)
+               VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(subject_id, predicate_norm, object_id) DO UPDATE SET
+                 predicate=excluded.predicate,
+                 evidence=CASE WHEN excluded.evidence != '' THEN excluded.evidence ELSE memory_relations.evidence END,
+                 confidence=MAX(memory_relations.confidence, excluded.confidence),
+                 updated_at=excluded.updated_at""",
+            (sid, clean_pred, oid, pred_norm, clean_ev, str(source or "extractor")[:40], conf, now_ts),
+        )
+        rel_row = conn.execute(
+            "SELECT id FROM memory_relations WHERE subject_id=? AND predicate_norm=? AND object_id=?",
+            (sid, pred_norm, oid),
+        ).fetchone()
+        rel_id = int(rel_row["id"])
+
+    try:
+        from modules.core.background_log import log_background_event
+
+        log_background_event(
+            "memory_graph",
+            "relation_saved",
+            ok=True,
+            detail=f"({clean_subj}) —[{clean_pred}]→ ({clean_obj})",
+            data={"relation_id": rel_id, "source": source, "confidence": conf},
+        )
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "id": rel_id,
+        "subject": clean_subj,
+        "predicate": clean_pred,
+        "object": clean_obj,
+        "confidence": conf,
+    }
+
+
+def list_relations(entity_query: str = "", limit: int = 20) -> list[dict[str, Any]]:
+    """List directed entity relations, newest/highest-confidence first."""
+    cap = max(1, min(int(limit or 20), 100))
+    q_norm = _normalize_rule_text(entity_query) if str(entity_query or "").strip() else ""
+    with _LOCK, _connect() as conn:
+        rows = conn.execute(
+            """SELECT r.id, s.name AS subject, s.entity_type AS subject_type,
+                      r.predicate, o.name AS object, o.entity_type AS object_type,
+                      r.evidence, r.source, r.confidence, r.updated_at
+               FROM memory_relations r
+               JOIN memory_entities s ON s.id = r.subject_id
+               JOIN memory_entities o ON o.id = r.object_id
+               ORDER BY r.confidence DESC, r.updated_at DESC
+               LIMIT 200"""
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        if q_norm:
+            hay = _normalize_rule_text(f"{item['subject']} {item['predicate']} {item['object']}")
+            if q_norm not in hay:
+                continue
+        out.append(item)
+        if len(out) >= cap:
+            break
+    return out
+
+
+def delete_relation(relation_id: int) -> bool:
+    """Delete a stored entity relation by its numeric ID."""
+    with _LOCK, _connect() as conn:
+        cur = conn.execute("DELETE FROM memory_relations WHERE id=?", (int(relation_id),))
+        deleted = cur.rowcount > 0
+    if deleted:
+        try:
+            from modules.core.background_log import log_background_event
+
+            log_background_event("memory_graph", "relation_deleted", ok=True, detail=f"Deleted relation#{relation_id}")
+        except Exception:
+            pass
+    return deleted
 
 
 def initialise() -> None:
