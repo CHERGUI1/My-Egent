@@ -590,6 +590,28 @@ def _launch_core_app(key: str) -> dict[str, Any]:
 
 
 def launch_application(app_name: str) -> dict[str, Any]:
+    """Launch any app, then verify a matching process really appeared.
+
+    The OS accepting a launch request (startfile/Popen) is not proof the app is
+    running (e.g. a game protocol URL that only opens its launcher). Every kind
+    goes through the same verification; unconfirmed launches are reported as such.
+    """
+    from modules.desktop import launch_verifier
+
+    if os.getenv("JARVIS_LAUNCH_VERIFY", "1") == "0":
+        return _launch_application_unverified(app_name)
+    before = launch_verifier.take_snapshot()
+    result = _launch_application_unverified(app_name)
+    names = [app_name]
+    canonical = result.get("app") if isinstance(result, dict) else None
+    if canonical and canonical not in names:
+        names.append(str(canonical))
+    if not (isinstance(result, dict) and result.get("launched") is True):
+        return result  # failures and the browser-session path report their own state
+    return launch_verifier.apply_verification(result, names, before)
+
+
+def _launch_application_unverified(app_name: str) -> dict[str, Any]:
     import context_store
     from modules.desktop.app_resolver import clean_app_query, resolve_installed_app_to_launch
 

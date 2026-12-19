@@ -38,6 +38,8 @@ def isolate_work_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setenv("JARVIS_PENDING_CONFIRMATIONS_FILE", str(test_work_dir / "pending_confirmations.json"))
     monkeypatch.setenv("JARVIS_PERMISSION_HISTORY_PATH", str(test_work_dir / "jarvis-permissions.jsonl"))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    # Real launches are mocked in tests; don't wait out the process-verification timeout.
+    monkeypatch.setenv("JARVIS_LAUNCH_VERIFY", "0")
 
     for module in tuple(sys.modules.values()):
         if module is sys.modules.get(__name__):
