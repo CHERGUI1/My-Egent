@@ -1349,6 +1349,10 @@
       <span class="nav-label">Permissions</span>
       <span id="permissionNavCount" class="nav-badge"></span>
     </button>
+    <button class="nav-item" type="button" data-page="memory">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/></svg>
+      <span class="nav-label">Memory &amp; Graph</span>
+    </button>
     <button class="nav-item" type="button" data-page="settings">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
       <span class="nav-label">Settings</span>
@@ -1456,7 +1460,6 @@
           <div class="seg-tabs" role="tablist">
             <button class="seg-btn active" type="button" data-seg="output">Output &amp; Voice</button>
             <button class="seg-btn" type="button" data-seg="focus">Timers &amp; Focus</button>
-            <button class="seg-btn" type="button" data-seg="learned">Learned 🧠</button>
           </div>
 
           <div id="seg-output" class="seg-pane active">
@@ -1484,19 +1487,6 @@
               <div id="overviewTimers" style="display:grid;gap:7px;font-size:12px;color:var(--text-secondary)">No active timers.</div>
             </div>
             <div id="overviewCompanion" style="border-top:1px solid var(--border-subtle);padding-top:12px"></div>
-          </div>
-
-          <div id="seg-learned" class="seg-pane">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
-              <div>
-                <div class="eyebrow">Memory · Rules · Graph</div>
-                <b style="font-size:12px">What JARVIS Learned</b>
-              </div>
-              <button id="refreshLearnedReviewBtn" class="btn btn-sm btn-quiet" type="button">Refresh</button>
-            </div>
-            <div id="learnedReviewBody" style="display:grid;gap:10px;max-height:460px;overflow:auto;font-size:12px">
-              <div class="mission-empty" style="padding:12px">Click Refresh to review memories, lessons, and entity relations.</div>
-            </div>
           </div>
         </section>
       </div>
@@ -1735,6 +1725,31 @@
           <div class="mission-empty">Loading permission history…</div>
         </div>
       </section>
+    </section>
+
+    <!-- ======================================================================
+         PAGE 5B: MEMORY, LESSONS & ENTITY GRAPH (SPACIOUS DEDICATED WORKSPACE)
+         ====================================================================== -->
+    <section class="page" id="page-memory">
+      <section class="panel" style="margin-bottom:14px">
+        <div class="panel-head" style="margin-bottom:10px">
+          <div>
+            <div class="eyebrow">Long-Term Brain · Mem0 · FTS5 · SQLite Graph</div>
+            <h2 class="section-title">Memory, Behavioral Lessons &amp; Entity Graph</h2>
+            <p class="sub-copy rtl" style="margin-top:4px">🔒 <strong>محمية (Locked):</strong> محفوظة للأبد ولا يستطيع جارفيس أو المستخرج تعديلها أو حذفها تلقائياً. · <strong>قابلة للتحديث:</strong> يحدّثها نظام Mem0 تلقائياً إذا تغيّرت ظروفك.</p>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span id="memoryStatsSummary" class="pill violet mono">—</span>
+            <button id="refreshLearnedReviewBtn" class="btn btn-sm btn-quiet" type="button">Refresh</button>
+          </div>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+          <input id="memorySearchInput" class="input" dir="auto" placeholder="ابحث في الذكريات أو القواعد أو العلاقات... / Search memories, rules, relations" style="flex:1;min-width:240px" />
+        </div>
+      </section>
+      <div id="learnedReviewBody" style="display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:14px;align-items:start">
+        <div class="panel"><div class="mission-empty">Open this page to load memories, behavioral lessons, and entity relations.</div></div>
+      </div>
     </section>
 
     <!-- ======================================================================
@@ -2805,28 +2820,48 @@
         if(group){const r=await api('/api/whatsapp/watch',{method:'POST',body:JSON.stringify({action:group.dataset.watch==='1'?'watch':'unwatch',jid:group.dataset.jid,name:group.dataset.name})});if(!r.ok)throw new Error('Could not update watched group');await loadWhatsappGroups()}
       }catch(e){showMessage(e.message,true)}
     });
-    function showPage(name){setTimeout(syncVoiceWave,0);document.querySelectorAll('.page').forEach(page=>page.classList.toggle('active',page.id==='page-'+name));document.querySelectorAll('[data-page]').forEach(button=>button.classList.toggle('active',button.dataset.page===name));if(name==='permissions')loadPermissions();if(name==='settings'){loadVoiceSettings();loadCustomizations();loadFolderGrants();loadKeyPool();loadMcpServers();loadWhatsappStatus(true);loadWhatsappGroups()}if(name==='discord')refreshDiscord();if(name==='chat'){loadConversation(false);loadScreenshotHistory()}if(name==='video-studio')initVideoStudio();window.scrollTo({top:0,behavior:'smooth'})}
+    function showPage(name){setTimeout(syncVoiceWave,0);document.querySelectorAll('.page').forEach(page=>page.classList.toggle('active',page.id==='page-'+name));document.querySelectorAll('[data-page]').forEach(button=>button.classList.toggle('active',button.dataset.page===name));if(name==='permissions')loadPermissions();if(name==='memory')loadLearnedReview();if(name==='settings'){loadVoiceSettings();loadCustomizations();loadFolderGrants();loadKeyPool();loadMcpServers();loadWhatsappStatus(true);loadWhatsappGroups()}if(name==='discord')refreshDiscord();if(name==='chat'){loadConversation(false);loadScreenshotHistory()}if(name==='video-studio')initVideoStudio();window.scrollTo({top:0,behavior:'smooth'})}
+    let _memoryReviewCache={memories:[],rules:[],relations:[]};
+    function renderLearnedReview(){
+      const root=$('learnedReviewBody');if(!root)return;
+      const q=String($('memorySearchInput')?.value||'').trim().toLowerCase();
+      const match=txt=>!q||String(txt||'').toLowerCase().includes(q);
+      const allMems=_memoryReviewCache.memories||[],allRules=_memoryReviewCache.rules||[],allRels=_memoryReviewCache.relations||[];
+      const mems=allMems.filter(m=>match(`${m.key} ${m.kind} ${m.value}`));
+      const rules=allRules.filter(rl=>match(`${rl.scope} ${rl.when_trigger} ${rl.do_action}`));
+      const rels=allRels.filter(rel=>match(`${rel.subject} ${rel.predicate} ${rel.object}`));
+      const lockedCount=allMems.filter(m=>m.locked).length;
+      if($('memoryStatsSummary'))$('memoryStatsSummary').textContent=`${allMems.length} memories (${lockedCount} locked) · ${allRules.length} lessons · ${allRels.length} relations`;
+      const memHtml=mems.length?mems.map(m=>{
+        const locked=!!m.locked;
+        const srcBadge=m.source==='extractor'?'🤖 Auto':'🎙️ Saved';
+        const statePill=locked
+          ?'<span class="pill" style="background:rgba(52,211,153,.14);color:var(--emerald);border-color:rgba(52,211,153,.35);font-size:10px;padding:2px 7px">🔒 محمية</span>'
+          :'<span class="pill" style="font-size:10px;padding:2px 7px;color:var(--text-muted)">قابلة للتحديث</span>';
+        return `<div class="custom-list-row" style="gap:12px;padding:10px 12px;align-items:flex-start"><div style="min-width:0;flex:1;display:grid;gap:4px"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><b class="mono" style="font-size:12px">${esc(m.key)}</b><span class="mono" style="font-size:10.5px;color:var(--violet-soft)">${esc(m.kind)} · ${srcBadge}</span>${statePill}</div><div dir="auto" style="font-size:13px;line-height:1.5;color:var(--text-primary);overflow-wrap:anywhere">${esc(String(m.value||''))}</div></div><div style="display:flex;gap:6px;flex-shrink:0;align-items:center"><button type="button" class="btn btn-sm btn-quiet" data-mem-lock="${locked?'0':'1'}" data-mem-key="${esc(m.key)}" data-mem-kind="${esc(m.kind)}" title="${locked?'السماح لجارفيس بتحديث هذه الذكرى مستقبلاً':'قفل هذه الذكرى للأبد لمنع التعديل التلقائي'}">${locked?'فتح القفل':'🔒 قفل'}</button><button type="button" class="btn btn-sm btn-danger" data-mem-del="1" data-mem-key="${esc(m.key)}" data-mem-kind="${esc(m.kind)}" title="حذف هذه الذكرى نهائياً">حذف</button></div></div>`;
+      }).join(''):'<div class="mission-empty" style="padding:14px">لا توجد ذكريات مطابقة.</div>';
+      const rulesHtml=rules.length?rules.map(rl=>{
+        const isVer=rl.status==='verified';
+        return `<div class="custom-list-row" style="gap:10px;padding:10px 12px;align-items:flex-start"><div style="min-width:0;flex:1;display:grid;gap:4px"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><b class="mono">#${rl.id}</b><span class="pill mono" style="font-size:10px;padding:2px 7px">${esc(rl.scope)}</span><span style="font-size:11px;color:${isVer?'var(--emerald)':'var(--amber)'}">${isVer?'✓ معتمدة (verified)':'• مقترحة (candidate)'}</span></div><div dir="auto" style="font-size:12.5px;line-height:1.5;color:var(--text-primary)"><b>متى:</b> ${esc(rl.when_trigger)}<br><b>افعل:</b> ${esc(rl.do_action)}</div></div><div style="display:flex;gap:6px;flex-shrink:0">${isVer?'':`<button type="button" class="btn btn-sm btn-quiet" data-rule-approve="${rl.id}" title="اعتماد هذه القاعدة فوراً">✓ اعتماد</button>`}<button type="button" class="btn btn-sm btn-danger" data-rule-del="${rl.id}" title="حذف القاعدة">حذف</button></div></div>`;
+      }).join(''):'<div class="mission-empty" style="padding:14px">لا توجد دروس سلوكية محفوظة بعد.</div>';
+      const relHtml=rels.length?rels.map(rel=>`<div class="custom-list-row" style="gap:10px;padding:9px 12px"><span dir="auto" style="min-width:0;flex:1;font-size:12.5px"><b>${esc(rel.subject)}</b> <span style="color:var(--violet-soft)">—[${esc(rel.predicate)}]→</span> <b>${esc(rel.object)}</b></span><button type="button" class="btn btn-sm btn-danger" data-rel-del="${rel.id}" title="حذف العلاقة">حذف</button></div>`).join(''):'<div class="mission-empty" style="padding:14px">لا توجد علاقات كيانات بعد (ستُستخرج تلقائياً من حواراتك القادمة).</div>';
+      root.innerHTML=`<section class="panel" style="display:grid;gap:10px"><div class="panel-head" style="margin-bottom:0"><div><div class="eyebrow">Stored Facts &amp; Preferences</div><h3 class="section-title" style="font-size:15px">الذكريات المحفوظة (${mems.length})</h3></div></div><div style="display:grid;gap:8px">${memHtml}</div></section><div style="display:grid;gap:14px"><section class="panel" style="display:grid;gap:10px"><div class="panel-head" style="margin-bottom:0"><div><div class="eyebrow">Learned Behavioral Rules</div><h3 class="section-title" style="font-size:15px">الدروس السلوكية (${rules.length})</h3></div></div><div style="display:grid;gap:8px">${rulesHtml}</div></section><section class="panel" style="display:grid;gap:10px"><div class="panel-head" style="margin-bottom:0"><div><div class="eyebrow">SQLite Knowledge Graph</div><h3 class="section-title" style="font-size:15px">علاقات الكيانات (${rels.length})</h3></div></div><div style="display:grid;gap:8px">${relHtml}</div></section></div>`;
+    }
     async function loadLearnedReview(){
       const root=$('learnedReviewBody');if(!root)return;
-      root.innerHTML='<div class="mission-empty" style="padding:10px">Loading memory &amp; lessons…</div>';
+      root.innerHTML='<section class="panel"><div class="mission-empty" style="padding:14px">Loading memory &amp; lessons…</div></section>';
       try{
         const r=await api('/api/memory/review');const d=await r.json();
         if(!r.ok||!d.ok)throw new Error(d.error||'Failed to load memory review.');
-        const mems=Array.isArray(d.memories)?d.memories:[];
-        const rules=Array.isArray(d.rules)?d.rules:[];
-        const rels=Array.isArray(d.relations)?d.relations:[];
-        const memHtml=mems.length?mems.slice(0,25).map(m=>{
-          const locked=!!m.locked,badge=locked?'🔒 Locked':(m.source==='extractor'?'🤖 Auto':'🎙️ Saved');
-          return `<div class="custom-list-row" style="gap:6px;padding:6px 8px"><span class="rtl" style="min-width:0;flex:1"><b>${esc(m.key)}</b> <small class="mono" style="color:var(--violet-soft)">[${esc(m.kind)} · ${badge}]</small><div style="color:var(--text-secondary);overflow-wrap:anywhere">${esc(String(m.value||''))}</div></span><span style="display:flex;gap:4px;flex-shrink:0"><button type="button" class="btn btn-sm btn-quiet" data-mem-lock="${locked?'0':'1'}" data-mem-key="${esc(m.key)}" data-mem-kind="${esc(m.kind)}" title="${locked?'Unlock':'Lock 100%'}">${locked?'🔓':'🔒'}</button><button type="button" class="btn btn-sm btn-danger" data-mem-del="1" data-mem-key="${esc(m.key)}" data-mem-kind="${esc(m.kind)}" title="Delete">🗑️</button></span></div>`;
-        }).join(''):'<small style="color:var(--text-muted)">No stored memories yet.</small>';
-        const rulesHtml=rules.length?rules.slice(0,15).map(rl=>{
-          const isVer=rl.status==='verified';
-          return `<div class="custom-list-row" style="gap:6px;padding:6px 8px"><span class="rtl" style="min-width:0;flex:1"><b>#${rl.id}</b> [${esc(rl.scope)}] <small style="color:${isVer?'var(--emerald)':'var(--amber)'}">${isVer?'✓ verified':'• candidate'}</small><div style="color:var(--text-secondary)">متى: ${esc(rl.when_trigger)} ← افعل: ${esc(rl.do_action)}</div></span><span style="display:flex;gap:4px;flex-shrink:0">${isVer?'':`<button type="button" class="btn btn-sm btn-quiet" data-rule-approve="${rl.id}" title="Approve rule">✓</button>`}<button type="button" class="btn btn-sm btn-danger" data-rule-del="${rl.id}" title="Delete rule">🗑️</button></span></div>`;
-        }).join(''):'<small style="color:var(--text-muted)">No behavioral lessons yet.</small>';
-        const relHtml=rels.length?rels.slice(0,15).map(rel=>`<div class="custom-list-row" style="gap:6px;padding:6px 8px"><span class="rtl" style="min-width:0;flex:1">(${esc(rel.subject)}) —[<b>${esc(rel.predicate)}</b>]→ (${esc(rel.object)})</span><button type="button" class="btn btn-sm btn-danger" data-rel-del="${rel.id}" title="Delete relation">🗑️</button></div>`).join(''):'<small style="color:var(--text-muted)">No entity relations yet.</small>';
-        root.innerHTML=`<div><div class="eyebrow" style="margin-bottom:4px">Memories (${mems.length})</div><div style="display:grid;gap:5px">${memHtml}</div></div><div style="border-top:1px solid var(--border-subtle);padding-top:8px"><div class="eyebrow" style="margin-bottom:4px">Behavioral Lessons (${rules.length})</div><div style="display:grid;gap:5px">${rulesHtml}</div></div><div style="border-top:1px solid var(--border-subtle);padding-top:8px"><div class="eyebrow" style="margin-bottom:4px">Entity Graph (${rels.length})</div><div style="display:grid;gap:5px">${relHtml}</div></div>`;
-      }catch(e){root.innerHTML=`<div class="mission-empty" style="padding:10px">${esc(e.message)}</div>`}
+        _memoryReviewCache={
+          memories:Array.isArray(d.memories)?d.memories:[],
+          rules:Array.isArray(d.rules)?d.rules:[],
+          relations:Array.isArray(d.relations)?d.relations:[],
+        };
+        renderLearnedReview();
+      }catch(e){root.innerHTML=`<section class="panel"><div class="mission-empty" style="padding:14px">${esc(e.message)}</div></section>`}
     }
+    if($('memorySearchInput'))$('memorySearchInput').oninput=renderLearnedReview;
     if($('refreshLearnedReviewBtn'))$('refreshLearnedReviewBtn').onclick=loadLearnedReview;
     if($('learnedReviewBody'))$('learnedReviewBody').addEventListener('click',async event=>{
       const btn=event.target.closest?.('button');if(!btn)return;
@@ -2843,7 +2878,7 @@
         showMessage(d.message||'Updated.');await loadLearnedReview();
       }catch(e){showMessage(e.message,true);btn.disabled=false}
     });
-    document.querySelectorAll('.seg-btn').forEach(button=>button.addEventListener('click',()=>{document.querySelectorAll('.seg-btn').forEach(item=>item.classList.toggle('active',item===button));document.querySelectorAll('.seg-pane').forEach(pane=>pane.classList.toggle('active',pane.id==='seg-'+button.dataset.seg));if(button.dataset.seg==='learned')loadLearnedReview()}));
+    document.querySelectorAll('.seg-btn').forEach(button=>button.addEventListener('click',()=>{document.querySelectorAll('.seg-btn').forEach(item=>item.classList.toggle('active',item===button));document.querySelectorAll('.seg-pane').forEach(pane=>pane.classList.toggle('active',pane.id==='seg-'+button.dataset.seg))}));
     const settingsTabs=$('settingsSubtabs');if(settingsTabs)settingsTabs.querySelectorAll('[data-sub]').forEach(button=>button.addEventListener('click',()=>{const target=button.dataset.sub;settingsTabs.querySelectorAll('[data-sub]').forEach(item=>item.classList.toggle('active',item===button));document.querySelectorAll('.settings-section').forEach(section=>section.classList.toggle('hidden-sub',target!=='all'&&section.dataset.settingsGroup!==target))}));
     document.querySelectorAll('[data-page],[data-goto]').forEach(button=>button.addEventListener('click',event=>{event.preventDefault();showPage(button.dataset.page||button.dataset.goto)}));$('micButton').onclick=toggleMic;$('serviceButton').onclick=toggleService;$('closeScriptModal').onclick=()=>$('scriptModal').classList.remove('show');$('refreshPermissions').onclick=loadPermissions;
     $('refreshDiscord').onclick=refreshDiscord;$('refreshDiscordMessages').onclick=refreshDiscord;$('discordSearchForm').addEventListener('submit',searchDiscordMessages);$('discordCommandForm').addEventListener('submit',event=>{event.preventDefault();submitDiscordCommand()});$('discordSuggestions').querySelectorAll('[data-discord-command]').forEach(button=>button.onclick=()=>{ $('discordCommand').value=button.dataset.discordCommand;submitDiscordCommand(button.dataset.discordCommand)});$('discordSuggestions').querySelector('[data-discord-action="voice-test"]').onclick=event=>testDiscordVoice(event.currentTarget);$('summarizeDiscord').onclick=()=>submitDiscordCommand('Summarize the recent Discord messages and mentions I can access. Highlight anything that needs my attention.');$('voiceReminderForm').addEventListener('submit',createVoiceReminder);$('conversationForm').addEventListener('submit',sendConversationMessage);$('conversationSearch').addEventListener('input',()=>renderConversation($('conversationSearch').value));$('loadOlderConversation').onclick=()=>loadConversation(true);$('refreshConversation').onclick=()=>loadConversation(false);$('refreshScreenshotHistory').onclick=loadScreenshotHistory;$('conversationInput').addEventListener('keydown',event=>{if(event.key==='Enter'&&(event.ctrlKey||event.metaKey)){event.preventDefault();$('conversationForm').requestSubmit()}});
