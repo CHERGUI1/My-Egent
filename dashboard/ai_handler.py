@@ -172,12 +172,12 @@ def _detect_discord_live_voice_request(text: str) -> dict[str, str] | None:
 
 
 def _phone_progress(message: str) -> None:
-    """Publish a concise progress update into the native phone chat.
+    """Publish a concise progress update when the legacy phone companion is explicitly enabled."""
+    from modules.core.tool_router import phone_companion_enabled
 
-    These are read-only status messages; they never approve or execute an
-    external action. The phone companion polls this same durable chat stream,
-    so updates remain visible even if the original HTTP request is still busy.
-    """
+    if not phone_companion_enabled():
+        print(f"[chat-progress] {str(message)[:200]}")
+        return
     try:
         execute_tool("send_phone_chat_message", {"message": message[:8_000]})
     except Exception as exc:
@@ -205,17 +205,22 @@ def run_phone_turn(
     channel: str = "phone",
 ) -> str:
 
-    tools = (
-        [
+    if workspace_id == "discord":
+        tools = [
             {**group, "function_declarations": [decl for decl in group.get("function_declarations", []) if decl.get("name") in DISCORD_WORKSPACE_TOOL_NAMES]}
             for group in PHONE_TOOLS
         ]
-        if workspace_id == "discord" else
-        [
-            {**group, "function_declarations": [decl for decl in group.get("function_declarations", []) if decl.get("name") in _ORDINARY_CHAT_TOOLS]}
+    else:
+        # Unified router: combine lightweight core chat tools with exact tools routed for this turn.
+        from modules.core.tool_router import route_tools
+
+        flat_phone_decls = [decl for group in PHONE_TOOLS for decl in group.get("function_declarations", [])]
+        routed = route_tools(text, flat_phone_decls)
+        chat_allowed = set(_ORDINARY_CHAT_TOOLS) | (routed.allowed & PHONE_ALLOWED_TOOL_NAMES)
+        tools = [
+            {**group, "function_declarations": [decl for decl in group.get("function_declarations", []) if decl.get("name") in chat_allowed]}
             for group in PHONE_TOOLS
         ]
-    )
     telemetry = _ChatTelemetry(model, time.perf_counter(), tools)
     executed_tools: list[str] = []
     final_result = "error"

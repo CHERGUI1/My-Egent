@@ -367,223 +367,27 @@ def _is_discord_batch_setup_request(task: str) -> bool:
 
 
 def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[str]]:
-    """Expose a task-relevant tool set to reduce noise and accidental tool use."""
+    """Expose a task-relevant tool set via the unified deterministic tool router."""
+    from modules.core.tool_router import ORCHESTRATOR_EXCLUDED_TOOLS, route_tools
     from tools import TOOL_DECLARATIONS
 
     all_declarations: list[dict[str, Any]] = []
+    mcp_declarations: list[dict[str, Any]] = []
     for group in TOOL_DECLARATIONS:
-        all_declarations.extend(group.get("function_declarations", []))
-    all_declarations = [
-        item for item in all_declarations
-        if item.get("name") not in {"delegate_task", "confirm_action", "remember_fact", "recall_memory", "list_memories", "delete_memory"}
-        and not str(item.get("name", "")).startswith("mcp_")
-    ]
-    mcp_declarations = [
-        item
-        for group in TOOL_DECLARATIONS
-        for item in group.get("function_declarations", [])
-        if str(item.get("name", "")).startswith("mcp_")
-    ]
+        for item in group.get("function_declarations", []):
+            name = str(item.get("name", ""))
+            if name.startswith("mcp_"):
+                mcp_declarations.append(item)
+            else:
+                all_declarations.append(item)
 
-    value = task.casefold()
-    existing_app_window = _requests_existing_app_window(value)
-    app_action_verbs = (
-        "open", "launch", "start", "close", "quit", "exit", "terminate", "kill",
-        "افتح", "تفتح", "فتح", "شغل", "شغّل", "تشغل", "تشغّل",
-        "اغلق", "أغلق", "تغلق", "غلق", "اقفل", "أقفل", "تقفل", "قفل",
-        "سكر", "تسكر", "سد", "تسد", "طفي", "تطفي",
+    routed = route_tools(
+        task,
+        all_declarations,
+        mcp_declarations,
+        extra_excluded=set(ORCHESTRATOR_EXCLUDED_TOOLS),
     )
-    desktop_app_names = (
-        "edge", "microsoft edge", "discord", "roblox", "valorant", "notepad", "calculator",
-        "chrome", "brave", "firefox", "spotify", "steam", "whatsapp", "capcut", "obs", "vscode",
-        "ديسكورد", "واتساب", "كروم", "بريف", "ايدج", "إيدج", "سبوتيفاي", "ستيم", "فالورانت",
-        "روبلوكس", "نوتباد", "المفكرة", "الحاسبة", "تطبيق", "برنامج", "لعبة", "app", "program", "game",
-    )
-    desktop_app_action = any(term in value for term in app_action_verbs) and any(
-        term in value for term in desktop_app_names
-    )
-    groups: list[set[str]] = []
-    if any(term in value for term in ("time", "what time", "clock", "الوقت", "الساعة", "كم الساعة")):
-        groups.append({"get_current_time"})
-    if any(term in value for term in ("weather", "temperature", "forecast", "الطقس", "الحرارة")):
-        groups.append({"get_weather"})
-    if any(term in value for term in ("remind", "reminder", "timer", "alarm", "تذكير", "مؤقت", "منبه")):
-        groups.append({"local_timer_reminder", "schedule_voice_reminder", "list_voice_reminders", "cancel_voice_reminder"})
-    if any(term in value for term in (
-        "system status", "system health", "running apps", "open apps", "open windows", "running programs",
-        "حالة النظام", "حالة الجهاز", "التطبيقات الشغالة", "التطبيقات المفتوحة", "البرامج الشغالة",
-        "البرامج المفتوحة", "شغال في الحاسوب", "مفتوح في الحاسوب", "النوافذ المفتوحة",
-    )):
-        groups.append({"get_system_status", "find_open_desktop_windows", "get_active_window"})
-    if any(word in value for word in (
-        "youtube", "video", "film", "skip ad", "advert", "browser", "chrome", "firefox",
-        "web", "website", "webpage", "site", "article", "news", "leak", "leaks", "url", "link", "http", "online", "clip", "clips",
-        "ويب", "متصفح", "يوتيوب", "فيديو", "فيلم", "اعلان", "إعلان", "تخطي الإعلان",
-        "ارتيكل", "أرتيكل", "مقال", "المقال", "خبر", "أخبار", "تسريب", "تسريبات", "موقع", "الموقع", "صفحة", "رابط", "الرابط", "لقطة", "لقطات",
-    )):
-        groups.append({"browser_control", "search_web", "open_url", "get_active_window"})
-    file_request = any(word in value for word in (
-        "file", "folder", "document", "photo", "image", "txt", "pdf", "cours", "course", "lecture",
-        "td", "tp", "examen", "exam", "exercice", "organize", "organise", "sort", "tidy", "clean up", "cleanup",
-        "ملف", "مجلد", "صورة", "انقل", "نقل", "احذف", "حذف", "انسخ", "نظف", "تنظيف", "رتب", "ترتيب",
-        "فرز", "محاضرة", "محاضرات", "درس", "تمارين", "تمرين", "امتحان", "فصل", "صفحة", "صفحات",
-    ))
-    if file_request:
-        file_tools = {"list_files", "search_files", "read_text_file", "open_file"}
-        file_mutation_cues = (
-            "create", "write", "edit", "delete", "remove", "move", "copy", "organize", "organise", "sort", "tidy", "clean up", "cleanup",
-            "أنشئ", "انشئ", "اكتب", "عدّل", "عدل", "احذف", "انقل", "انسخ", "رتب", "نظم", "نظف",
-        )
-        if any(cue in value for cue in file_mutation_cues):
-            file_tools.update({"manage_file", "manage_file_batch"})
-        if any(cue in value for cue in ("attach", "attachment", "send file", "مرفق", "أرفق", "ارفق")):
-            file_tools.add("prepare_attachment")
-        if any(cue in value for cue in (
-            "send", "telegram", "ارسل", "أرسل", "ابعث", "ابعت", "صيفط", "سيفط", "هات", "جيب", "مرفق", "أرفق", "ارفق",
-        )):
-            file_tools.add("send_telegram_file")
-        groups.append(file_tools)
-    if any(cue in value for cue in (
-        "send_telegram_file", "send file", "send me the file", "send it to me", "send me that",
-        "ارسل ملف", "أرسل ملف", "ارسل الملف", "أرسل الملف", "ارسله", "أرسله", "ارسلي", "أرسلي",
-        "ارسل لي", "أرسل لي", "ابعث لي", "ابعثه", "صيفط", "سيفط",
-    )):
-        groups.append({"send_telegram_file", "list_files", "search_files"})
-    if any(word in value for word in ("pdf", "course", "cours", "lecture", "محاضرة", "محاضرات", "pdf")):
-        groups.append({"read_pdf_document"})
-    if any(word in value for word in ("code", "project", "website", "unishaire", "كود", "مشروع", "برمج", "موقع", "خطأ", "اصلح", "أصلح")):
-        groups.append({"inspect_project_structure", "read_project_file", "link_university_workspace", "diagnose_project", "prepare_project_change", "apply_code_edit", "search_project_code", "read_text_file", "search_files", "list_files"})
-    if any(word in value for word in (
-        "discord", "whatsapp", "message", "email", "voice channel", "voice channels", "guild", "server channel", "channels", "room", "rooms", "delete channel", "remove channel",
-        "embed", "poll", "pin", "thread", "rules",
-        "ديسكورد", "واتساب", "رسالة", "رسائل", "تذكير", "سيرفر", "قناة", "قنوات", "القنوات", "القناة", "روم", "رومات", "غرفة", "غرف", "صوتية", "احذف", "حذف", "امسح", "مسح",
-        "تصويت", "استطلاع", "تثبيت", "قوانين",
-    )):
-        groups.append({name for name in (
-            "send_discord_message", "check_discord_messages", "get_discord_status", "list_discord_channels",
-            "get_discord_server_overview", "list_discord_voice_channels", "search_discord_messages", "delete_discord_message",
-            "create_discord_channel", "edit_discord_channel", "create_discord_thread", "manage_discord_message", "create_discord_poll",
-            "create_discord_category", "configure_discord_server", "delete_discord_channel", "create_discord_role", "assign_discord_role",
-            "speak_discord_voice_channel", "start_discord_live_voice", "stop_discord_live_voice",
-            "check_whatsapp_notifications", "read_whatsapp_chat", "send_whatsapp_message", "open_whatsapp_chat",
-            "play_whatsapp_voice_note", "transcribe_whatsapp_voice_note", "stop_whatsapp_voice_note",
-            "delete_whatsapp_voice_note", "send_whatsapp_voice_note", "manage_whatsapp_vip",
-            "get_whatsapp_group_digest", "manage_whatsapp_watched_groups", "inspect_whatsapp_study_image",
-            "save_contact", "list_contacts",
-            "send_phone_chat_message", "schedule_voice_reminder", "list_voice_reminders", "cancel_voice_reminder",
-            "local_timer_reminder", "open_url",
-        )})
-    if any(word in value for word in ("email", "inbox", "gmail", "outlook", "hotmail", "إيميل", "ايميل", "بريد", "البريد", "رسائل البريد")):
-        groups.append({"check_recent_emails", "get_email_watcher_status"})
-    if any(word in value for word in ("telegram", "تليجرام", "تيليجرام", "تلغرام")):
-        groups.append({"send_telegram_message", "send_telegram_file", "manage_learning"})
-    if any(word in value for word in (
-        "tv", "smart tv", "eshare", "smarttube", "cast",
-        "تلفاز", "التلفاز", "تلفزيون", "التلفزيون", "تلفزة", "التلفزة", "تيفي", "التيفي",
-        "آيشير", "ايشير", "كاست", "للتلفاز", "فالتلفاز", "فالتلفزة",
-    )):
-        groups.append({"tv_control", "list_files", "search_files"})
-    if any(word in value for word in ("مراجعة", "اختبار", "اختبارات", "مجال", "مجالات", "ارفع المستوى", "تعلم", "تعلّم", "بطاقة", "quiz", "spaced repetition", "learning")):
-        groups.append({"manage_learning", "read_pdf_document"})
-    if any(word in value for word in ("script", "video script", "content", "سكربت", "سيناريو", "محتوى", "فيديو")):
-        groups.append({"generate_video_script", "list_saved_scripts", "save_research_report"})
-    if any(term in value for term in (
-        "knowledge graph", "knowledge-graph", "project relationship", "entity relationship",
-        "graph memory", "memory graph", "entities", "relations", "remember project",
-        "رسم المعرفة", "ذاكرة المشاريع", "علاقات المشروع", "كيانات", "احفظ في الذاكرة", "ابحث في الذاكرة",
-    )):
-        groups.append({str(item["name"]) for item in mcp_declarations if str(item["name"]).startswith("mcp_memory_")})
-    if any(term in value for term in (
-        "documentation", "docs", "api reference", "library", "sdk", "framework", "hyperframes", "gsap",
-        "مكتبة", "توثيق", "مرجع",
-    )):
-        groups.append({str(item["name"]) for item in mcp_declarations if str(item["name"]).startswith("mcp_context7_")})
-    if any(term in value for term in ("mcp browser", "playwright", "mcp fetch", "fetch url", "inspect dom", "scrape")):
-        groups.append({
-            str(item["name"]) for item in mcp_declarations
-            if str(item["name"]).startswith(("mcp_playwright_", "mcp_fetch_"))
-        })
-    builtin_mcp_prefixes = ("mcp_memory_", "mcp_context7_", "mcp_playwright_", "mcp_fetch_")
-    custom_mcp_names: set[str] = set()
-    for item in mcp_declarations:
-        tool_name = str(item.get("name", ""))
-        if not tool_name.startswith(builtin_mcp_prefixes):
-            parts = tool_name.split("_", 2)
-            server_token = parts[1].casefold() if len(parts) > 1 else ""
-            if "mcp" in value or (server_token and server_token in value):
-                custom_mcp_names.add(tool_name)
-    if custom_mcp_names:
-        groups.append(custom_mcp_names)
-    elif "mcp" in value and mcp_declarations:
-        groups.append({
-            str(item["name"]) for item in mcp_declarations
-            if not str(item["name"]).startswith("mcp_memory_")
-        })
-    if any(word in value for word in (
-        "screenshot", "capture screen", "see my screen", "read my screen", "صورة الشاشة", "لقطة شاشة", "لقطة الشاشة",
-        "صور الشاشة", "صور شاشة", "التقط لقطة", "اقرأ الشاشة", "اقرا الشاشة", "شوف الشاشة", "ترجم الشاشة",
-    )):
-        groups.append({"take_screenshot", "analyze_screen", "inspect_screen_selection_or_cursor", "inspect_desktop_controls", "get_active_window"})
-    if any(word in value for word in (
-        "phone inbox", "check inbox", "صندوق الهاتف", "رسائل الهاتف",
-    )):
-        groups.append({"check_phone_inbox"})
-    if any(word in value for word in (
-        "open app", "launch", "volume", "fullscreen", "full screen", "notepad", "notebook", "notes app", "text editor",
-        "write in", "type in", "type into", "type text", "keyboard",
-        "صوت", "افتح تطبيق", "شغل تطبيق", "الشاشة", "شاشتي", "المفكرة", "مفكرة", "دفتر الملاحظات", "نوت باد", "نوتباد", "محرر النصوص",
-        "اكتب في", "اكتب داخل", "اكتب على الشاشة", "لوحة المفاتيح",
-    )):
-        groups.append({"browser_control", "launch_application", "search_installed_apps", "list_available_apps", "get_active_window", "get_system_status", "media_control", "adjust_system_volume", "mute_system_volume", "universal_input", "find_open_desktop_windows", "activate_open_desktop_window", "inspect_desktop_controls", "activate_desktop_control"})
-
-    if desktop_app_action:
-        if existing_app_window:
-            groups.append({
-                "close_application", "search_installed_apps", "list_available_apps",
-                "get_active_window", "find_open_desktop_windows", "inspect_desktop_controls",
-                "activate_open_desktop_window",
-            })
-        else:
-            groups.append({
-                "close_application", "launch_application", "launch_discovered_app",
-                "search_installed_apps", "list_available_apps",
-            })
-
-    if groups:
-        from modules.core.routing_manager import _PRIVATE_TOOLS
-
-        allowed = set().union(*groups)
-        private_chat_tools = {
-            "check_whatsapp_notifications", "read_whatsapp_chat", "send_whatsapp_message", "get_whatsapp_group_digest",
-            "send_discord_message", "check_discord_messages", "search_discord_messages",
-        }
-        if allowed & private_chat_tools:
-            allowed.update({
-                "acknowledge_reminder", "save_commitment", "update_commitment", "get_companion_briefing",
-                "learn_correction",
-            })
-        if existing_app_window:
-            # Keep the planner on the already-open app instead of spawning a blank instance.
-            allowed.difference_update(DESKTOP_LAUNCH_TOOLS)
-        if _is_discord_batch_setup_request(value):
-            # A single reviewed batch is safer and more reliable than letting
-            # the planner stop after an overview or execute only one item.
-            allowed = {"configure_discord_server"}
-        if os.getenv("JARVIS_PHONE_COMPANION_ENABLED", "0").strip().lower() not in {"1", "true", "yes"}:
-            allowed.difference_update({
-                "send_phone_chat_message", "send_phone_chat_attachment", "send_phone_notification",
-                "set_phone_timer", "call_user", "schedule_phone_call", "check_phone_inbox",
-                "control_phone", "get_phone_status", "set_android_alarm",
-            })
-        declarations = [
-            item for item in [*all_declarations, *mcp_declarations]
-            if item.get("name") in allowed
-        ]
-    else:
-        # A general knowledge/answer request needs no local tools. Do not send
-        # the entire tool catalog to external providers for an ordinary reply.
-        declarations = []
-    return declarations, {str(item["name"]) for item in declarations if item.get("name")}
+    return routed.declarations, routed.allowed
 
 
 def _provider_order(complex_task: bool) -> list[str]:
