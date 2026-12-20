@@ -1479,6 +1479,15 @@
                 <p style="font-size:11.5px;color:var(--text-muted)">Waiting for a voice turn.</p>
               </div>
             </details>
+            <details class="voice-collapse" open>
+              <summary>
+                <span>✉️ Sent Messages Receipt</span>
+                <span class="mono" style="font-size:10px;color:var(--text-muted)">Exact text sent</span>
+              </summary>
+              <div id="sentMessagesReceipt" style="display:grid;gap:6px;padding-top:6px">
+                <p style="font-size:11.5px;color:var(--text-muted)">No outbound messages recorded yet.</p>
+              </div>
+            </details>
           </div>
 
           <div id="seg-focus" class="seg-pane">
@@ -1850,6 +1859,10 @@
           <label class="custom-toggle">
             <span>Auto Conversation Context Digest</span>
             <input id="customDigestEnabled" type="checkbox" checked />
+          </label>
+          <label class="custom-toggle">
+            <span>Confirm Discord Send (مسودة قبل الإرسال)</span>
+            <input id="customConfirmDiscordSend" type="checkbox" />
           </label>
           <label class="custom-field">HUD Layout Density
             <select id="customHudDensity" class="select">
@@ -2414,7 +2427,7 @@
       const draftField=_DRAFT_FIELD_BY_TOOL[tool];
       if(draftField&&(draftField in args||('content' in args))){
         const field=(draftField in args)?draftField:'content';
-        const target=args.channel||args.channel_id||args.recipient||args.contact||args.chat_id||'';
+        const target=args.target||args.channel||args.channel_id||args.recipient||args.contact||args.chat_id||'';
         return `<div style="display:grid;gap:6px;margin:8px 0">${target?`<div class="mono" style="font-size:11px;color:var(--violet-soft)">Target: ${esc(String(target))}</div>`:''}<label style="font-size:11px;color:var(--text-muted)">Editable draft (سُلّم الثقة — عدّل النص قبل الإرسال):<textarea class="input rtl" rows="3" data-draft-token="${esc(item.token)}" data-draft-field="${esc(field)}" style="width:100%;margin-top:4px;resize:vertical;font-size:12px">${esc(String(args[field]||''))}</textarea></label></div>`;
       }
       if(tool==='manage_file'&&args.content){
@@ -2446,12 +2459,18 @@
     document.addEventListener('visibilitychange',()=>{syncVoiceWave();syncOrbLoop();reschedulePolls()});
     window.addEventListener('resize',()=>{if(!voiceWave.raf)drawVoiceWave()});
     setTimeout(()=>{drawVoiceWave();syncVoiceWave()},0);
+    function renderSentMessages(items=[]){
+      const root=$('sentMessagesReceipt');if(!root)return;
+      const rows=Array.isArray(items)?items:[];
+      if(!rows.length){root.innerHTML='<p style="font-size:11.5px;color:var(--text-muted)">No outbound messages recorded yet.</p>';return}
+      root.innerHTML=rows.slice(0,5).map(m=>`<div style="padding:7px 9px;border:1px solid var(--border-subtle);border-radius:8px;background:rgba(255,255,255,.02);display:grid;gap:3px"><div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:10.5px"><span class="mono" style="color:var(--violet-soft)">${esc(m.platform||'Msg')} → <b>${esc(m.target||'default')}</b></span><span style="color:${m.ok?'var(--emerald)':'var(--crimson)'}">${m.ok?'✓ Sent':'✕ Failed'} · ${esc(formatTime(m.timestamp))}</span></div>${m.message?`<div dir="auto" style="font-size:12px;color:var(--text-primary);overflow-wrap:anywhere">${esc(m.message)}</div>`:''}${m.attachment?`<div class="mono" style="font-size:10.5px;color:var(--text-muted)">📎 ${esc(m.attachment)}</div>`:''}${!m.ok&&m.error?`<small style="color:var(--crimson)">${esc(m.error)}</small>`:''}</div>`).join('');
+    }
     function renderGamingMode(on){const active=!!on,changed=active!==gamingModeActive;gamingModeActive=active;document.body.classList.toggle('gaming-low-gpu',active);const btn=$('gamingButton');if(btn){btn.classList.toggle('gaming-on',active);$('gamingBtnText').textContent=active?'🎮 Gaming Mode: ON — اضغط للإيقاف':'🎮 Gaming Mode: OFF';btn.title=active?'Gaming mode is ON: HUD 60fps orb, blur, audio stream, background watchers, and high-frequency polling are paused; Python priority lowered for max FPS.':'Start gaming mode (lowers CPU/GPU usage for max game FPS)'}if(changed){syncVoiceWave();syncOrbLoop();reschedulePolls()}}
     async function toggleGamingMode(){const btn=$('gamingButton'),next=!btn.classList.contains('gaming-on');btn.disabled=true;try{const response=await api('/api/companion/gaming',{method:'POST',body:JSON.stringify({enabled:next})}),data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'Could not change gaming mode.');renderGamingMode(!!data.gaming_mode);showMessage(data.gaming_mode?'Gaming mode ON — background work paused.':'Gaming mode OFF — background work resumed.')}catch(error){showMessage(error.message,true)}finally{btn.disabled=false}}
     async function refreshAll(){try{const [overviewResponse,tasksResponse,pendingResponse,feedResponse]=await Promise.all([api('/api/overview'),api('/api/tasks'),api('/api/permissions/pending'),api('/api/jarvis/live-feed')]);
         if(pendingResponse.ok){const data=await pendingResponse.json();renderPending(data.pending||[])}
         if(tasksResponse.ok){const data=await tasksResponse.json();latestTasks=data.all_tasks||[];const active=latestTasks.find(t=>['running','queued'].includes(t.state)||(t.state==='awaiting_confirmation'&&(pending.length+folderAccessRequests.length)>0));renderMission(active||latestTasks[0]||null);}
-        if(overviewResponse.ok){overview=await overviewResponse.json();const svc=overview.service||{};const state=svc.state||'stopped';const hasPending=(pending.length+folderAccessRequests.length)>0;const activeTask=(latestTasks.find(t=>['running','queued'].includes(t.state)||(t.state==='awaiting_confirmation'&&hasPending))||null);const actualState=hasPending?'approval':(activeTask?'working':state);setState(actualState);$('serviceState').innerHTML=`<i class="led ${statusLed(state)}"></i>${esc(stateLabel[state]||state)}`;$('serviceButton').textContent=['listening','working','speaking','connecting','starting','reconnecting'].includes(state)?'Stop JARVIS':'Start JARVIS';const taskModel=svc.task_model||{};const taskModelActive=['working','awaiting_confirmation'].includes(taskModel.state);$('modelPill').textContent=taskModelActive?`Task model · ${taskModel.provider||'provider'} · ${taskModel.model||'selecting'}`:(state==='listening'||state==='working'||state==='speaking'?`Active voice model · ${svc.active_model||'unknown'}`:`Voice model · ${svc.configured_live_model||'not configured'}`);$('micButton').textContent=overview.microphone_muted?'Unmute microphone':'Mute microphone';$('micButton').classList.toggle('danger',!!overview.microphone_muted);$('micButton').classList.toggle('quiet',!overview.microphone_muted);renderConnections(overview.connections||{});renderGamingMode(!!(overview.companion||{}).gaming_mode);renderUsage(overview.pc||{});renderOverviewTimers(overview.timers||[]);renderNextApiUsage(overview.api_usage||{},overview.quota_health||[]);}
+        if(overviewResponse.ok){overview=await overviewResponse.json();const svc=overview.service||{};const state=svc.state||'stopped';const hasPending=(pending.length+folderAccessRequests.length)>0;const activeTask=(latestTasks.find(t=>['running','queued'].includes(t.state)||(t.state==='awaiting_confirmation'&&hasPending))||null);const actualState=hasPending?'approval':(activeTask?'working':state);setState(actualState);$('serviceState').innerHTML=`<i class="led ${statusLed(state)}"></i>${esc(stateLabel[state]||state)}`;$('serviceButton').textContent=['listening','working','speaking','connecting','starting','reconnecting'].includes(state)?'Stop JARVIS':'Start JARVIS';const taskModel=svc.task_model||{};const taskModelActive=['working','awaiting_confirmation'].includes(taskModel.state);$('modelPill').textContent=taskModelActive?`Task model · ${taskModel.provider||'provider'} · ${taskModel.model||'selecting'}`:(state==='listening'||state==='working'||state==='speaking'?`Active voice model · ${svc.active_model||'unknown'}`:`Voice model · ${svc.configured_live_model||'not configured'}`);$('micButton').textContent=overview.microphone_muted?'Unmute microphone':'Mute microphone';$('micButton').classList.toggle('danger',!!overview.microphone_muted);$('micButton').classList.toggle('quiet',!overview.microphone_muted);renderConnections(overview.connections||{});renderGamingMode(!!(overview.companion||{}).gaming_mode);renderSentMessages(overview.sent_messages||[]);renderUsage(overview.pc||{});renderOverviewTimers(overview.timers||[]);renderNextApiUsage(overview.api_usage||{},overview.quota_health||[]);}
         if(feedResponse.ok){const feed=await feedResponse.json();renderLatestResult(feed.scripts||[],latestTasks);renderExchange(latestTasks)}if($('page-chat').classList.contains('active'))loadConversation(false)
       }catch(error){showMessage('Cannot refresh JARVIS status: '+error.message,true)}}
     function renderLatestResult(scripts,tasks=[]){const script=scripts&&scripts[0];const recent=tasks.find(task=>['completed','failed','awaiting_confirmation'].includes(task.state));const card=$('resultCard');if(script&&(!recent||new Date(recent.updated_at).getTime()<script.created_at*1000)){card.innerHTML=`<h3>🎬 ${esc(script.title||'Saved video script')}</h3><p>AI Video Studio · ~${esc(script.duration||'—')} seconds · ${esc(new Date((script.created_at||0)*1000).toLocaleString())}</p><div class="result-actions"><button class="quiet" id="previewLatestScript" type="button">Preview script</button><a class="quiet" href="/desktop?token=${encodeURIComponent(token)}" target="_blank" rel="noreferrer">Open AI Video Studio ↗</a></div>`;$('previewLatestScript').onclick=()=>openScript(script.id);return}if(recent){const events=recent.events||[];const last=events.at(-1);const response=recent.assistant_response||'';const meaningful=events.filter(event=>event.metadata?.tool||/Finished |verified|created|opened|moved|saved|deleted|sent|search/i.test(event.detail||''));const status=recent.state==='completed'?'✓ Task completed':recent.state==='failed'?'Task needs attention':'Waiting for approval';card.innerHTML=`<h3>${status}</h3><div class="result-request"><b>You asked</b><br>${esc(recent.request||'Task request')}</div><div><div class="eyebrow" style="font-size:9px;margin-bottom:5px">JARVIS result</div><div class="result-response">${esc(response||last?.detail||'No final response was recorded for this task.')}</div></div>${meaningful.length?`<details class="result-steps"><summary>${meaningful.length} recorded step${meaningful.length===1?'':'s'}</summary><ul>${meaningful.slice(-8).map(event=>`<li>${esc(event.detail||'Completed')}</li>`).join('')}</ul></details>`:''}<div class="result-actions">${response?'<button class="quiet" id="copyLatestResult" type="button">Copy response</button>':''}<span style="margin-left:auto;color:#718ba3;font-size:10px;align-self:center">${esc(formatTime(recent.updated_at))}</span></div>`;const copy=$('copyLatestResult');if(copy)copy.onclick=async()=>{try{await navigator.clipboard.writeText(response);showMessage('Response copied.')}catch{showMessage('Could not copy the response.',true)}};return}card.innerHTML='<h3>No completed task yet</h3><p>Your latest task request and JARVIS’s full response will appear here once a task finishes.</p>'}
@@ -3050,6 +3069,7 @@
           if(s.voice_volume!=null){syncVoiceVolumeUI(Number(s.voice_volume))}
           if($('customKeepalive')&&s.live_keepalive_seconds!=null)$('customKeepalive').value=s.live_keepalive_seconds;
           if($('customDigestEnabled'))$('customDigestEnabled').checked=s.digest_enabled!==false;
+          if($('customConfirmDiscordSend'))$('customConfirmDiscordSend').checked=!!s.confirm_discord_send;
           if($('customLearnAutopilot'))$('customLearnAutopilot').checked=s.learn_autopilot!==false;
           if($('customMorningHour')&&s.learn_morning_hour!=null)$('customMorningHour').value=s.learn_morning_hour;
           if($('customEveningHour')&&s.learn_evening_hour!=null)$('customEveningHour').value=s.learn_evening_hour;
@@ -3095,6 +3115,7 @@
           voice_volume:Number($('customVoiceVolume')?.value??100),
           live_keepalive_seconds:Number($('customKeepalive')?.value||45),
           digest_enabled:!!$('customDigestEnabled')?.checked,
+          confirm_discord_send:!!$('customConfirmDiscordSend')?.checked,
           learn_autopilot:!!$('customLearnAutopilot')?.checked,
           learn_morning_hour:Number($('customMorningHour')?.value||10),
           learn_evening_hour:Number($('customEveningHour')?.value||20),

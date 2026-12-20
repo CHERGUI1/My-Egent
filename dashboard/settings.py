@@ -113,6 +113,7 @@ def _customization_defaults() -> dict[str, Any]:
         "voice_volume": max(0, min(150, _safe_int("JARVIS_OUTPUT_VOLUME", 100))),
         "live_keepalive_seconds": _safe_int("JARVIS_LIVE_KEEPALIVE_SECONDS", 45),
         "digest_enabled": _safe_bool("JARVIS_DIGEST", True),
+        "confirm_discord_send": _safe_bool("JARVIS_CONFIRM_DISCORD_SEND", False),
         "learn_autopilot": _safe_bool("JARVIS_LEARN_AUTOPILOT", True),
         "learn_morning_hour": _safe_int("JARVIS_LEARN_MORNING_HOUR", 10),
         "learn_evening_hour": _safe_int("JARVIS_LEARN_EVENING_HOUR", 20),

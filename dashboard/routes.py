@@ -758,6 +758,46 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     self.__class__._pc_metrics_cache = (now_mono, pc_metrics)
                 else:
                     pc_metrics = pc_cache[1]
+                # Lightweight mtime-cached outbound sent-message receipts (exact text sent by tools)
+                sent_messages: list[dict[str, Any]] = []
+                try:
+                    audit_path = WORK / "jarvis-audit.jsonl"
+                    if audit_path.is_file():
+                        audit_mtime = audit_path.stat().st_mtime_ns
+                        sm_cache = getattr(self.__class__, "_sent_msg_cache", None)
+                        if isinstance(sm_cache, tuple) and sm_cache[0] == audit_mtime:
+                            sent_messages = sm_cache[1]
+                        else:
+                            outbound_tools = {"send_discord_message", "send_whatsapp_message", "send_telegram_message"}
+                            raw_lines = audit_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                            for ln in reversed(raw_lines[-250:]):
+                                if not any(t in ln for t in outbound_tools):
+                                    continue
+                                try:
+                                    rec = json.loads(ln)
+                                except Exception:
+                                    continue
+                                tname = str(rec.get("tool") or "")
+                                if tname not in outbound_tools:
+                                    continue
+                                cargs = rec.get("call_args") or {}
+                                target_val = str(cargs.get("target") or cargs.get("channel") or cargs.get("recipient") or cargs.get("contact") or cargs.get("chat_id") or "")
+                                text_val = str(cargs.get("message") or cargs.get("text") or cargs.get("content") or "")
+                                attach_val = str(cargs.get("attachment_path") or cargs.get("path") or "")
+                                sent_messages.append({
+                                    "timestamp": str(rec.get("timestamp") or ""),
+                                    "platform": "Discord" if "discord" in tname else ("WhatsApp" if "whatsapp" in tname else "Telegram"),
+                                    "target": target_val[:100],
+                                    "message": text_val[:400],
+                                    "attachment": Path(attach_val).name if attach_val else "",
+                                    "ok": bool(rec.get("ok")),
+                                    "error": str(rec.get("error") or "")[:140],
+                                })
+                                if len(sent_messages) >= 8:
+                                    break
+                            self.__class__._sent_msg_cache = (audit_mtime, sent_messages)
+                except Exception:
+                    sent_messages = []
                 self._respond(HTTPStatus.OK, {
                     "ok": True,
                     "service": {
@@ -780,6 +820,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     "quota_health": quota_health,
                     "timers": timers,
                     "companion": companion,
+                    "sent_messages": sent_messages,
                 })
                 return
 
@@ -2848,6 +2889,13 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     os.environ["JARVIS_DIGEST"] = "1" if dig else "0"
                     _update_env_file("JARVIS_DIGEST", "1" if dig else "0")
                     changed_custom.append(f"digest={dig}")
+
+                if "confirm_discord_send" in body:
+                    cds = bool(body["confirm_discord_send"])
+                    _JARVIS_SETTINGS["confirm_discord_send"] = cds
+                    os.environ["JARVIS_CONFIRM_DISCORD_SEND"] = "1" if cds else "0"
+                    _update_env_file("JARVIS_CONFIRM_DISCORD_SEND", "1" if cds else "0")
+                    changed_custom.append(f"confirm_discord_send={cds}")
 
                 if "learn_autopilot" in body:
                     auto_l = bool(body["learn_autopilot"])

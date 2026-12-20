@@ -61,3 +61,13 @@ def test_editable_draft_approval_only_allows_whitelisted_message_fields(isolated
     assert saved["arguments"]["message"] == "رسالة مصححة قبل الإرسال"
     assert saved["arguments"]["channel"] == "study-chat"
     assert saved.get("draft_edited_by_user") is True
+
+
+def test_confirm_discord_send_toggle_gates_discord_send(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVIS_CONFIRM_DISCORD_SEND", "1")
+    res = tools.execute_tool("send_discord_message", {"target": "Study Chat", "message": "هيا للدراسة"})
+    assert res.get("confirmation_required") is True
+    assert res.get("confirmation_token")
+

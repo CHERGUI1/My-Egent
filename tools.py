@@ -3916,6 +3916,17 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
     if reuse_approved_capture:
         _confirmed = True
     confirmation_needed = name in _CONFIRMATION_REQUIRED_TOOLS
+    if not confirmation_needed and name == "send_discord_message":
+        if os.getenv("JARVIS_CONFIRM_DISCORD_SEND", "0").strip().lower() in {"1", "true", "yes"}:
+            confirmation_needed = True
+        else:
+            try:
+                from dashboard.settings import SETTINGS_FILE, _load_settings
+
+                if SETTINGS_FILE.is_file() and bool(_load_settings().get("confirm_discord_send", False)):
+                    confirmation_needed = True
+            except Exception:
+                pass
     if confirmation_needed and not _confirmed:
 
         _load_pending_confirmations()
