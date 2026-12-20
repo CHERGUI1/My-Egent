@@ -149,11 +149,16 @@ def _select_existing_for_prompt(turns: list[dict[str, Any]], limit: int = 24) ->
     return selected[:limit]
 
 
-def build_extraction_prompt(existing_memories: list[dict[str, Any]], turns: list[dict[str, Any]]) -> str:
+def build_extraction_prompt(
+    existing_memories: list[dict[str, Any]],
+    turns: list[dict[str, Any]],
+    tracked_interests: list[str] | None = None,
+) -> str:
     known_lines = [
         f"- [{m.get('kind')}] {m.get('key')}{' (LOCKED)' if m.get('locked') else ''}: {m.get('value')}"
         for m in existing_memories[:30]
     ]
+    radar_lines = [f"- {t}" for t in (tracked_interests or [])[:15]]
     transcript = "\n".join(_format_turn(turn) for turn in turns)
     return (
         "أنت مستخرج ومنقّح الذاكرة الدائمة الخلفي لمساعد شخصي (جارفيس).\n"
@@ -170,11 +175,14 @@ def build_extraction_prompt(existing_memories: list[dict[str, Any]], turns: list
         "الدليل evidence يجب أن يكون اقتباساً حرفياً من كلام المستخدم (لا من كلام جارفيس): اعتذار جارفيس أو وعده لا يُعتبر دليلاً. "
         "إن لم يصحّح المستخدم شيئاً فأرجع lessons فارغة.\n"
         "7. استخرج أيضاً «علاقات كيانات» خفيفة (`relations`) فقط للتمييز الدقيق بين الأشخاص والأشياء (مثلاً: «أخ محمد أمين» —[يشاهد]→ «سبايدر مان على التلفاز»، أو «محمد أمين» —[يدرس]→ «الهندسة الميكانيكية»)، حتى لا تُخلط تفضيلات العائلة أو الأصدقاء بتفضيلات المستخدم. إن لم توجد علاقة دائمة واضحة فأرجع `relations` فارغة.\n"
-        "8. أخرج JSON صالحاً فقط بدون أي شرح إضافي، بهذه الصيغة الدقيقة:\n"
+        "8. إذا صرّح المستخدم صراحةً أنه غير مهتم بموضوع موجود في «المواضيع المتابَعة في الرادار» أو أنه لأخيه/لشخص آخر، أضفه في `untrack_interests` مع اقتباس حرفي من كلامه في `evidence`.\n"
+        "9. أخرج JSON صالحاً فقط بدون أي شرح إضافي، بهذه الصيغة الدقيقة:\n"
         '{"facts": [{"op": "ADD|UPDATE|DELETE|NOOP", "kind": "fact|preference|project|habit", "key": "ascii_snake_case_key", "target_key": "existing_key_if_update_or_delete", "value": "قيمة موجزة واضحة بالعربية أو الإنجليزية", "importance": 65, "evidence": "اقتباس قصير من كلام المستخدم"}], '
         '"lessons": [{"scope": "apps|files|discord|telegram|schedule|browser|general", "when": "حالة عامة", "do": "السلوك المطلوب", "verify": "كيف نتحقق", "evidence": "اقتباس حرفي من كلام المستخدم"}], '
-        '"relations": [{"subject": "الفاعل", "subject_type": "person|project|device|place|topic|app|other", "predicate": "العلاقة", "object": "الهدف", "object_type": "person|project|device|place|topic|app|other", "evidence": "اقتباس قصير"}]}\n\n'
+        '"relations": [{"subject": "الفاعل", "subject_type": "person|project|device|place|topic|app|other", "predicate": "العلاقة", "object": "الهدف", "object_type": "person|project|device|place|topic|app|other", "evidence": "اقتباس قصير"}], '
+        '"untrack_interests": [{"topic": "اسم الموضوع من الرادار", "evidence": "اقتباس حرفي من كلام المستخدم"}]}\n\n'
         f"الذكريات الحالية:\n{chr(10).join(known_lines) or '(لا يوجد)'}\n\n"
+        f"المواضيع المتابَعة في الرادار:\n{chr(10).join(radar_lines) or '(لا يوجد)'}\n\n"
         f"الحوار الجديد:\n{transcript}"
     )
 
@@ -373,9 +381,15 @@ def run_memory_extraction(
         user_texts_norm = [
             context_store._normalize_rule_text(str(t.get("user_text") or "")) for t in turns
         ]
+        try:
+            from interest_radar import get_radar as _get_radar
+
+            tracked_topics = [str(it.get("topic") or "") for it in _get_radar().list_all(active_only=True) if it.get("topic")]
+        except Exception:
+            tracked_topics = []
 
         gen_fn = generate or extractor_generate
-        raw_text, usage = gen_fn(build_extraction_prompt(prompt_memories, turns))
+        raw_text, usage = gen_fn(build_extraction_prompt(prompt_memories, turns, tracked_interests=tracked_topics))
         payload = _extract_json_payload(raw_text)
         if payload is None or not isinstance(payload.get("facts"), list):
             log_background_event(
@@ -514,6 +528,30 @@ def run_memory_extraction(
                 else:
                     relations_skipped.append({"reason": str(res.get("error") or "rejected")[:80], "raw": rel["subject"][:50]})
 
+        untracked_interests: list[str] = []
+        raw_untracks = payload.get("untrack_interests")
+        if isinstance(raw_untracks, list):
+            for entry in raw_untracks[:5]:
+                if not isinstance(entry, dict):
+                    continue
+                topic = " ".join(str(entry.get("topic") or "").strip().split())
+                ev = " ".join(str(entry.get("evidence") or "").strip().split())
+                ev_norm = context_store._normalize_rule_text(ev)
+                if len(topic) < 2 or len(ev_norm) < 4:
+                    continue
+                if not any(ev_norm in text for text in user_texts_norm):
+                    continue
+                if dry_run:
+                    untracked_interests.append(topic)
+                    continue
+                try:
+                    from interest_radar import get_radar as _get_radar
+
+                    if _get_radar().untrack(topic):
+                        untracked_interests.append(topic)
+                except Exception:
+                    pass
+
         new_last_id = int(turns[-1]["id"])
         if not dry_run:
             save_extractor_state(new_last_id, now=ts)
@@ -541,7 +579,7 @@ def run_memory_extraction(
         )
         return {
             "ok": True,
-            "updated": bool(saved or updated_items or deleted_items or lessons_saved or relations_saved),
+            "updated": bool(saved or updated_items or deleted_items or lessons_saved or relations_saved or untracked_interests),
             "dry_run": dry_run,
             "scanned_turns": len(turns),
             "last_turn_id": new_last_id,
@@ -550,6 +588,7 @@ def run_memory_extraction(
             "deleted_items": deleted_items,
             "lessons_saved": lessons_saved,
             "relations_saved": relations_saved,
+            "untracked_interests": untracked_interests,
             "skipped": skipped,
             "blocked": blocked,
             "usage": usage,

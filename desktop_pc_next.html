@@ -2821,17 +2821,18 @@
       }catch(e){showMessage(e.message,true)}
     });
     function showPage(name){setTimeout(syncVoiceWave,0);document.querySelectorAll('.page').forEach(page=>page.classList.toggle('active',page.id==='page-'+name));document.querySelectorAll('[data-page]').forEach(button=>button.classList.toggle('active',button.dataset.page===name));if(name==='permissions')loadPermissions();if(name==='memory')loadLearnedReview();if(name==='settings'){loadVoiceSettings();loadCustomizations();loadFolderGrants();loadKeyPool();loadMcpServers();loadWhatsappStatus(true);loadWhatsappGroups()}if(name==='discord')refreshDiscord();if(name==='chat'){loadConversation(false);loadScreenshotHistory()}if(name==='video-studio')initVideoStudio();window.scrollTo({top:0,behavior:'smooth'})}
-    let _memoryReviewCache={memories:[],rules:[],relations:[]};
+    let _memoryReviewCache={memories:[],rules:[],relations:[],interests:[]};
     function renderLearnedReview(){
       const root=$('learnedReviewBody');if(!root)return;
       const q=String($('memorySearchInput')?.value||'').trim().toLowerCase();
       const match=txt=>!q||String(txt||'').toLowerCase().includes(q);
-      const allMems=_memoryReviewCache.memories||[],allRules=_memoryReviewCache.rules||[],allRels=_memoryReviewCache.relations||[];
+      const allMems=_memoryReviewCache.memories||[],allRules=_memoryReviewCache.rules||[],allRels=_memoryReviewCache.relations||[],allInts=_memoryReviewCache.interests||[];
       const mems=allMems.filter(m=>match(`${m.key} ${m.kind} ${m.value}`));
       const rules=allRules.filter(rl=>match(`${rl.scope} ${rl.when_trigger} ${rl.do_action}`));
       const rels=allRels.filter(rel=>match(`${rel.subject} ${rel.predicate} ${rel.object}`));
+      const ints=allInts.filter(it=>match(`${it.topic} ${(it.keywords||[]).join(' ')} ${it.category||''}`));
       const lockedCount=allMems.filter(m=>m.locked).length;
-      if($('memoryStatsSummary'))$('memoryStatsSummary').textContent=`${allMems.length} memories (${lockedCount} locked) · ${allRules.length} lessons · ${allRels.length} relations`;
+      if($('memoryStatsSummary'))$('memoryStatsSummary').textContent=`${allMems.length} memories (${lockedCount} locked) · ${allInts.length} radar · ${allRules.length} lessons · ${allRels.length} relations`;
       const memHtml=mems.length?mems.map(m=>{
         const locked=!!m.locked;
         const srcBadge=m.source==='extractor'?'🤖 Auto':'🎙️ Saved';
@@ -2845,7 +2846,8 @@
         return `<div class="custom-list-row" style="gap:10px;padding:10px 12px;align-items:flex-start"><div style="min-width:0;flex:1;display:grid;gap:4px"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><b class="mono">#${rl.id}</b><span class="pill mono" style="font-size:10px;padding:2px 7px">${esc(rl.scope)}</span><span style="font-size:11px;color:${isVer?'var(--emerald)':'var(--amber)'}">${isVer?'✓ معتمدة (verified)':'• مقترحة (candidate)'}</span></div><div dir="auto" style="font-size:12.5px;line-height:1.5;color:var(--text-primary)"><b>متى:</b> ${esc(rl.when_trigger)}<br><b>افعل:</b> ${esc(rl.do_action)}</div></div><div style="display:flex;gap:6px;flex-shrink:0">${isVer?'':`<button type="button" class="btn btn-sm btn-quiet" data-rule-approve="${rl.id}" title="اعتماد هذه القاعدة فوراً">✓ اعتماد</button>`}<button type="button" class="btn btn-sm btn-danger" data-rule-del="${rl.id}" title="حذف القاعدة">حذف</button></div></div>`;
       }).join(''):'<div class="mission-empty" style="padding:14px">لا توجد دروس سلوكية محفوظة بعد.</div>';
       const relHtml=rels.length?rels.map(rel=>`<div class="custom-list-row" style="gap:10px;padding:9px 12px"><span dir="auto" style="min-width:0;flex:1;font-size:12.5px"><b>${esc(rel.subject)}</b> <span style="color:var(--violet-soft)">—[${esc(rel.predicate)}]→</span> <b>${esc(rel.object)}</b></span><button type="button" class="btn btn-sm btn-danger" data-rel-del="${rel.id}" title="حذف العلاقة">حذف</button></div>`).join(''):'<div class="mission-empty" style="padding:14px">لا توجد علاقات كيانات بعد (ستُستخرج تلقائياً من حواراتك القادمة).</div>';
-      root.innerHTML=`<section class="panel" style="display:grid;gap:10px"><div class="panel-head" style="margin-bottom:0"><div><div class="eyebrow">Stored Facts &amp; Preferences</div><h3 class="section-title" style="font-size:15px">الذكريات المحفوظة (${mems.length})</h3></div></div><div style="display:grid;gap:8px">${memHtml}</div></section><div style="display:grid;gap:14px"><section class="panel" style="display:grid;gap:10px"><div class="panel-head" style="margin-bottom:0"><div><div class="eyebrow">Learned Behavioral Rules</div><h3 class="section-title" style="font-size:15px">الدروس السلوكية (${rules.length})</h3></div></div><div style="display:grid;gap:8px">${rulesHtml}</div></section><section class="panel" style="display:grid;gap:10px"><div class="panel-head" style="margin-bottom:0"><div><div class="eyebrow">SQLite Knowledge Graph</div><h3 class="section-title" style="font-size:15px">علاقات الكيانات (${rels.length})</h3></div></div><div style="display:grid;gap:8px">${relHtml}</div></section></div>`;
+      const intsHtml=ints.length?ints.map(it=>`<div class="custom-list-row" style="gap:10px;padding:9px 12px"><div style="min-width:0;flex:1"><div dir="auto" style="font-size:13px"><b>${esc(it.topic||'')}</b> <span class="pill mono" style="font-size:10px;padding:1px 6px">${esc(it.category||'general')}</span></div><small dir="auto" style="color:var(--text-muted)">${esc((it.keywords||[]).slice(0,3).join(' · '))}</small></div><button type="button" class="btn btn-sm btn-danger" data-int-del="${esc(it.topic||'')}" title="إيقاف أخبار هذا الموضوع">إيقاف المتابعة</button></div>`).join(''):'<div class="mission-empty" style="padding:14px">لا توجد مواضيع متابَعة في الرادار حالياً.</div>';
+      root.innerHTML=`<section class="panel" style="display:grid;gap:10px"><div class="panel-head" style="margin-bottom:0"><div><div class="eyebrow">Stored Facts &amp; Preferences</div><h3 class="section-title" style="font-size:15px">الذكريات المحفوظة (${mems.length})</h3></div></div><div style="display:grid;gap:8px">${memHtml}</div></section><div style="display:grid;gap:14px"><section class="panel" style="display:grid;gap:10px"><div class="panel-head" style="margin-bottom:0"><div><div class="eyebrow">Proactive News Radar</div><h3 class="section-title" style="font-size:15px">الاهتمامات المتابَعة في الرادار (${ints.length})</h3></div></div><div style="display:grid;gap:8px">${intsHtml}</div></section><section class="panel" style="display:grid;gap:10px"><div class="panel-head" style="margin-bottom:0"><div><div class="eyebrow">Learned Behavioral Rules</div><h3 class="section-title" style="font-size:15px">الدروس السلوكية (${rules.length})</h3></div></div><div style="display:grid;gap:8px">${rulesHtml}</div></section><section class="panel" style="display:grid;gap:10px"><div class="panel-head" style="margin-bottom:0"><div><div class="eyebrow">SQLite Knowledge Graph</div><h3 class="section-title" style="font-size:15px">علاقات الكيانات (${rels.length})</h3></div></div><div style="display:grid;gap:8px">${relHtml}</div></section></div>`;
     }
     async function loadLearnedReview(){
       const root=$('learnedReviewBody');if(!root)return;
@@ -2857,6 +2859,7 @@
           memories:Array.isArray(d.memories)?d.memories:[],
           rules:Array.isArray(d.rules)?d.rules:[],
           relations:Array.isArray(d.relations)?d.relations:[],
+          interests:Array.isArray(d.interests)?d.interests:[],
         };
         renderLearnedReview();
       }catch(e){root.innerHTML=`<section class="panel"><div class="mission-empty" style="padding:14px">${esc(e.message)}</div></section>`}
@@ -2873,6 +2876,7 @@
         else if(btn.dataset.ruleApprove){r=await api('/api/rules/approve',{method:'POST',body:JSON.stringify({id:Number(btn.dataset.ruleApprove)})})}
         else if(btn.dataset.ruleDel){r=await api('/api/rules/delete',{method:'POST',body:JSON.stringify({id:Number(btn.dataset.ruleDel)})})}
         else if(btn.dataset.relDel){r=await api('/api/relations/delete',{method:'POST',body:JSON.stringify({id:Number(btn.dataset.relDel)})})}
+        else if(btn.dataset.intDel){r=await api('/api/interests/delete',{method:'POST',body:JSON.stringify({topic:btn.dataset.intDel})})}
         else{btn.disabled=false;return}
         const d=await r.json();if(!r.ok||!d.ok)throw new Error(d.error||'Action failed');
         showMessage(d.message||'Updated.');await loadLearnedReview();

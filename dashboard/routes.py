@@ -869,11 +869,18 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
             if clean_path == "/api/memory/review" and self._authorized():
                 import context_store as _cstore
 
+                try:
+                    from interest_radar import get_radar as _get_radar
+
+                    radar_interests = _get_radar().list_all(active_only=True)
+                except Exception:
+                    radar_interests = []
                 self._respond(HTTPStatus.OK, {
                     "ok": True,
                     "memories": _cstore.list_memories(limit=50),
                     "rules": _cstore.list_learned_rules(limit=30),
                     "relations": _cstore.list_relations(limit=30),
+                    "interests": radar_interests,
                 })
                 return
 
@@ -2617,6 +2624,22 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     self._respond(HTTPStatus.OK, {"ok": True, "message": f"تم حذف الذكرى «{key}»."})
                 else:
                     self._respond(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Memory '{key}' not found."})
+                return
+
+            if clean_path == "/api/interests/delete":
+                if not self._authorized():
+                    return
+                from interest_radar import get_radar as _get_radar
+
+                topic = str(body.get("topic") or "").strip()
+                if not topic:
+                    self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Topic is required."})
+                    return
+                removed = _get_radar().untrack(topic)
+                self._respond(
+                    HTTPStatus.OK if removed else HTTPStatus.NOT_FOUND,
+                    {"ok": removed, "message": f"تم إيقاف متابعة «{topic}» في الرادار." if removed else f"Topic '{topic}' not found."},
+                )
                 return
 
             if clean_path == "/api/relations/delete":

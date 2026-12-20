@@ -206,13 +206,41 @@ class InterestRadar:
             return item
 
     def untrack(self, topic: str) -> bool:
+        """Remove a tracked topic by exact match, normalized substring, or token overlap."""
+        import context_store
+
+        raw = str(topic or "").strip()
+        if not raw:
+            return False
+        q_norm = context_store._normalize_rule_text(raw)
+        q_tokens = set(context_store._distinctive_tokens(raw))
         with _LOCK:
             interests = self._read()
-            new = [i for i in interests if i["topic"].lower() != topic.lower()]
-            if len(new) == len(interests):
+            kept: list[dict[str, Any]] = []
+            removed_topics: list[str] = []
+            for item in interests:
+                t_raw = str(item.get("topic") or "")
+                t_norm = context_store._normalize_rule_text(t_raw)
+                kw_norm = " ".join(context_store._normalize_rule_text(str(k)) for k in (item.get("keywords") or []))
+                t_tokens = set(context_store._distinctive_tokens(t_raw))
+                exact = t_raw.lower() == raw.lower() or (q_norm and q_norm == t_norm)
+                substr = bool(q_norm and len(q_norm) >= 3 and (q_norm in t_norm or t_norm in q_norm or q_norm in kw_norm))
+                overlap = bool(q_tokens and t_tokens and (len(q_tokens & t_tokens) >= min(2, len(q_tokens)) and (len(q_tokens & t_tokens) / len(q_tokens)) >= 0.6))
+                if exact or substr or overlap:
+                    removed_topics.append(t_raw)
+                else:
+                    kept.append(item)
+            if not removed_topics:
                 return False
-            self._write(new)
-            return True
+            self._write(kept)
+        log_background_event(
+            "interest_radar",
+            "interest_untracked",
+            ok=True,
+            detail=f"query={raw!r} removed={removed_topics}",
+            data={"query": raw, "removed": removed_topics},
+        )
+        return True
 
     def list_all(self, active_only: bool = True) -> list[dict[str, Any]]:
         with _LOCK:
@@ -315,7 +343,11 @@ def _radar_loop() -> None:
     # Wait 60 seconds after startup before the first scan to avoid startup lag
     time.sleep(60)
     radar = get_radar()
+    from modules.core.gaming_mode import skip_if_enabled
     while True:
+        if skip_if_enabled("interest_radar"):
+            time.sleep(30)
+            continue
         try:
             discoveries = radar.scan_for_updates()
             if discoveries:

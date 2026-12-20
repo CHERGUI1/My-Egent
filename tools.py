@@ -2540,7 +2540,7 @@ TOOL_DECLARATIONS = [
             },
             {
                 "name": "track_interest",
-                "description": "Register a personal topic, hobby, game, or project that the user is interested in (e.g. 'GTA 6 news and leaks', 'making GTA 6 clips', 'AI tools'). Jarvis will periodically monitor news and surface updates proactively.",
+                "description": "Register a topic to monitor proactively for news ONLY when the user explicitly asks to follow/track updates on it (e.g. 'تابع أخبار X'). NEVER call this automatically just because the user played a TV video, cartoon, movie, or asked a one-off question.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
@@ -2571,7 +2571,7 @@ TOOL_DECLARATIONS = [
             },
             {
                 "name": "untrack_interest",
-                "description": "Remove a topic from Jarvis's proactive radar when the user is no longer interested.",
+                "description": "Immediately remove a topic from Jarvis's proactive news radar whenever the user says they are not interested, it belongs to someone else (e.g. their brother), or asks to stop updates about it. Accepts partial names (e.g. 'Sonic Boom' removes 'Sonic Boom series').",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
