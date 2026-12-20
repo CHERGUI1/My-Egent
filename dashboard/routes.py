@@ -738,7 +738,26 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 except Exception as exc:
                     print(f"[dashboard] companion overview failed: {type(exc).__name__}: {exc}")
 
-                status = get_system_status()
+                # Lightweight non-blocking PC metrics (never calls psutil.process_iter, which
+                # opens handles to every process and causes anti-cheat/FPS stutters in games).
+                now_mono = time.monotonic()
+                pc_cache = getattr(self.__class__, "_pc_metrics_cache", None)
+                ttl = 15.0 if companion.get("gaming_mode") else 3.0
+                if not isinstance(pc_cache, tuple) or (now_mono - pc_cache[0]) >= ttl:
+                    try:
+                        mem_pct = psutil.virtual_memory().percent
+                        disk_free = round(psutil.disk_usage(str(Path.cwd().anchor)).free / 1024**3, 1)
+                        cpu_pct = psutil.cpu_percent(interval=None)
+                        pc_metrics = {
+                            "cpu_percent": round(cpu_pct, 1),
+                            "memory_percent": round(mem_pct, 1),
+                            "disk_free_gib": disk_free,
+                        }
+                    except Exception:
+                        pc_metrics = {"cpu_percent": None, "memory_percent": None, "disk_free_gib": None}
+                    self.__class__._pc_metrics_cache = (now_mono, pc_metrics)
+                else:
+                    pc_metrics = pc_cache[1]
                 self._respond(HTTPStatus.OK, {
                     "ok": True,
                     "service": {
@@ -756,11 +775,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                         "whatsapp": whatsapp_state,
                         **({"android": android_state} if android_state is not None else {}),
                     },
-                    "pc": {
-                        "cpu_percent": status.get("cpu_percent"),
-                        "memory_percent": status.get("memory_percent"),
-                        "disk_free_gib": status.get("disk_free_gib"),
-                    },
+                    "pc": pc_metrics,
                     "api_usage": api_usage,
                     "quota_health": quota_health,
                     "timers": timers,

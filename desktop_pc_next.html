@@ -1271,6 +1271,7 @@
       .workspace { margin-left: var(--sidebar-collapsed-w); padding: 14px; }
       .top-link { display: none; }
     }
+    body.gaming-low-gpu *, body.gaming-low-gpu { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
   </style>
 </head>
 <body data-state="idle">
@@ -2265,8 +2266,20 @@
       }
       window.addEventListener('resize', resizeOrb);
 
-      let orbT = 0;
+      let orbT = 0, orbRaf = 0, gamingModeActive = false;
+      function orbShouldAnimate() {
+        return !gamingModeActive && !document.hidden;
+      }
+      function syncOrbLoop() {
+        if (orbShouldAnimate()) {
+          if (!orbRaf) orbRaf = requestAnimationFrame(animateOrb);
+        } else if (orbRaf) {
+          cancelAnimationFrame(orbRaf);
+          orbRaf = 0;
+        }
+      }
       function animateOrb() {
+        orbRaf = 0;
         const st = orbCanvas.dataset.state || 'idle';
         const cfg = ORB_PALETTES[st] || ORB_PALETTES.idle;
         orbT += 0.016 * cfg.speed;
@@ -2343,7 +2356,7 @@
         }
 
         octx.restore();
-        requestAnimationFrame(animateOrb);
+        if (orbShouldAnimate()) orbRaf = requestAnimationFrame(animateOrb);
       }
 
       // ======================================================================
@@ -2377,16 +2390,16 @@
     async function decide(tokenValue,decision,button){button.disabled=true;button.textContent=decision==='approve'?'Running…':'Rejecting…';try{const response=await api('/api/permissions/'+decision,{method:'POST',body:JSON.stringify({token:tokenValue})});const data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'Could not update the approval.');showMessage(decision==='approve'?(data.message||'Approved. The result is recorded.'):'Rejected. The action was not run.');await refreshAll();}catch(error){showMessage(error.message,true);button.disabled=false;button.textContent=decision==='approve'?'Approve & run':'Reject'}}
     function showMessage(message,isError=false){const banner=$('errorBanner');banner.style.display='block';banner.textContent=message;banner.style.borderColor=isError?'#63313d':'#246050';banner.style.background=isError?'#27131b':'#0e261f';banner.style.color=isError?'#ffc0c8':'#a5efd2';setTimeout(()=>banner.style.display='none',5000)}
     const voiceWave={es:null,hist:new Array(96).fill(0),cur:0,src:'m',phase:0,raf:0};
-    function voiceWaveWanted(){const page=$('page-overview');return !document.hidden&&!!page&&page.classList.contains('active')}
+    function voiceWaveWanted(){const page=$('page-overview');return !gamingModeActive&&!document.hidden&&!!page&&page.classList.contains('active')}
     function syncVoiceWave(){const want=voiceWaveWanted();if(want&&!voiceWave.es&&typeof EventSource!=='undefined'){const es=new EventSource('/api/audio/level-stream?token='+encodeURIComponent(token));es.onmessage=event=>{try{const data=JSON.parse(event.data);voiceWaveInput(Number(data.m)||0,Number(data.s)||0)}catch{}};voiceWave.es=es}else if(!want&&voiceWave.es){voiceWave.es.close();voiceWave.es=null;voiceWave.hist.fill(0);voiceWave.cur=0;voiceWaveLabel('');drawVoiceWave()}}
     function voiceWaveLabel(src){const el=$('voiceWaveLabel');if(!el)return;el.textContent=src==='s'?'JARVIS':src==='m'?'You':'';el.classList.toggle('show',!!src);el.classList.toggle('jarvis',src==='s')}
     function voiceWaveInput(mic,speaker){const level=Math.max(mic,speaker);voiceWave.src=speaker>mic?'s':'m';voiceWave.cur+=(level-voiceWave.cur)*0.5;voiceWave.hist.push(voiceWave.cur);voiceWave.hist.shift();voiceWaveLabel(level>0.04?voiceWave.src:'');if(!voiceWave.raf)voiceWave.raf=requestAnimationFrame(voiceWaveFrame)}
     function voiceWaveFrame(){voiceWave.raf=0;voiceWave.phase+=0.35;drawVoiceWave();if(voiceWave.hist.some(v=>v>0.01))voiceWave.raf=requestAnimationFrame(voiceWaveFrame)}
     function drawVoiceWave(){const canvas=$('voiceWave');if(!canvas)return;const ratio=window.devicePixelRatio||1,w=canvas.clientWidth,h=canvas.clientHeight;if(!w||!h)return;if(canvas.width!==Math.round(w*ratio)||canvas.height!==Math.round(h*ratio)){canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio)}const ctx=canvas.getContext('2d');ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,w,h);const styles=getComputedStyle(document.body),color=(voiceWave.src==='s'?styles.getPropertyValue('--emerald'):styles.getPropertyValue('--violet-soft')).trim()||'#C084FC',mid=h/2,amp=h/2-4,n=voiceWave.hist.length,step=w/(n-1);ctx.lineWidth=1.6;ctx.lineJoin='round';ctx.strokeStyle=color;ctx.fillStyle=color;ctx.globalAlpha=.16;ctx.beginPath();for(let i=0;i<n;i++){const y=mid-voiceWave.hist[i]*amp;i?ctx.lineTo(i*step,y):ctx.moveTo(0,y)}for(let i=n-1;i>=0;i--)ctx.lineTo(i*step,mid+voiceWave.hist[i]*amp);ctx.closePath();ctx.fill();ctx.globalAlpha=.95;ctx.shadowColor=color;ctx.shadowBlur=6;ctx.beginPath();for(let i=0;i<n;i++){const y=mid+voiceWave.hist[i]*amp*Math.sin(i*1.15+voiceWave.phase);i?ctx.lineTo(i*step,y):ctx.moveTo(0,y)}ctx.stroke();ctx.shadowBlur=0;ctx.globalCompositeOperation='destination-in';const fade=ctx.createLinearGradient(0,0,w,0);fade.addColorStop(0,'rgba(0,0,0,0)');fade.addColorStop(.18,'rgba(0,0,0,1)');fade.addColorStop(.82,'rgba(0,0,0,1)');fade.addColorStop(1,'rgba(0,0,0,0)');ctx.fillStyle=fade;ctx.fillRect(0,0,w,h);ctx.globalCompositeOperation='source-over'}
-    document.addEventListener('visibilitychange',syncVoiceWave);
+    document.addEventListener('visibilitychange',()=>{syncVoiceWave();syncOrbLoop();reschedulePolls()});
     window.addEventListener('resize',()=>{if(!voiceWave.raf)drawVoiceWave()});
     setTimeout(()=>{drawVoiceWave();syncVoiceWave()},0);
-    function renderGamingMode(on){const btn=$('gamingButton');if(!btn)return;btn.classList.toggle('gaming-on',!!on);$('gamingBtnText').textContent=on?'🎮 Gaming Mode: ON — اضغط للإيقاف':'🎮 Gaming Mode: OFF';btn.title=on?'Gaming mode is ON: radar, proactive suggestions, digest, health report and phone-inbox polling are paused. Voice, Telegram, email shield, TV and reminders still run.':'Start gaming mode (pauses non-essential background work)'}
+    function renderGamingMode(on){const active=!!on,changed=active!==gamingModeActive;gamingModeActive=active;document.body.classList.toggle('gaming-low-gpu',active);const btn=$('gamingButton');if(btn){btn.classList.toggle('gaming-on',active);$('gamingBtnText').textContent=active?'🎮 Gaming Mode: ON — اضغط للإيقاف':'🎮 Gaming Mode: OFF';btn.title=active?'Gaming mode is ON: HUD 60fps orb, blur, audio stream, background watchers, and high-frequency polling are paused; Python priority lowered for max FPS.':'Start gaming mode (lowers CPU/GPU usage for max game FPS)'}if(changed){syncVoiceWave();syncOrbLoop();reschedulePolls()}}
     async function toggleGamingMode(){const btn=$('gamingButton'),next=!btn.classList.contains('gaming-on');btn.disabled=true;try{const response=await api('/api/companion/gaming',{method:'POST',body:JSON.stringify({enabled:next})}),data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'Could not change gaming mode.');renderGamingMode(!!data.gaming_mode);showMessage(data.gaming_mode?'Gaming mode ON — background work paused.':'Gaming mode OFF — background work resumed.')}catch(error){showMessage(error.message,true)}finally{btn.disabled=false}}
     async function refreshAll(){try{const [overviewResponse,tasksResponse,pendingResponse,feedResponse]=await Promise.all([api('/api/overview'),api('/api/tasks'),api('/api/permissions/pending'),api('/api/jarvis/live-feed')]);
         if(pendingResponse.ok){const data=await pendingResponse.json();renderPending(data.pending||[])}
@@ -3047,7 +3060,14 @@
     document.querySelectorAll('#customAccentSwatches .accent-swatch').forEach(btn=>btn.onclick=()=>applyHudAppearance(btn.dataset.accent,$('customHudDensity')?.value||'comfortable'));
     if($('rejectAllPending'))$('rejectAllPending').onclick=async()=>{const btn=$('rejectAllPending');btn.disabled=true;try{const r=await api('/api/permissions/reject-all',{method:'POST',body:'{}'});const d=await r.json();if(!r.ok||!d.ok)throw new Error(d.error||'Failed to reject pending actions');showMessage(`Rejected ${d.rejected||0} pending approval(s).`);await refreshAll()}catch(e){showMessage(e.message,true)}finally{btn.disabled=false}};
     try{const savedAcc=localStorage.getItem('jarvis.hud.accent'),savedDens=localStorage.getItem('jarvis.hud.density');if(savedAcc||savedDens)applyHudAppearance(savedAcc||'violet',savedDens||'comfortable')}catch(_){}
-    function tick(){const d=new Date();$('clock').textContent=d.toLocaleDateString([], {weekday:'long',month:'long',day:'numeric'})+' · '+d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'})}resizeOrb();requestAnimationFrame(animateOrb);tick();setInterval(tick,1000);loadVoiceSettings();loadCustomizations();refreshAll();refreshFolderAccessRequests();setInterval(refreshAll,2500);setInterval(refreshFolderAccessRequests,1000);
+    let _refreshTimer=null,_folderPollTimer=null;
+    function reschedulePolls(){
+      clearInterval(_refreshTimer);clearInterval(_folderPollTimer);
+      const lowPower=gamingModeActive||document.hidden;
+      _refreshTimer=setInterval(refreshAll,lowPower?15000:2500);
+      _folderPollTimer=setInterval(refreshFolderAccessRequests,lowPower?8000:1000);
+    }
+    function tick(){const d=new Date();$('clock').textContent=d.toLocaleDateString([], {weekday:'long',month:'long',day:'numeric'})+' · '+d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'})}resizeOrb();syncOrbLoop();tick();setInterval(tick,1000);loadVoiceSettings();loadCustomizations();refreshAll();refreshFolderAccessRequests();reschedulePolls();
   })();
   </script>
 </body>

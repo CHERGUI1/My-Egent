@@ -8,7 +8,8 @@ from dashboard import settings as dash_settings
 from modules.core import task_orchestrator as orchestrator
 
 
-def test_audio_manager_output_volume_scales_and_mutes_pcm() -> None:
+def test_audio_manager_output_volume_scales_and_mutes_pcm(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("JARVIS_OUTPUT_VOLUME", raising=False)
     audio = AudioManager()
     assert audio.output_volume_percent == 100
 
