@@ -110,6 +110,7 @@ def _customization_defaults() -> dict[str, Any]:
         "browser_channel": os.getenv("JARVIS_BROWSER_CHANNEL", "msedge").strip().lower() or "msedge",
         "speech_rms_threshold": _safe_int("JARVIS_SPEECH_RMS_THRESHOLD", 450),
         "input_gain": _safe_float("JARVIS_INPUT_GAIN", 4.0),
+        "voice_volume": max(0, min(150, _safe_int("JARVIS_OUTPUT_VOLUME", 100))),
         "live_keepalive_seconds": _safe_int("JARVIS_LIVE_KEEPALIVE_SECONDS", 45),
         "digest_enabled": _safe_bool("JARVIS_DIGEST", True),
         "learn_autopilot": _safe_bool("JARVIS_LEARN_AUTOPILOT", True),

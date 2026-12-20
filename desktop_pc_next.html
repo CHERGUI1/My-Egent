@@ -449,6 +449,12 @@
     }
     .btn-danger:hover:not(:disabled) { background: rgba(244, 63, 94, 0.22) !important; }
 
+    .btn-quiet.gaming-on {
+      background: rgba(251,191,36,.16);
+      border-color: #fbbf24;
+      color: #fbbf24;
+      font-weight: 600;
+    }
     .btn-quiet {
       background: rgba(255, 255, 255, 0.03) !important;
       border-color: var(--border-subtle) !important;
@@ -569,6 +575,12 @@
       height: 100%;
       display: block;
     }
+
+    .voice-wave-wrap { position: relative; width: 100%; max-width: 320px; height: 46px; margin: 0 0 10px; }
+    #voiceWave { width: 100%; height: 100%; display: block; }
+    .voice-wave-label { position: absolute; right: 2px; top: 0; font-size: 9px; letter-spacing: .08em; text-transform: uppercase; color: var(--violet-soft); opacity: 0; transition: opacity .25s; pointer-events: none; }
+    .voice-wave-label.show { opacity: .85; }
+    .voice-wave-label.jarvis { color: var(--emerald); }
 
     .orb-center-label {
       position: absolute;
@@ -1301,6 +1313,9 @@
     <div class="topbar-right">
       <a class="top-link" href="/desktop" id="oldUiLink">Classic panel</a>
       <span id="serviceState" class="service-pill"><i class="led"></i>Checking…</span>
+      <button id="gamingButton" class="btn btn-quiet" type="button" title="Gaming mode: pauses non-essential background work">
+        <span id="gamingBtnText">🎮 Gaming Mode: OFF</span>
+      </button>
       <button id="micButton" class="btn btn-quiet" type="button">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
         <span id="micBtnText">Mic</span>
@@ -1379,6 +1394,15 @@
               <span class="orb-name">JARVIS</span>
               <span id="orbStateLabel">Standby</span>
             </div>
+          </div>
+          <div class="voice-wave-wrap" aria-label="Live voice level">
+            <canvas id="voiceWave" aria-hidden="true"></canvas>
+            <span id="voiceWaveLabel" class="voice-wave-label mono"></span>
+          </div>
+          <div class="quick-vol-row" style="display:flex;align-items:center;gap:8px;width:100%;margin-top:4px;padding:6px 10px;border:1px solid var(--border-subtle);border-radius:10px;background:rgba(255,255,255,.02)">
+            <button id="quickVoiceMuteBtn" type="button" class="btn btn-sm btn-quiet" title="Mute / Unmute JARVIS voice" style="padding:3px 7px;min-width:34px">🔊</button>
+            <input id="quickVoiceVolume" type="range" min="0" max="150" step="5" value="100" aria-label="JARVIS voice volume" style="flex:1;accent-color:var(--violet)" />
+            <span id="quickVoiceVolumeVal" class="mono" style="font-size:11px;min-width:36px;text-align:right">100%</span>
           </div>
           <div id="modelPill" class="pill violet mono">Voice model · —</div>
           <div id="connections" class="connection-row" aria-label="Connections"></div>
@@ -1778,6 +1802,9 @@
               <option value="balanced">Balanced</option>
               <option value="quiet">Quiet (Focus)</option>
             </select>
+          </label>
+          <label class="custom-field">JARVIS Voice Volume (<span id="customVoiceVolumeVal" class="mono">100</span>%)
+            <input id="customVoiceVolume" type="range" min="0" max="150" step="5" value="100" />
           </label>
           <label class="custom-field">Microphone Input Gain (<span id="customInputGainVal" class="mono">4</span>x)
             <input id="customInputGain" type="range" min="1" max="8" step="0.5" value="4" />
@@ -2349,10 +2376,22 @@
     async function decideFolderAccess(requestId,decision,button){button.disabled=true;try{const response=await api('/api/folder-policy/requests/decision',{method:'POST',headers:{'X-Jarvis-Session-Token':window.JARVIS_FOLDER_POLICY_SESSION_TOKEN||''},body:JSON.stringify({request_id:requestId,decision})});const data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'Folder request could not be processed.');showMessage(decision==='reject'?'Decision saved. JARVIS is recording the rejection.':'Decision saved. JARVIS is executing the prepared action.');await refreshFolderAccessRequests();const finalEvent=await waitForFolderDecision(requestId);if(finalEvent){const label=finalEvent.decision==='executed'?'نُفِّذ':finalEvent.decision==='rejected'?'رُفض':finalEvent.decision==='no_effect'?'لم يحدث تغيير':finalEvent.decision==='expired'?'انتهت المهلة':'فشل التنفيذ';const summary=finalEvent.result?.summary||'';const items=finalEvent.result?.items||[];const count=items.length?` (${items.filter(item=>item.ok).length}/${items.length} عنصر ناجح)`:'';showMessage(`${label}${count}${summary?`: ${summary}`:''}`,finalEvent.decision==='execution_failed'||finalEvent.decision==='expired'||items.some(item=>!item.ok))}else{showMessage('Decision saved. JARVIS is still processing it; the result will appear in Permission history.')}await refreshFolderAccessRequests();await loadPermissions();await refreshAll()}catch(error){button.disabled=false;showMessage(error.message,true)}}
     async function decide(tokenValue,decision,button){button.disabled=true;button.textContent=decision==='approve'?'Running…':'Rejecting…';try{const response=await api('/api/permissions/'+decision,{method:'POST',body:JSON.stringify({token:tokenValue})});const data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'Could not update the approval.');showMessage(decision==='approve'?(data.message||'Approved. The result is recorded.'):'Rejected. The action was not run.');await refreshAll();}catch(error){showMessage(error.message,true);button.disabled=false;button.textContent=decision==='approve'?'Approve & run':'Reject'}}
     function showMessage(message,isError=false){const banner=$('errorBanner');banner.style.display='block';banner.textContent=message;banner.style.borderColor=isError?'#63313d':'#246050';banner.style.background=isError?'#27131b':'#0e261f';banner.style.color=isError?'#ffc0c8':'#a5efd2';setTimeout(()=>banner.style.display='none',5000)}
+    const voiceWave={es:null,hist:new Array(96).fill(0),cur:0,src:'m',phase:0,raf:0};
+    function voiceWaveWanted(){const page=$('page-overview');return !document.hidden&&!!page&&page.classList.contains('active')}
+    function syncVoiceWave(){const want=voiceWaveWanted();if(want&&!voiceWave.es&&typeof EventSource!=='undefined'){const es=new EventSource('/api/audio/level-stream?token='+encodeURIComponent(token));es.onmessage=event=>{try{const data=JSON.parse(event.data);voiceWaveInput(Number(data.m)||0,Number(data.s)||0)}catch{}};voiceWave.es=es}else if(!want&&voiceWave.es){voiceWave.es.close();voiceWave.es=null;voiceWave.hist.fill(0);voiceWave.cur=0;voiceWaveLabel('');drawVoiceWave()}}
+    function voiceWaveLabel(src){const el=$('voiceWaveLabel');if(!el)return;el.textContent=src==='s'?'JARVIS':src==='m'?'You':'';el.classList.toggle('show',!!src);el.classList.toggle('jarvis',src==='s')}
+    function voiceWaveInput(mic,speaker){const level=Math.max(mic,speaker);voiceWave.src=speaker>mic?'s':'m';voiceWave.cur+=(level-voiceWave.cur)*0.5;voiceWave.hist.push(voiceWave.cur);voiceWave.hist.shift();voiceWaveLabel(level>0.04?voiceWave.src:'');if(!voiceWave.raf)voiceWave.raf=requestAnimationFrame(voiceWaveFrame)}
+    function voiceWaveFrame(){voiceWave.raf=0;voiceWave.phase+=0.35;drawVoiceWave();if(voiceWave.hist.some(v=>v>0.01))voiceWave.raf=requestAnimationFrame(voiceWaveFrame)}
+    function drawVoiceWave(){const canvas=$('voiceWave');if(!canvas)return;const ratio=window.devicePixelRatio||1,w=canvas.clientWidth,h=canvas.clientHeight;if(!w||!h)return;if(canvas.width!==Math.round(w*ratio)||canvas.height!==Math.round(h*ratio)){canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio)}const ctx=canvas.getContext('2d');ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,w,h);const styles=getComputedStyle(document.body),color=(voiceWave.src==='s'?styles.getPropertyValue('--emerald'):styles.getPropertyValue('--violet-soft')).trim()||'#C084FC',mid=h/2,amp=h/2-4,n=voiceWave.hist.length,step=w/(n-1);ctx.lineWidth=1.6;ctx.lineJoin='round';ctx.strokeStyle=color;ctx.fillStyle=color;ctx.globalAlpha=.16;ctx.beginPath();for(let i=0;i<n;i++){const y=mid-voiceWave.hist[i]*amp;i?ctx.lineTo(i*step,y):ctx.moveTo(0,y)}for(let i=n-1;i>=0;i--)ctx.lineTo(i*step,mid+voiceWave.hist[i]*amp);ctx.closePath();ctx.fill();ctx.globalAlpha=.95;ctx.shadowColor=color;ctx.shadowBlur=6;ctx.beginPath();for(let i=0;i<n;i++){const y=mid+voiceWave.hist[i]*amp*Math.sin(i*1.15+voiceWave.phase);i?ctx.lineTo(i*step,y):ctx.moveTo(0,y)}ctx.stroke();ctx.shadowBlur=0;ctx.globalCompositeOperation='destination-in';const fade=ctx.createLinearGradient(0,0,w,0);fade.addColorStop(0,'rgba(0,0,0,0)');fade.addColorStop(.18,'rgba(0,0,0,1)');fade.addColorStop(.82,'rgba(0,0,0,1)');fade.addColorStop(1,'rgba(0,0,0,0)');ctx.fillStyle=fade;ctx.fillRect(0,0,w,h);ctx.globalCompositeOperation='source-over'}
+    document.addEventListener('visibilitychange',syncVoiceWave);
+    window.addEventListener('resize',()=>{if(!voiceWave.raf)drawVoiceWave()});
+    setTimeout(()=>{drawVoiceWave();syncVoiceWave()},0);
+    function renderGamingMode(on){const btn=$('gamingButton');if(!btn)return;btn.classList.toggle('gaming-on',!!on);$('gamingBtnText').textContent=on?'🎮 Gaming Mode: ON — اضغط للإيقاف':'🎮 Gaming Mode: OFF';btn.title=on?'Gaming mode is ON: radar, proactive suggestions, digest, health report and phone-inbox polling are paused. Voice, Telegram, email shield, TV and reminders still run.':'Start gaming mode (pauses non-essential background work)'}
+    async function toggleGamingMode(){const btn=$('gamingButton'),next=!btn.classList.contains('gaming-on');btn.disabled=true;try{const response=await api('/api/companion/gaming',{method:'POST',body:JSON.stringify({enabled:next})}),data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'Could not change gaming mode.');renderGamingMode(!!data.gaming_mode);showMessage(data.gaming_mode?'Gaming mode ON — background work paused.':'Gaming mode OFF — background work resumed.')}catch(error){showMessage(error.message,true)}finally{btn.disabled=false}}
     async function refreshAll(){try{const [overviewResponse,tasksResponse,pendingResponse,feedResponse]=await Promise.all([api('/api/overview'),api('/api/tasks'),api('/api/permissions/pending'),api('/api/jarvis/live-feed')]);
         if(pendingResponse.ok){const data=await pendingResponse.json();renderPending(data.pending||[])}
         if(tasksResponse.ok){const data=await tasksResponse.json();latestTasks=data.all_tasks||[];const active=latestTasks.find(t=>['running','queued'].includes(t.state)||(t.state==='awaiting_confirmation'&&(pending.length+folderAccessRequests.length)>0));renderMission(active||latestTasks[0]||null);}
-        if(overviewResponse.ok){overview=await overviewResponse.json();const svc=overview.service||{};const state=svc.state||'stopped';const hasPending=(pending.length+folderAccessRequests.length)>0;const activeTask=(latestTasks.find(t=>['running','queued'].includes(t.state)||(t.state==='awaiting_confirmation'&&hasPending))||null);const actualState=hasPending?'approval':(activeTask?'working':state);setState(actualState);$('serviceState').innerHTML=`<i class="led ${statusLed(state)}"></i>${esc(stateLabel[state]||state)}`;$('serviceButton').textContent=['listening','working','speaking','connecting','starting','reconnecting'].includes(state)?'Stop JARVIS':'Start JARVIS';const taskModel=svc.task_model||{};const taskModelActive=['working','awaiting_confirmation'].includes(taskModel.state);$('modelPill').textContent=taskModelActive?`Task model · ${taskModel.provider||'provider'} · ${taskModel.model||'selecting'}`:(state==='listening'||state==='working'||state==='speaking'?`Active voice model · ${svc.active_model||'unknown'}`:`Voice model · ${svc.configured_live_model||'not configured'}`);$('micButton').textContent=overview.microphone_muted?'Unmute microphone':'Mute microphone';$('micButton').classList.toggle('danger',!!overview.microphone_muted);$('micButton').classList.toggle('quiet',!overview.microphone_muted);renderConnections(overview.connections||{});renderUsage(overview.pc||{});renderOverviewTimers(overview.timers||[]);renderNextApiUsage(overview.api_usage||{},overview.quota_health||[]);}
+        if(overviewResponse.ok){overview=await overviewResponse.json();const svc=overview.service||{};const state=svc.state||'stopped';const hasPending=(pending.length+folderAccessRequests.length)>0;const activeTask=(latestTasks.find(t=>['running','queued'].includes(t.state)||(t.state==='awaiting_confirmation'&&hasPending))||null);const actualState=hasPending?'approval':(activeTask?'working':state);setState(actualState);$('serviceState').innerHTML=`<i class="led ${statusLed(state)}"></i>${esc(stateLabel[state]||state)}`;$('serviceButton').textContent=['listening','working','speaking','connecting','starting','reconnecting'].includes(state)?'Stop JARVIS':'Start JARVIS';const taskModel=svc.task_model||{};const taskModelActive=['working','awaiting_confirmation'].includes(taskModel.state);$('modelPill').textContent=taskModelActive?`Task model · ${taskModel.provider||'provider'} · ${taskModel.model||'selecting'}`:(state==='listening'||state==='working'||state==='speaking'?`Active voice model · ${svc.active_model||'unknown'}`:`Voice model · ${svc.configured_live_model||'not configured'}`);$('micButton').textContent=overview.microphone_muted?'Unmute microphone':'Mute microphone';$('micButton').classList.toggle('danger',!!overview.microphone_muted);$('micButton').classList.toggle('quiet',!overview.microphone_muted);renderConnections(overview.connections||{});renderGamingMode(!!(overview.companion||{}).gaming_mode);renderUsage(overview.pc||{});renderOverviewTimers(overview.timers||[]);renderNextApiUsage(overview.api_usage||{},overview.quota_health||[]);}
         if(feedResponse.ok){const feed=await feedResponse.json();renderLatestResult(feed.scripts||[],latestTasks);renderExchange(latestTasks)}if($('page-chat').classList.contains('active'))loadConversation(false)
       }catch(error){showMessage('Cannot refresh JARVIS status: '+error.message,true)}}
     function renderLatestResult(scripts,tasks=[]){const script=scripts&&scripts[0];const recent=tasks.find(task=>['completed','failed','awaiting_confirmation'].includes(task.state));const card=$('resultCard');if(script&&(!recent||new Date(recent.updated_at).getTime()<script.created_at*1000)){card.innerHTML=`<h3>🎬 ${esc(script.title||'Saved video script')}</h3><p>AI Video Studio · ~${esc(script.duration||'—')} seconds · ${esc(new Date((script.created_at||0)*1000).toLocaleString())}</p><div class="result-actions"><button class="quiet" id="previewLatestScript" type="button">Preview script</button><a class="quiet" href="/desktop?token=${encodeURIComponent(token)}" target="_blank" rel="noreferrer">Open AI Video Studio ↗</a></div>`;$('previewLatestScript').onclick=()=>openScript(script.id);return}if(recent){const events=recent.events||[];const last=events.at(-1);const response=recent.assistant_response||'';const meaningful=events.filter(event=>event.metadata?.tool||/Finished |verified|created|opened|moved|saved|deleted|sent|search/i.test(event.detail||''));const status=recent.state==='completed'?'✓ Task completed':recent.state==='failed'?'Task needs attention':'Waiting for approval';card.innerHTML=`<h3>${status}</h3><div class="result-request"><b>You asked</b><br>${esc(recent.request||'Task request')}</div><div><div class="eyebrow" style="font-size:9px;margin-bottom:5px">JARVIS result</div><div class="result-response">${esc(response||last?.detail||'No final response was recorded for this task.')}</div></div>${meaningful.length?`<details class="result-steps"><summary>${meaningful.length} recorded step${meaningful.length===1?'':'s'}</summary><ul>${meaningful.slice(-8).map(event=>`<li>${esc(event.detail||'Completed')}</li>`).join('')}</ul></details>`:''}<div class="result-actions">${response?'<button class="quiet" id="copyLatestResult" type="button">Copy response</button>':''}<span style="margin-left:auto;color:#718ba3;font-size:10px;align-self:center">${esc(formatTime(recent.updated_at))}</span></div>`;const copy=$('copyLatestResult');if(copy)copy.onclick=async()=>{try{await navigator.clipboard.writeText(response);showMessage('Response copied.')}catch{showMessage('Could not copy the response.',true)}};return}card.innerHTML='<h3>No completed task yet</h3><p>Your latest task request and JARVIS’s full response will appear here once a task finishes.</p>'}
@@ -2721,12 +2760,12 @@
         if(group){const r=await api('/api/whatsapp/watch',{method:'POST',body:JSON.stringify({action:group.dataset.watch==='1'?'watch':'unwatch',jid:group.dataset.jid,name:group.dataset.name})});if(!r.ok)throw new Error('Could not update watched group');await loadWhatsappGroups()}
       }catch(e){showMessage(e.message,true)}
     });
-    function showPage(name){document.querySelectorAll('.page').forEach(page=>page.classList.toggle('active',page.id==='page-'+name));document.querySelectorAll('[data-page]').forEach(button=>button.classList.toggle('active',button.dataset.page===name));if(name==='permissions')loadPermissions();if(name==='settings'){loadVoiceSettings();loadCustomizations();loadFolderGrants();loadKeyPool();loadMcpServers();loadWhatsappStatus(true);loadWhatsappGroups()}if(name==='discord')refreshDiscord();if(name==='chat'){loadConversation(false);loadScreenshotHistory()}if(name==='video-studio')initVideoStudio();window.scrollTo({top:0,behavior:'smooth'})}
+    function showPage(name){setTimeout(syncVoiceWave,0);document.querySelectorAll('.page').forEach(page=>page.classList.toggle('active',page.id==='page-'+name));document.querySelectorAll('[data-page]').forEach(button=>button.classList.toggle('active',button.dataset.page===name));if(name==='permissions')loadPermissions();if(name==='settings'){loadVoiceSettings();loadCustomizations();loadFolderGrants();loadKeyPool();loadMcpServers();loadWhatsappStatus(true);loadWhatsappGroups()}if(name==='discord')refreshDiscord();if(name==='chat'){loadConversation(false);loadScreenshotHistory()}if(name==='video-studio')initVideoStudio();window.scrollTo({top:0,behavior:'smooth'})}
     document.querySelectorAll('.seg-btn').forEach(button=>button.addEventListener('click',()=>{document.querySelectorAll('.seg-btn').forEach(item=>item.classList.toggle('active',item===button));document.querySelectorAll('.seg-pane').forEach(pane=>pane.classList.toggle('active',pane.id==='seg-'+button.dataset.seg))}));
     const settingsTabs=$('settingsSubtabs');if(settingsTabs)settingsTabs.querySelectorAll('[data-sub]').forEach(button=>button.addEventListener('click',()=>{const target=button.dataset.sub;settingsTabs.querySelectorAll('[data-sub]').forEach(item=>item.classList.toggle('active',item===button));document.querySelectorAll('.settings-section').forEach(section=>section.classList.toggle('hidden-sub',target!=='all'&&section.dataset.settingsGroup!==target))}));
     document.querySelectorAll('[data-page],[data-goto]').forEach(button=>button.addEventListener('click',event=>{event.preventDefault();showPage(button.dataset.page||button.dataset.goto)}));$('micButton').onclick=toggleMic;$('serviceButton').onclick=toggleService;$('closeScriptModal').onclick=()=>$('scriptModal').classList.remove('show');$('refreshPermissions').onclick=loadPermissions;
     $('refreshDiscord').onclick=refreshDiscord;$('refreshDiscordMessages').onclick=refreshDiscord;$('discordSearchForm').addEventListener('submit',searchDiscordMessages);$('discordCommandForm').addEventListener('submit',event=>{event.preventDefault();submitDiscordCommand()});$('discordSuggestions').querySelectorAll('[data-discord-command]').forEach(button=>button.onclick=()=>{ $('discordCommand').value=button.dataset.discordCommand;submitDiscordCommand(button.dataset.discordCommand)});$('discordSuggestions').querySelector('[data-discord-action="voice-test"]').onclick=event=>testDiscordVoice(event.currentTarget);$('summarizeDiscord').onclick=()=>submitDiscordCommand('Summarize the recent Discord messages and mentions I can access. Highlight anything that needs my attention.');$('voiceReminderForm').addEventListener('submit',createVoiceReminder);$('conversationForm').addEventListener('submit',sendConversationMessage);$('conversationSearch').addEventListener('input',()=>renderConversation($('conversationSearch').value));$('loadOlderConversation').onclick=()=>loadConversation(true);$('refreshConversation').onclick=()=>loadConversation(false);$('refreshScreenshotHistory').onclick=loadScreenshotHistory;$('conversationInput').addEventListener('keydown',event=>{if(event.key==='Enter'&&(event.ctrlKey||event.metaKey)){event.preventDefault();$('conversationForm').requestSubmit()}});
-    $('micButton').textContent='Checking mic…';$('serviceButton').onclick=toggleService;
+    $('micButton').textContent='Checking mic…';$('serviceButton').onclick=toggleService;$('gamingButton').onclick=toggleGamingMode;
     $('oldUiLink').href='/desktop?token='+encodeURIComponent(token);
     $('scriptModal').addEventListener('click',event=>{if(event.target===$('scriptModal'))$('scriptModal').classList.remove('show')});
     // Video Studio listeners
@@ -2887,6 +2926,7 @@
           if($('customProactiveMode')&&s.proactive_mode)$('customProactiveMode').value=s.proactive_mode;
           if($('customInputGain')&&s.input_gain!=null){$('customInputGain').value=s.input_gain;$('customInputGainVal').textContent=s.input_gain}
           if($('customSpeechRms')&&s.speech_rms_threshold!=null){$('customSpeechRms').value=s.speech_rms_threshold;$('customSpeechRmsVal').textContent=s.speech_rms_threshold}
+          if(s.voice_volume!=null){syncVoiceVolumeUI(Number(s.voice_volume))}
           if($('customKeepalive')&&s.live_keepalive_seconds!=null)$('customKeepalive').value=s.live_keepalive_seconds;
           if($('customDigestEnabled'))$('customDigestEnabled').checked=s.digest_enabled!==false;
           if($('customLearnAutopilot'))$('customLearnAutopilot').checked=s.learn_autopilot!==false;
@@ -2931,6 +2971,7 @@
           proactive_mode:$('customProactiveMode')?.value||'balanced',
           input_gain:Number($('customInputGain')?.value||4),
           speech_rms_threshold:Number($('customSpeechRms')?.value||450),
+          voice_volume:Number($('customVoiceVolume')?.value??100),
           live_keepalive_seconds:Number($('customKeepalive')?.value||45),
           digest_enabled:!!$('customDigestEnabled')?.checked,
           learn_autopilot:!!$('customLearnAutopilot')?.checked,
@@ -2980,6 +3021,26 @@
     if($('saveCustomSettingsBtn'))$('saveCustomSettingsBtn').onclick=saveCustomizations;
     if($('refreshCustomizationBtn'))$('refreshCustomizationBtn').onclick=loadCustomizations;
     if($('testScreenshotCaptureBtn'))$('testScreenshotCaptureBtn').onclick=runTestScreenshotCapture;
+    let _lastNonZeroVoiceVol=100,_voiceVolTimer=null;
+    function syncVoiceVolumeUI(val){
+      const v=Math.max(0,Math.min(150,Math.round(Number(val)||0)));
+      if(v>0)_lastNonZeroVoiceVol=v;
+      if($('quickVoiceVolume'))$('quickVoiceVolume').value=v;
+      if($('quickVoiceVolumeVal'))$('quickVoiceVolumeVal').textContent=v+'%';
+      if($('quickVoiceMuteBtn'))$('quickVoiceMuteBtn').textContent=v===0?'🔇':(v<60?'🔉':'🔊');
+      if($('customVoiceVolume'))$('customVoiceVolume').value=v;
+      if($('customVoiceVolumeVal'))$('customVoiceVolumeVal').textContent=v;
+    }
+    function pushVoiceVolumeLive(val){
+      syncVoiceVolumeUI(val);
+      clearTimeout(_voiceVolTimer);
+      _voiceVolTimer=setTimeout(async()=>{
+        try{await api('/api/settings',{method:'POST',body:JSON.stringify({voice_volume:Math.max(0,Math.min(150,Math.round(Number(val)||0)))})})}catch(_){}
+      },180);
+    }
+    if($('quickVoiceVolume'))$('quickVoiceVolume').oninput=e=>pushVoiceVolumeLive(e.target.value);
+    if($('customVoiceVolume'))$('customVoiceVolume').oninput=e=>pushVoiceVolumeLive(e.target.value);
+    if($('quickVoiceMuteBtn'))$('quickVoiceMuteBtn').onclick=()=>{const cur=Number($('quickVoiceVolume')?.value||0);pushVoiceVolumeLive(cur>0?0:(_lastNonZeroVoiceVol||100))};
     if($('customInputGain'))$('customInputGain').oninput=()=>{if($('customInputGainVal'))$('customInputGainVal').textContent=$('customInputGain').value};
     if($('customSpeechRms'))$('customSpeechRms').oninput=()=>{if($('customSpeechRmsVal'))$('customSpeechRmsVal').textContent=$('customSpeechRms').value};
     if($('customHudDensity'))$('customHudDensity').onchange=()=>applyHudAppearance(currentHudAccent,$('customHudDensity').value);

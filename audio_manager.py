@@ -13,6 +13,8 @@ from collections.abc import AsyncIterator
 import numpy as np
 import sounddevice as sd
 
+from modules.core.audio_level import is_wanted as level_wanted, level_from_rms, publish as publish_level
+
 
 class AudioManager:
     """Bridges sounddevice's callback threads to an asyncio application.
@@ -44,7 +46,8 @@ class AudioManager:
         self._received_audio_chunks = 0
         self._utterances_started = 0
         self._utterances_completed = 0
-        self._input_gain = max(1.0, float(os.getenv("JARVIS_INPUT_GAIN", "1.5")))
+        self._input_gain = max(1.0, min(8.0, float(os.getenv("JARVIS_INPUT_GAIN", "1.5"))))
+        self._output_volume = max(0.0, min(1.5, float(os.getenv("JARVIS_OUTPUT_VOLUME", "100")) / 100.0))
         self._local_barge_in_enabled = os.getenv("JARVIS_LOCAL_BARGE_IN", "0").lower() in {"1", "true", "yes"}
         self._barge_in_threshold = float(os.getenv("JARVIS_BARGE_IN_THRESHOLD", "4500"))
         self._input_device = self._device_from_env("JARVIS_INPUT_DEVICE")
@@ -65,6 +68,22 @@ class AudioManager:
     def is_playing(self) -> bool:
         return self._playing.is_set()
 
+    @property
+    def output_volume_percent(self) -> int:
+        return int(round(self._output_volume * 100.0))
+
+    def set_output_volume(self, percent: float) -> int:
+        """Set JARVIS speaker output volume live (0..150%), independent of Windows master volume."""
+        clamped = max(0.0, min(150.0, float(percent)))
+        self._output_volume = clamped / 100.0
+        return int(round(clamped))
+
+    def set_input_gain(self, gain: float) -> float:
+        """Set microphone digital gain live (1.0..8.0x)."""
+        clamped = round(max(1.0, min(8.0, float(gain))), 1)
+        self._input_gain = clamped
+        return clamped
+
     def diagnostics(self) -> dict[str, float | int | bool]:
         """A lock-free snapshot for periodic, non-real-time diagnostics."""
         return {
@@ -80,6 +99,9 @@ class AudioManager:
 
     def mark_sent(self) -> None:
         self._sent_chunks += 1
+        # The panel wave shows only audio actually streamed to the model, so it
+        # stays flat while PTT is released, the mic is muted, or VAD is idle.
+        publish_level("mic", level_from_rms(self._last_rms))
 
     def mark_model_audio_received(self) -> None:
         self._received_audio_chunks += 1
@@ -218,6 +240,20 @@ class AudioManager:
             take = min(required - len(written), len(self._current))
             written.extend(self._current[:take])
             self._current = self._current[take:]
-        outdata[:] = bytes(written).ljust(required, b"\0")
+        vol = self._output_volume
+        if written and vol <= 0.001:
+            outdata[:] = b"\0" * required
+        elif written and abs(vol - 1.0) > 0.005:
+            pcm = np.frombuffer(bytes(written), dtype=np.int16).astype(np.float32)
+            scaled = np.clip(pcm * vol, -32768, 32767).astype(np.int16).tobytes()
+            outdata[:] = scaled.ljust(required, b"\0")
+        else:
+            outdata[:] = bytes(written).ljust(required, b"\0")
+        if level_wanted():
+            if written:
+                spk = np.frombuffer(bytes(written), dtype=np.int16).astype(np.float32)
+                publish_level("speaker", level_from_rms(float(np.sqrt(np.mean(spk ** 2)))))
+            else:
+                publish_level("speaker", 0.0)
         if not written and not self._current:
             self._playing.clear()

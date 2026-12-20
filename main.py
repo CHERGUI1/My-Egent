@@ -183,7 +183,7 @@ def _claim_voice_instance() -> bool:
         return True
 remember_defaults({
     "voice": os.getenv("JARVIS_VOICE", "Charon"),
-    "browser": BROWSER_PATH or "Brave",
+    "browser": BROWSER_PATH or os.getenv("JARVIS_BROWSER_CHANNEL", "msedge"),
     "permission_profile": os.getenv("JARVIS_PERMISSION_PROFILE", "normal"),
     "input_mode": os.getenv("JARVIS_INPUT_MODE", "both"),
 })
@@ -326,7 +326,7 @@ Capabilities reachable via `delegate_task` (ONLY for these non-direct specialist
 - Specialist Discord Tools (non-direct only): manage_discord_message (pin/unpin/react/edit), create_discord_poll, create_discord_channel/edit_discord_channel, create_discord_thread, speak_discord_voice_channel (one confirmed British-style TTS message then leave), start_discord_live_voice (join a named server/channel and remain listening and answering spoken questions), stop_discord_live_voice, get_discord_status. For joining a Discord voice channel, make ONE single `delegate_task` call — do not also call `send_discord_message`.
 - Riot Games & Valorant: search_riot_friends (to see if a friend is online, check statuses, or inspect friend list).
 - Store Price & Specs Intelligence: check_product_price (to check real-time prices, discounts, stock, and hardware specs for any product at any store like Amazon, BestBuy, Electroplanet, Marjane, etc.).
-- Phone Notifications, Alarms & Calling: send_phone_notification, send_phone_chat_message, send_phone_chat_attachment, set_phone_timer, call_user, schedule_phone_call.
+- Telegram & Messaging: use Telegram or WhatsApp tools when requested (phone companion app tools are disabled).
 - Specialist Desktop, Apps & Files (non-direct only): get_active_window, inspect_screen_selection_or_cursor, list_available_apps, search_installed_apps, launch_discovered_app, search_steam_games, launch_steam_game, prepare_attachment, save_research_report.
 - Deep Reasoning & Background Commands: deep_reasoning, run_background_command, get_background_command_status.
 - Web Browsing Rule: use browser_control for all sites that may need reading or interaction; open_url (direct) is only for a simple handoff to the normal default browser. Never launch Chrome separately for a task that involves navigating a website. Reuse the same browser session and current tab across follow-up requests; do not open a new tab/window unless explicitly asked. For a latest/newest video request, call youtube_latest once, match the requested creator against returned channel names, choose the newest matching result, and call open_video with its exact URL. If there is no confident creator match, ask rather than opening multiple pages. For a recommendation, use youtube_search, choose from the actual returned title/channel/URL list, and open the exact chosen URL with open_video in that same tab. Never claim a video was opened unless the returned URL/title verifies it.
@@ -453,21 +453,40 @@ async def send_microphone(session: object, audio: AudioManager, sound_fx: SoundF
 
         in_speaker_cooldown = (now - last_playback) < 0.45
 
-        # Dynamically reload PTT & input mode settings so UI changes take effect immediately
+        # Dynamically reload PTT, input mode, and audio settings when settings.bin changes (mtime-gated)
         if now - _last_settings_check > 1.0:
             _last_settings_check = now
             try:
-                from dashboard.settings import _load_settings
-                live_cfg = _load_settings()
-                live_in_mode = str(live_cfg.get("input_mode") or os.getenv("JARVIS_INPUT_MODE", "both")).strip().lower()
-                live_ptt_key = str(live_cfg.get("ptt_key") or os.getenv("JARVIS_PTT_KEY", "capslock")).strip().lower()
-                if live_in_mode != input_mode:
-                    input_mode = live_in_mode
-                    print(f"[ptt] Input mode updated live to: {input_mode}")
-                if live_ptt_key != ptt_key_name:
-                    ptt_key_name = live_ptt_key
-                    ptt_vk = VK_KEY_MAP.get(ptt_key_name) if ptt_key_name not in {"0", "none", "off", ""} else None
-                    print(f"[ptt] Hotkey updated live to: {ptt_key_name} (VK: {hex(ptt_vk) if ptt_vk else 'None'})")
+                from dashboard.settings import SETTINGS_FILE, _load_settings
+
+                mtime = SETTINGS_FILE.stat().st_mtime if SETTINGS_FILE.is_file() else 0.0
+                if mtime != getattr(send_microphone, "_last_settings_mtime", -1.0):
+                    send_microphone._last_settings_mtime = mtime  # type: ignore[attr-defined]
+                    live_cfg = _load_settings()
+                    live_in_mode = str(live_cfg.get("input_mode") or os.getenv("JARVIS_INPUT_MODE", "both")).strip().lower()
+                    live_ptt_key = str(live_cfg.get("ptt_key") or os.getenv("JARVIS_PTT_KEY", "capslock")).strip().lower()
+                    if live_in_mode != input_mode:
+                        input_mode = live_in_mode
+                        print(f"[ptt] Input mode updated live to: {input_mode}")
+                    if live_ptt_key != ptt_key_name:
+                        ptt_key_name = live_ptt_key
+                        ptt_vk = VK_KEY_MAP.get(ptt_key_name) if ptt_key_name not in {"0", "none", "off", ""} else None
+                        print(f"[ptt] Hotkey updated live to: {ptt_key_name} (VK: {hex(ptt_vk) if ptt_vk else 'None'})")
+                    if live_cfg.get("voice_volume") is not None:
+                        new_vol = audio.set_output_volume(float(live_cfg["voice_volume"]))
+                        if new_vol != getattr(send_microphone, "_last_voice_vol", None):
+                            send_microphone._last_voice_vol = new_vol  # type: ignore[attr-defined]
+                            print(f"[audio] JARVIS voice volume updated live to: {new_vol}%")
+                    if live_cfg.get("input_gain") is not None:
+                        new_gain = audio.set_input_gain(float(live_cfg["input_gain"]))
+                        if new_gain != getattr(send_microphone, "_last_input_gain", None):
+                            send_microphone._last_input_gain = new_gain  # type: ignore[attr-defined]
+                            print(f"[audio] Mic input gain updated live to: {new_gain:g}x")
+                    if live_cfg.get("speech_rms_threshold") is not None:
+                        new_rms = max(100.0, min(3000.0, float(live_cfg["speech_rms_threshold"])))
+                        if new_rms != threshold:
+                            threshold = new_rms
+                            print(f"[audio] Speech VAD threshold updated live to: {int(threshold)}")
             except Exception:
                 pass
 
@@ -1341,9 +1360,11 @@ async def run_session(
         sound_fx.play("startup")
         sender = asyncio.create_task(send_microphone(session, audio, sound_fx), name="microphone-sender")
         receiver = asyncio.create_task(receive_responses(session, audio, state, sound_fx, mcp_bridge, model), name="live-receiver")
-        inbox_watcher = asyncio.create_task(watch_phone_inbox(session), name="phone-inbox-watcher")
         proactive_watcher = asyncio.create_task(watch_proactive_events(session, audio), name="proactive-watcher")
-        done, pending = await asyncio.wait({sender, receiver, inbox_watcher, proactive_watcher}, return_when=asyncio.FIRST_COMPLETED)
+        session_tasks: set[asyncio.Task[Any]] = {sender, receiver, proactive_watcher}
+        if os.getenv("JARVIS_PHONE_COMPANION_ENABLED", "0").strip().lower() in {"1", "true", "yes"}:
+            session_tasks.add(asyncio.create_task(watch_phone_inbox(session), name="phone-inbox-watcher"))
+        done, pending = await asyncio.wait(session_tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in pending:
             task.cancel()
         for task in done:

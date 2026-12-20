@@ -569,6 +569,12 @@ def _selected_tool_declarations(task: str) -> tuple[list[dict[str, Any]], set[st
             # A single reviewed batch is safer and more reliable than letting
             # the planner stop after an overview or execute only one item.
             allowed = {"configure_discord_server"}
+        if os.getenv("JARVIS_PHONE_COMPANION_ENABLED", "0").strip().lower() not in {"1", "true", "yes"}:
+            allowed.difference_update({
+                "send_phone_chat_message", "send_phone_chat_attachment", "send_phone_notification",
+                "set_phone_timer", "call_user", "schedule_phone_call", "check_phone_inbox",
+                "control_phone", "get_phone_status", "set_android_alarm",
+            })
         declarations = [
             item for item in [*all_declarations, *mcp_declarations]
             if item.get("name") in allowed

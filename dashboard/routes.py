@@ -692,11 +692,14 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 except Exception:
                     whatsapp_state = "unavailable"
 
-                try:
-                    active_devices = [d for d in _device_registry() if not d.get("revoked")]
-                    android_state = "paired" if active_devices else "not_paired"
-                except Exception:
-                    android_state = "unavailable"
+                phone_companion_on = os.getenv("JARVIS_PHONE_COMPANION_ENABLED", "0").strip().lower() in {"1", "true", "yes"}
+                android_state = None
+                if phone_companion_on:
+                    try:
+                        active_devices = [d for d in _device_registry() if not d.get("revoked")]
+                        android_state = "paired" if active_devices else "not_paired"
+                    except Exception:
+                        android_state = "unavailable"
                 try:
                     from modules.core.model_router import DEFAULT_MODELS
                     models = {category.value: name for category, name in DEFAULT_MODELS.items()}
@@ -718,15 +721,20 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     timers = list_local_reminders()
                 except Exception:
                     timers = []
-                companion = {"commitments": [], "checkpoints": [], "proactive_mode": "balanced"}
+                companion = {"commitments": [], "checkpoints": [], "proactive_mode": "balanced", "gaming_mode": False}
+                try:
+                    from modules.core.gaming_mode import is_enabled as _gaming_enabled
+                    companion["gaming_mode"] = _gaming_enabled()
+                except Exception:
+                    pass
                 try:
                     from modules.core.companion_notebook import get_latest_checkpoints, list_commitments
                     from proactive_engine import get_proactive_mode
-                    companion = {
+                    companion.update({
                         "commitments": list_commitments("open", 10),
                         "checkpoints": get_latest_checkpoints(5),
                         "proactive_mode": get_proactive_mode(),
-                    }
+                    })
                 except Exception as exc:
                     print(f"[dashboard] companion overview failed: {type(exc).__name__}: {exc}")
 
@@ -746,7 +754,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                         "openrouter": "ready" if get_openrouter_api_keys() else "not_configured",
                         "discord": discord_state,
                         "whatsapp": whatsapp_state,
-                        "android": android_state,
+                        **({"android": android_state} if android_state is not None else {}),
                     },
                     "pc": {
                         "cpu_percent": status.get("cpu_percent"),
@@ -1557,6 +1565,28 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 return
 
             # ── Jarvis Live Feed (voice actions reflected in panel) ──
+            if clean_path == "/api/audio/level-stream" and self._authorized():
+                from modules.core import audio_level
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                idle_since = time.monotonic()
+                try:
+                    while True:
+                        audio_level.request()
+                        mic, speaker = audio_level.read_levels()
+                        if mic > 0.02 or speaker > 0.02:
+                            idle_since = time.monotonic()
+                        self.wfile.write(('data: {"m":%.3f,"s":%.3f}\n\n' % (mic, speaker)).encode("ascii"))
+                        self.wfile.flush()
+                        # 20 Hz while sound is present, 4 Hz after 2 s of silence.
+                        time.sleep(0.05 if time.monotonic() - idle_since < 2.0 else 0.25)
+                except (BrokenPipeError, ConnectionError, OSError):
+                    pass
+                self.close_connection = True
+                return
+
             if clean_path == "/api/jarvis/live-feed" and self._authorized():
                 feed = {"ok": True, "scripts": [], "audit": [], "discord": {}, "tasks_summary": {}}
                 try:
@@ -1784,6 +1814,7 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 "/api/reminders/action",
                 "/api/companion/commitment",
                 "/api/companion/mode",
+                "/api/companion/gaming",
             }:
                 if not self._authorized():
                     return
@@ -1822,6 +1853,11 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                         self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Choose add, done, or delete."})
                         return
                 else:
+                    if clean_path == "/api/companion/gaming":
+                        from modules.core import gaming_mode
+                        result = gaming_mode.set_enabled(bool(body.get("enabled")), source="panel")
+                        self._respond(HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST, result)
+                        return
                     from proactive_engine import set_proactive_mode
                     result = set_proactive_mode(str(body.get("mode", "")))
                     if result.get("ok"):
@@ -2675,6 +2711,16 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                         os.environ["JARVIS_INPUT_GAIN"] = f"{gain:g}"
                         _update_env_file("JARVIS_INPUT_GAIN", f"{gain:g}")
                         changed_custom.append(f"gain={gain:g}")
+                    except (TypeError, ValueError):
+                        pass
+
+                if "voice_volume" in body:
+                    try:
+                        vol = max(0, min(150, int(round(float(body["voice_volume"])))))
+                        _JARVIS_SETTINGS["voice_volume"] = vol
+                        os.environ["JARVIS_OUTPUT_VOLUME"] = str(vol)
+                        _update_env_file("JARVIS_OUTPUT_VOLUME", str(vol))
+                        changed_custom.append(f"voice_volume={vol}%")
                     except (TypeError, ValueError):
                         pass
 
