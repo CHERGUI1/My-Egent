@@ -453,6 +453,33 @@ def list_learned_rules(scope: str = "", limit: int = 30) -> list[dict[str, Any]]
     return [dict(r) for r in rows]
 
 
+def promote_learned_rule(rule_id: int) -> dict[str, Any]:
+    """Explicitly approve/promote a candidate behavioral rule to verified from the review panel."""
+    try:
+        rid = int(rule_id)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "Invalid rule id."}
+    now = time.time()
+    with _LOCK, _connect() as conn:
+        row = conn.execute("SELECT id, scope, when_trigger, status FROM learned_rules WHERE id=?", (rid,)).fetchone()
+        if row is None:
+            return {"ok": False, "error": f"Rule #{rid} not found."}
+        conn.execute("UPDATE learned_rules SET status='verified', hits=MAX(hits, 3), updated_at=? WHERE id=?", (now, rid))
+    try:
+        from modules.core.background_log import log_background_event
+
+        log_background_event(
+            "learned_rules",
+            "rule_approved",
+            ok=True,
+            detail=f"Approved rule#{rid} [{row['scope']}]: {str(row['when_trigger'])[:80]}",
+            data={"rule_id": rid},
+        )
+    except Exception:
+        pass
+    return {"ok": True, "rule_id": rid, "status": "verified", "message": f"تم اعتماد القاعدة #{rid} كقاعدة مؤكّدة (verified)."}
+
+
 def delete_learned_rule(rule_id_or_query: str | int) -> dict[str, Any]:
     raw = str(rule_id_or_query or "").strip()
     if not raw:
@@ -788,6 +815,40 @@ def list_memories(kind: str | None = None, limit: int = 50) -> list[dict[str, An
         else:
             rows = conn.execute("SELECT kind, key, value, importance, locked, source, updated_at FROM memories ORDER BY locked DESC, importance DESC, updated_at DESC LIMIT ?", (limit,)).fetchall()
     return [dict(r) for r in rows]
+
+
+def set_memory_locked(key: str, kind: str, locked: bool) -> dict[str, Any]:
+    """Lock or unlock a stored memory explicitly from the user review panel."""
+    clean_key = str(key or "").strip()
+    clean_kind = str(kind or "fact").strip().lower() or "fact"
+    if not clean_key:
+        return {"ok": False, "error": "Memory key is required."}
+    lock_int = 1 if locked else 0
+    now_ts = time.time()
+    with _LOCK, _connect() as conn:
+        row = conn.execute("SELECT id, key, kind, value FROM memories WHERE key=? AND kind=?", (clean_key, clean_kind)).fetchone()
+        if row is None:
+            return {"ok": False, "error": f"Memory [{clean_kind}] {clean_key} not found."}
+        conn.execute("UPDATE memories SET locked=?, updated_at=? WHERE id=?", (lock_int, now_ts, int(row["id"])))
+    try:
+        from modules.core.background_log import log_background_event
+
+        log_background_event(
+            "memory",
+            "memory_lock_updated",
+            ok=True,
+            detail=f"[{clean_kind}] {clean_key} locked={bool(lock_int)}",
+            data={"kind": clean_kind, "key": clean_key, "locked": bool(lock_int)},
+        )
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "key": clean_key,
+        "kind": clean_kind,
+        "locked": bool(lock_int),
+        "message": f"{'تم قفل' if lock_int else 'تم فتح قفل'} الذكرى «{clean_key}».",
+    }
 
 
 def delete_memory(key: str, kind: str = "fact", *, confirm_delete: bool = False) -> bool:

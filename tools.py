@@ -2671,6 +2671,17 @@ TOOL_DECLARATIONS += [
                 },
             },
             {
+                "name": "set_gaming_mode",
+                "description": "Turn gaming mode on/off or check it. When on, JARVIS pauses non-essential background work (news radar, proactive suggestions, conversation digest, health report, phone-inbox polling) to save CPU/RAM/FPS. Voice, Telegram, security email watcher, TV control and reminders keep working. Use for 'وضع الألعاب' / 'gaming mode' / 'I'm going to play'.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {"type": "STRING", "description": "'on', 'off' or 'status'."},
+                    },
+                    "required": ["action"],
+                },
+            },
+            {
                 "name": "get_email_watcher_status",
                 "description": "Check whether JARVIS's background read-only email security & priority watcher is configured, running, and how many urgent alerts it has sent.",
             },
@@ -2724,7 +2735,7 @@ _VOICE_TOOL_NAMES = {
     "stop_whatsapp_voice_note", "get_whatsapp_group_digest", "manage_whatsapp_watched_groups",
     "inspect_whatsapp_study_image",
     "send_discord_message", "check_discord_messages", "discord_control", "send_telegram_message", "send_telegram_file", "tv_control",
-    "check_recent_emails", "get_email_watcher_status",
+    "check_recent_emails", "get_email_watcher_status", "set_gaming_mode",
     # Persistent reminders, commitments, memory, routines, interests & video studio
     "local_timer_reminder", "acknowledge_reminder", "save_commitment",
     "update_commitment", "get_companion_briefing",
@@ -3231,7 +3242,20 @@ def list_resolved_decision_ids() -> list[tuple[str, bool]]:
     ]
 
 
-def resolve_decision(request_id: str, approve: bool | str, *, execute: bool = False) -> dict[str, Any]:
+_EDITABLE_DRAFT_FIELDS: dict[str, tuple[str, ...]] = {
+    "send_discord_message": ("message", "content"),
+    "send_whatsapp_message": ("message", "text"),
+    "send_telegram_message": ("message", "text"),
+}
+
+
+def resolve_decision(
+    request_id: str,
+    approve: bool | str,
+    *,
+    execute: bool = False,
+    edited_arguments: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Record a web-panel decision, or execute that recorded decision in JARVIS.
 
     The dashboard calls this without ``execute`` to record the click. The JARVIS
@@ -3322,6 +3346,34 @@ def resolve_decision(request_id: str, approve: bool | str, *, execute: bool = Fa
             record["decision"] = decision
             record["decision_state"] = "decided"
             record["decided_at"] = time.time()
+            # Safe draft-edit ladder: only whitelisted message body fields on outbound message
+            # tools may be edited by the human before approval — recipients/channels/paths/code are immutable.
+            if decision == "approve" and isinstance(edited_arguments, dict):
+                allowed_fields = _EDITABLE_DRAFT_FIELDS.get(str(record.get("name", "")), ())
+                if allowed_fields:
+                    args_copy = dict(record.get("arguments") or {})
+                    applied_fields: list[str] = []
+                    for field in allowed_fields:
+                        if field in edited_arguments and field in args_copy:
+                            new_val = str(edited_arguments[field] or "").strip()[:4000]
+                            if new_val and new_val != str(args_copy.get(field) or ""):
+                                args_copy[field] = new_val
+                                applied_fields.append(field)
+                    if applied_fields:
+                        record["arguments"] = args_copy
+                        record["draft_edited_by_user"] = True
+                        try:
+                            from modules.core.background_log import log_background_event
+
+                            log_background_event(
+                                "approval",
+                                "draft_edited",
+                                ok=True,
+                                detail=f"Edited {record.get('name')} fields={applied_fields}",
+                                data={"tool": record.get("name"), "fields": applied_fields},
+                            )
+                        except Exception:
+                            pass
             rows[clean_id] = record
             _write_pending_confirmation_rows(rows)
         _refresh_pending_confirmation_cache(rows)
@@ -4598,6 +4650,8 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             limit=int(arguments.get("limit") or 10),
             unread_only=bool(arguments.get("unread_only", True)),
         ),
+        "set_gaming_mode": lambda: _set_gaming_mode_tool(str(arguments.get("action", "status"))),
+
         "get_email_watcher_status": lambda: __import__("modules.core.email_watcher", fromlist=["get_email_watcher_status"]).get_email_watcher_status(),
         "search_conversation_history": lambda: __import__("conversation_history").search_history(
             str(arguments.get("query") or ""),
@@ -4647,6 +4701,18 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
 
 
 
+
+
+def _set_gaming_mode_tool(action: str) -> dict[str, Any]:
+    from modules.core import gaming_mode
+    clean = action.strip().lower()
+    if clean in {"on", "enable", "true", "1"}:
+        return gaming_mode.set_enabled(True, source="voice")
+    if clean in {"off", "disable", "false", "0"}:
+        return gaming_mode.set_enabled(False, source="voice")
+    if clean == "status":
+        return gaming_mode.get_status()
+    return {"ok": False, "error": "action must be on, off or status."}
 
 
 def execute_tool(name: str, arguments: dict[str, Any], _confirmed: bool = False) -> dict[str, Any]:

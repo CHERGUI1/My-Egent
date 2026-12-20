@@ -866,6 +866,17 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 })
                 return
 
+            if clean_path == "/api/memory/review" and self._authorized():
+                import context_store as _cstore
+
+                self._respond(HTTPStatus.OK, {
+                    "ok": True,
+                    "memories": _cstore.list_memories(limit=50),
+                    "rules": _cstore.list_learned_rules(limit=30),
+                    "relations": _cstore.list_relations(limit=30),
+                })
+                return
+
             if clean_path == "/api/customization/overview" and self._authorized():
                 from modules.desktop.screen_capture import list_monitors
                 import context_store as _cstore
@@ -2571,6 +2582,60 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 self._respond(status, captured)
                 return
 
+            if clean_path == "/api/rules/approve":
+                if not self._authorized():
+                    return
+                import context_store as _cstore
+
+                res = _cstore.promote_learned_rule(body.get("id"))
+                self._respond(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if clean_path == "/api/memory/lock":
+                if not self._authorized():
+                    return
+                import context_store as _cstore
+
+                res = _cstore.set_memory_locked(
+                    str(body.get("key") or ""),
+                    str(body.get("kind") or "fact"),
+                    bool(body.get("locked", True)),
+                )
+                self._respond(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if clean_path == "/api/memory/delete":
+                if not self._authorized():
+                    return
+                import context_store as _cstore
+
+                key = str(body.get("key") or "").strip()
+                kind = str(body.get("kind") or "fact").strip().lower() or "fact"
+                ok_del = _cstore.delete_memory(key, kind, confirm_delete=True)
+                if ok_del:
+                    log_background_event("memory", "memory_deleted_by_user", ok=True, detail=f"[{kind}] {key}")
+                    self._respond(HTTPStatus.OK, {"ok": True, "message": f"تم حذف الذكرى «{key}»."})
+                else:
+                    self._respond(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Memory '{key}' not found."})
+                return
+
+            if clean_path == "/api/relations/delete":
+                if not self._authorized():
+                    return
+                import context_store as _cstore
+
+                try:
+                    rel_id = int(body.get("id"))
+                except (TypeError, ValueError):
+                    self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid relation id."})
+                    return
+                ok_del = _cstore.delete_relation(rel_id)
+                self._respond(
+                    HTTPStatus.OK if ok_del else HTTPStatus.NOT_FOUND,
+                    {"ok": ok_del, "message": f"تم حذف العلاقة #{rel_id}." if ok_del else "Relation not found."},
+                )
+                return
+
             if clean_path == "/api/rules/delete":
                 if not self._authorized():
                     return
@@ -2606,7 +2671,12 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     self._respond(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "A valid approval token is required."})
                     return
                 from tools import resolve_decision
-                result = resolve_decision(permission_token, clean_path.endswith("/approve"))
+                edited_args = body.get("edited_arguments") if isinstance(body.get("edited_arguments"), dict) else None
+                result = resolve_decision(
+                    permission_token,
+                    clean_path.endswith("/approve"),
+                    edited_arguments=edited_args,
+                )
                 status = HTTPStatus.ACCEPTED if result.get("ok") else HTTPStatus.CONFLICT
                 self._respond(status, result)
                 return
