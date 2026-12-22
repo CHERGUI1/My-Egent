@@ -183,6 +183,28 @@ def test_floating_card_window_renders_all_types_without_tcl_errors() -> None:
             {"id": "t5", "type": "code", "title": "كود", "language": "python", "content": "print('hi')"},
             {"id": "t6", "type": "links", "title": "روابط", "links": [{"label": "MIT", "url": "https://ocw.mit.edu"}]},
             {"id": "t7", "type": "summary", "title": "ملخص", "content": "خلاصة سريعة للمادة."},
+            {
+                "id": "t8",
+                "type": "quiz",
+                "title": "اختبار ميكانيك (5 أسئلة)",
+                "current_index": 0,
+                "questions": [
+                    {
+                        "question": "ما وحدة القوة في النظام الدولي؟",
+                        "options": ["نيوتن", "جول", "واط", "باسكال"],
+                        "correct_index": 0,
+                        "explanation": "القوة تُقاس بالنيوتن (kg·m/s²).",
+                        "selected_index": 0,
+                    },
+                    {
+                        "question": "ما وحدة الطاقة؟",
+                        "options": ["نيوتن", "جول", "فولت"],
+                        "correct_index": 1,
+                        "explanation": "الطاقة تُقاس بالجول.",
+                        "selected_index": None,
+                    },
+                ],
+            },
         ]
         for sample in samples:
             w = hr._FloatingCardWindow(
@@ -220,3 +242,37 @@ def test_floating_card_window_renders_all_types_without_tcl_errors() -> None:
         wa.destroy()
     finally:
         root.destroy()
+
+
+def test_active_pomodoro_is_never_evicted_by_new_cards(tmp_path: Path) -> None:
+    pomo = hc.push_card("بومودورو الدراسة", card_type="pomodoro", duration_minutes=25, work_dir=tmp_path)
+    pid = pomo["card"]["id"]
+    for i in range(7):
+        hc.push_card(f"ملاحظة {i}", f"محتوى {i}", card_type="note", work_dir=tmp_path)
+    active = hc.list_cards(work_dir=tmp_path)
+    assert len(active) == hc.MAX_ACTIVE_CARDS
+    assert any(c["id"] == pid for c in active), "Active Pomodoro must never be evicted!"
+
+
+def test_mcq_quiz_deck_flow_and_sm2_save(tmp_path: Path) -> None:
+    qs = [
+        {"question": f"سؤال {i}", "options": ["أ", "ب", "ج", "د"], "correct_index": 1, "explanation": f"شرح {i}"}
+        for i in range(1, 6)
+    ]
+    res = hc.push_card("اختبار 5 أسئلة", card_type="quiz", questions=qs, work_dir=tmp_path)
+    assert res["ok"] is True
+    qid = res["card"]["id"]
+    assert len(res["card"]["questions"]) == 5
+
+    sel = hc.answer_quiz_card(qid, "select", option_index=1, work_dir=tmp_path)
+    assert sel["ok"] is True and sel["card"]["questions"][0]["selected_index"] == 1
+
+    nxt = hc.answer_quiz_card(qid, "next", work_dir=tmp_path)
+    assert nxt["ok"] is True and nxt["card"]["current_index"] == 1
+
+    rst = hc.answer_quiz_card(qid, "restart", work_dir=tmp_path)
+    assert rst["ok"] is True and rst["card"]["current_index"] == 0
+    assert rst["card"]["questions"][0]["selected_index"] is None
+
+    saved = hc.save_card_to_learning(qid, work_dir=tmp_path)
+    assert saved["ok"] is True

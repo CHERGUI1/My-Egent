@@ -71,6 +71,7 @@ _TYPE_META: dict[str, tuple[str, str, str]] = {
     "code": ("كود", "●", ACCENT_CYAN),
     "links": ("روابط", "●", ACCENT_CYAN),
     "flashcard": ("مراجعة", "●", ACCENT_AMBER),
+    "quiz": ("اختبار MCQ", "●", ACCENT_AMBER),
 }
 
 
@@ -307,11 +308,13 @@ class _FloatingCardWindow:
         on_action: Callable[[dict[str, Any]], None],
         on_decision: Callable[[str, bool, dict[str, Any] | None], None],
         on_local_close: Callable[[str], None],
+        on_relayout: Callable[[], None] | None = None,
     ) -> None:
         self.key = key
         self.on_action = on_action
         self.on_decision = on_decision
         self.on_local_close = on_local_close
+        self.on_relayout = on_relayout
 
         self.win = tk.Toplevel(parent)
         self.win.overrideredirect(True)
@@ -453,16 +456,22 @@ class _FloatingCardWindow:
             )
             close_btn.pack(side=tk.LEFT if rtl else tk.RIGHT)
 
-        # Glowing category badge pill
-        badge = tk.Label(
+        # Glowing rounded category pill badge (no sharp Tk label corners)
+        badge = _PillButton(
             hdr,
-            text=f"●  {badge_label}",
-            font=("Segoe UI", 8, "bold"),
+            f"●  {badge_label}",
+            command=lambda: None,
+            bg_parent=BG_CARD,
+            fill=BG_SURFACE,
+            hover_fill=BG_SURFACE,
             fg=accent,
-            bg=BG_SURFACE,
-            padx=9,
-            pady=3,
+            font=("Segoe UI", 8, "bold"),
+            height=24,
+            padx=10,
+            min_width=44,
+            radius=12,
         )
+        badge.configure(cursor="fleur")
         badge.pack(side=tk.RIGHT if rtl else tk.LEFT)
         self._bind_drag(badge)
 
@@ -478,9 +487,34 @@ class _FloatingCardWindow:
         self._bind_drag(lbl)
 
     def _make_surface_box(self, *, bg: str = BG_SURFACE, pad: int = 12) -> tk.Frame:
-        box = tk.Frame(self.outer, bg=bg, padx=pad, pady=pad, highlightbackground=BORDER_SUBTLE, highlightthickness=1)
+        box = tk.Frame(self.outer, bg=bg, padx=pad, pady=pad)
         box.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
         return box
+
+    def _resize_to_fit(self) -> None:
+        """Dynamically resize this floating window to fit expanded/collapsed content cleanly."""
+        try:
+            self.win.update_idletasks()
+            new_h = max(136, min(560, self.outer.winfo_reqheight() + 34))
+            if self.manually_moved:
+                x = self.win.winfo_x()
+                old_bottom = self.win.winfo_y() + max(self.win.winfo_height(), 136)
+                _, top, _, bottom = _primary_work_area()
+                new_y = max(top + 12, min(bottom - new_h - 12, old_bottom - new_h))
+                self.win.geometry(f"{CARD_WIDTH}x{new_h}+{x}+{new_y}")
+                self._bg_size = (0, 0, "")
+                self._on_configure()
+            elif self.on_relayout is not None:
+                self._bg_size = (0, 0, "")
+                self.on_relayout()
+            else:
+                x = self.win.winfo_x()
+                y = self.win.winfo_y()
+                self.win.geometry(f"{CARD_WIDTH}x{new_h}+{x}+{y}")
+                self._bg_size = (0, 0, "")
+                self._on_configure()
+        except Exception:
+            pass
 
     def update_from_card(self, card: dict[str, Any]) -> None:
         self._is_approval = False
@@ -492,6 +526,8 @@ class _FloatingCardWindow:
                 "c": card.get("content"),
                 "items": card.get("items"),
                 "links": card.get("links"),
+                "qs": card.get("questions"),
+                "qidx": card.get("current_index"),
                 "q": card.get("question"),
                 "a": card.get("answer"),
                 "lang": card.get("language"),
@@ -521,6 +557,8 @@ class _FloatingCardWindow:
 
         if ctype in {"pomodoro", "timer", "stopwatch"}:
             self._build_clock_body(card, cid, ctype, accent)
+        elif ctype == "quiz":
+            self._build_quiz_body(card, cid)
         elif ctype == "checklist":
             self._build_checklist_body(card, cid)
         elif ctype == "flashcard":
@@ -532,8 +570,7 @@ class _FloatingCardWindow:
         else:
             self._build_note_body(card, cid)
 
-        self.win.update_idletasks()
-        self._on_configure()
+        self._resize_to_fit()
 
     def _build_clock_body(self, card: dict[str, Any], cid: str, ctype: str, accent: str) -> None:
         note = str(card.get("content") or "").strip()
@@ -733,6 +770,196 @@ class _FloatingCardWindow:
 
             _bind_row(row, lbl, badge, idx)
 
+    def _build_quiz_body(self, card: dict[str, Any], cid: str) -> None:
+        qs = card.get("questions") or []
+        if not qs:
+            return
+        total = len(qs)
+        cur = max(0, min(total - 1, int(card.get("current_index") or 0)))
+        q = qs[cur]
+        q_text = str(q.get("question") or "")
+        opts = q.get("options") or []
+        correct_idx = int(q.get("correct_index") or 0)
+        selected_idx = q.get("selected_index")
+        explanation = str(q.get("explanation") or "").strip()
+
+        answered_count = sum(1 for item in qs if item.get("selected_index") is not None)
+        score = sum(
+            1 for item in qs
+            if item.get("selected_index") is not None and int(item["selected_index"]) == int(item.get("correct_index") or 0)
+        )
+
+        # Progress + score strip
+        meta = tk.Frame(self.outer, bg=BG_CARD)
+        meta.pack(fill=tk.X, pady=(0, 6))
+        tk.Label(
+            meta,
+            text=f"سؤال {cur + 1} من {total}",
+            font=("Segoe UI", 8, "bold"),
+            fg=ACCENT_AMBER,
+            bg=BG_CARD,
+        ).pack(side=tk.RIGHT)
+        tk.Label(
+            meta,
+            text=f"النتيجة: {score} / {answered_count}" if answered_count else "اختر الإجابة الصحيحة",
+            font=("Segoe UI", 8, "bold"),
+            fg=ACCENT_EMERALD if (answered_count and score == answered_count) else TEXT_MUTED,
+            bg=BG_CARD,
+        ).pack(side=tk.LEFT)
+
+        pbar = _RoundedProgressBar(self.outer, width=CARD_WIDTH - 48, height=6, bg_parent=BG_CARD, accent=ACCENT_AMBER)
+        pbar.pack(fill=tk.X, pady=(0, 10))
+        pbar.set_progress((cur + 1) / float(total), color=ACCENT_EMERALD if answered_count == total else ACCENT_AMBER)
+
+        # Question box
+        q_box = self._make_surface_box(bg=BG_SURFACE, pad=12)
+        rtl_q = _is_arabic_dominant(q_text)
+        tk.Label(
+            q_box,
+            text=q_text,
+            font=("Segoe UI", 10, "bold"),
+            fg=TEXT_MAIN,
+            bg=BG_SURFACE,
+            wraplength=CARD_WIDTH - 72,
+            justify=tk.RIGHT if rtl_q else tk.LEFT,
+            anchor="e" if rtl_q else "w",
+        ).pack(fill=tk.X)
+
+        # Clickable MCQ options
+        opts_frame = tk.Frame(self.outer, bg=BG_CARD)
+        opts_frame.pack(fill=tk.X, pady=(0, 8))
+        letters = ("أ", "ب", "ج", "د", "هـ") if rtl_q else ("A", "B", "C", "D", "E")
+
+        for idx, opt_text in enumerate(opts[:5]):
+            rtl_o = _is_arabic_dominant(opt_text) or rtl_q
+            row_bg = BG_SURFACE
+            fg_col = TEXT_MAIN
+            badge_bg = BG_BTN
+            badge_fg = TEXT_SOFT
+            badge_char = letters[idx] if idx < len(letters) else str(idx + 1)
+
+            if selected_idx is not None:
+                if idx == correct_idx:
+                    row_bg = "#122b23"
+                    fg_col = "#d1fae5"
+                    badge_bg = ACCENT_EMERALD
+                    badge_fg = BG_BOTTOM
+                    badge_char = "✓"
+                elif idx == int(selected_idx):
+                    row_bg = ACCENT_RED_BG
+                    fg_col = "#fecdd3"
+                    badge_bg = ACCENT_RED
+                    badge_fg = TEXT_MAIN
+                    badge_char = "✕"
+                else:
+                    fg_col = TEXT_MUTED
+
+            row = tk.Frame(opts_frame, bg=row_bg, padx=10, pady=7, cursor="hand2" if selected_idx is None else "arrow")
+            row.pack(fill=tk.X, pady=3)
+
+            badge = tk.Label(
+                row,
+                text=badge_char,
+                font=("Segoe UI", 9, "bold"),
+                fg=badge_fg,
+                bg=badge_bg,
+                width=2,
+            )
+            badge.pack(side=tk.RIGHT if rtl_o else tk.LEFT, padx=(8, 0) if rtl_o else (0, 8))
+
+            olbl = tk.Label(
+                row,
+                text=opt_text,
+                font=("Segoe UI", 9, "bold" if selected_idx is not None and idx == correct_idx else "normal"),
+                fg=fg_col,
+                bg=row_bg,
+                wraplength=CARD_WIDTH - 108,
+                justify=tk.RIGHT if rtl_o else tk.LEFT,
+                anchor="e" if rtl_o else "w",
+            )
+            olbl.pack(side=tk.RIGHT if rtl_o else tk.LEFT, fill=tk.X, expand=True)
+
+            if selected_idx is None:
+                def _bind_opt(rf: tk.Frame, ol: tk.Label, bl: tk.Label, i: int) -> None:
+                    def _ent(_e: tk.Event) -> None:
+                        rf.configure(bg=BG_SURFACE_HOVER)
+                        ol.configure(bg=BG_SURFACE_HOVER)
+
+                    def _lv(_e: tk.Event) -> None:
+                        rf.configure(bg=BG_SURFACE)
+                        ol.configure(bg=BG_SURFACE)
+
+                    def _clk(_e: tk.Event) -> None:
+                        self.on_action({"action": "quiz", "card_id": cid, "quiz_action": "select", "option_index": i})
+
+                    for w in (rf, ol, bl):
+                        w.bind("<Enter>", _ent)
+                        w.bind("<Leave>", _lv)
+                        w.bind("<ButtonRelease-1>", _clk)
+
+                _bind_opt(row, olbl, badge, idx)
+
+        if selected_idx is not None and explanation:
+            exp_box = tk.Frame(self.outer, bg="#132030", padx=10, pady=8)
+            exp_box.pack(fill=tk.X, pady=(0, 8))
+            rtl_e = _is_arabic_dominant(explanation)
+            tk.Label(
+                exp_box,
+                text=f"💡 {explanation}",
+                font=("Segoe UI", 8),
+                fg=TEXT_SOFT,
+                bg="#132030",
+                wraplength=CARD_WIDTH - 68,
+                justify=tk.RIGHT if rtl_e else tk.LEFT,
+                anchor="e" if rtl_e else "w",
+            ).pack(fill=tk.X)
+
+        self._status_lbl = tk.Label(self.outer, text="", font=("Segoe UI", 8), fg=ACCENT_EMERALD, bg=BG_CARD, anchor="e")
+        nav = tk.Frame(self.outer, bg=BG_CARD)
+        nav.pack(fill=tk.X)
+
+        if cur < total - 1:
+            _PillButton(
+                nav,
+                "التالي ←",
+                command=lambda: self.on_action({"action": "quiz", "card_id": cid, "quiz_action": "next"}),
+                fill=ACCENT_VIOLET if selected_idx is not None else BG_BTN,
+                hover_fill=ACCENT_VIOLET_HOVER if selected_idx is not None else BG_BTN_HOVER,
+            ).pack(side=tk.LEFT, padx=(0, 6))
+        else:
+            _PillButton(
+                nav,
+                "↺ إعادة",
+                command=lambda: self.on_action({"action": "quiz", "card_id": cid, "quiz_action": "restart"}),
+                fill=ACCENT_EMERALD if answered_count == total else BG_BTN,
+                hover_fill=ACCENT_EMERALD_HOVER if answered_count == total else BG_BTN_HOVER,
+                fg=BG_BOTTOM if answered_count == total else TEXT_MAIN,
+            ).pack(side=tk.LEFT, padx=(0, 6))
+
+        if cur > 0:
+            _PillButton(
+                nav,
+                "→ السابق",
+                command=lambda: self.on_action({"action": "quiz", "card_id": cid, "quiz_action": "prev"}),
+                fill=BG_BTN,
+                hover_fill=BG_BTN_HOVER,
+            ).pack(side=tk.LEFT, padx=(0, 6))
+
+        def _save_quiz() -> None:
+            self.on_action({"action": "save_learning", "card_id": cid})
+            if self._status_lbl is not None:
+                self._status_lbl.configure(text="✓ تم حفظ الأسئلة في بوت التعلّم (SM-2)")
+                self._status_lbl.pack(fill=tk.X, pady=(6, 0))
+                self._resize_to_fit()
+
+        _PillButton(
+            nav,
+            "🧠 حفظ للمراجعة",
+            command=_save_quiz,
+            fill=BG_BTN,
+            hover_fill=BG_BTN_HOVER,
+        ).pack(side=tk.RIGHT)
+
     def _build_flashcard_body(self, card: dict[str, Any], cid: str) -> None:
         question = str(card.get("question") or card.get("content") or "")
         answer = str(card.get("answer") or "")
@@ -752,27 +979,27 @@ class _FloatingCardWindow:
             font=("Segoe UI", 10, "bold"),
             fg=TEXT_MAIN,
             bg=BG_SURFACE,
-            wraplength=CARD_WIDTH - 64,
+            wraplength=CARD_WIDTH - 68,
             justify=tk.RIGHT if _is_arabic_dominant(question) else tk.LEFT,
             anchor="e" if _is_arabic_dominant(question) else "w",
         ).pack(fill=tk.X)
 
-        ans_box = tk.Frame(self.outer, bg="#132222", padx=12, pady=10, highlightbackground=ACCENT_EMERALD, highlightthickness=1)
+        ans_box = tk.Frame(self.outer, bg="#122822", padx=12, pady=10)
         tk.Label(
             ans_box,
-            text="الإجابة",
+            text="✓ الإجابة",
             font=("Segoe UI", 8, "bold"),
             fg=ACCENT_EMERALD,
-            bg="#132222",
+            bg="#122822",
             anchor="e",
         ).pack(fill=tk.X, pady=(0, 4))
         tk.Label(
             ans_box,
             text=answer,
-            font=("Segoe UI", 9),
-            fg=TEXT_MAIN,
-            bg="#132222",
-            wraplength=CARD_WIDTH - 64,
+            font=("Segoe UI", 10),
+            fg="#ecfdf5",
+            bg="#122822",
+            wraplength=CARD_WIDTH - 68,
             justify=tk.RIGHT if _is_arabic_dominant(answer) else tk.LEFT,
             anchor="e" if _is_arabic_dominant(answer) else "w",
         ).pack(fill=tk.X)
@@ -787,14 +1014,14 @@ class _FloatingCardWindow:
                 ans_box.pack(fill=tk.X, pady=(0, 10), before=btns)
             else:
                 ans_box.pack_forget()
-            self.win.update_idletasks()
-            self._on_configure()
+            self._resize_to_fit()
 
         def _save_sm2() -> None:
             self.on_action({"action": "save_learning", "card_id": cid})
             if self._status_lbl is not None:
                 self._status_lbl.configure(text="✓ تم الحفظ في بوت التعلّم (SM-2)")
                 self._status_lbl.pack(fill=tk.X, pady=(6, 0))
+                self._resize_to_fit()
 
         _PillButton(
             btns,
@@ -882,10 +1109,11 @@ class _FloatingCardWindow:
 
     def _build_note_body(self, card: dict[str, Any], cid: str) -> None:
         content = str(card.get("content") or "")
-        line_count = min(10, max(3, content.count("\n") + (len(content) // 42) + 2))
+        line_count = min(11, max(3, content.count("\n") + (len(content) // 42) + 2))
 
-        box = self._make_surface_box(bg=BG_SURFACE, pad=8)
-        txt = scrolledtext.ScrolledText(
+        box = self._make_surface_box(bg=BG_SURFACE, pad=10)
+        # Clean mouse-wheel scrollable Text without clunky Win98 grey scrollbars
+        txt = tk.Text(
             box,
             wrap=tk.WORD,
             font=("Segoe UI", 9),
@@ -895,6 +1123,7 @@ class _FloatingCardWindow:
             bd=0,
             height=line_count,
             width=40,
+            highlightthickness=0,
         )
         txt.pack(fill=tk.BOTH, expand=True)
         txt.tag_configure("rtl", justify="right")
@@ -914,6 +1143,7 @@ class _FloatingCardWindow:
                 if self._status_lbl is not None:
                     self._status_lbl.configure(text="✓ تم النسخ إلى الحافظة")
                     self._status_lbl.pack(fill=tk.X, pady=(6, 0))
+                    self._resize_to_fit()
             except Exception:
                 pass
 
@@ -922,6 +1152,7 @@ class _FloatingCardWindow:
             if self._status_lbl is not None:
                 self._status_lbl.configure(text="✓ تم الحفظ في بوت التعلّم (SM-2)")
                 self._status_lbl.pack(fill=tk.X, pady=(6, 0))
+                self._resize_to_fit()
 
         _PillButton(btns, "📋 نسخ", command=_copy, fill=BG_BTN, hover_fill=BG_BTN_HOVER).pack(side=tk.RIGHT, padx=(6, 0))
         _PillButton(btns, "🧠 احفظ للمراجعة", command=_save_learn, fill=BG_BTN, hover_fill=BG_BTN_HOVER).pack(side=tk.RIGHT)
@@ -1118,10 +1349,11 @@ class FloatingHudManager:
                     on_action=self._handle_card_action,
                     on_decision=self._handle_decision,
                     on_local_close=self._close_local,
+                    on_relayout=self._layout_stack,
                 )
             self._windows[key].update_from_approval(appr)
 
-        for card in cards[:4]:
+        for card in cards[:5]:
             cid = str(card.get("id") or "").strip()
             if not cid:
                 continue
@@ -1134,6 +1366,7 @@ class FloatingHudManager:
                     on_action=self._handle_card_action,
                     on_decision=self._handle_decision,
                     on_local_close=self._close_local,
+                    on_relayout=self._layout_stack,
                 )
             self._windows[key].update_from_card(card)
 
@@ -1160,9 +1393,10 @@ class FloatingHudManager:
             if w is None or w.manually_moved:
                 continue
             w.win.update_idletasks()
-            req_h = max(130, min(460, w.win.winfo_reqheight() + 8))
+            req_h = max(136, min(560, w.outer.winfo_reqheight() + 34))
             x = max(16, right - CARD_WIDTH - 20)
             y = max(top + 16, cursor_y - req_h)
             w.win.geometry(f"{CARD_WIDTH}x{req_h}+{x}+{y}")
+            w._bg_size = (0, 0, "")
             w._on_configure()
             cursor_y = y - CARD_GAP

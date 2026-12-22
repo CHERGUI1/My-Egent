@@ -2645,6 +2645,11 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     t_act = str(body.get("timer_action") or "toggle_pause").strip().lower()
                     add_sec = int(body.get("add_seconds") or 300)
                     res = _hud.control_timer_card(cid, t_act, add_seconds=add_sec, work_dir=WORK)
+                elif act == "quiz":
+                    q_act = str(body.get("quiz_action") or "next").strip().lower()
+                    opt_raw = body.get("option_index")
+                    opt_idx = int(opt_raw) if opt_raw is not None else None
+                    res = _hud.answer_quiz_card(cid, q_act, option_index=opt_idx, work_dir=WORK)
                 elif act == "save_learning":
                     res = _hud.save_card_to_learning(cid, work_dir=WORK)
                 else:

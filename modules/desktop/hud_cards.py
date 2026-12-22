@@ -25,7 +25,11 @@ from modules.core.background_log import log_background_event
 _ROOT = Path(__file__).resolve().parent.parent.parent
 _LOCK = threading.RLock()
 MAX_ACTIVE_CARDS = 5
-VALID_CARD_TYPES = {"note", "summary", "checklist", "pomodoro", "timer", "stopwatch", "code", "links", "flashcard"}
+VALID_CARD_TYPES = {
+    "note", "summary", "checklist", "pomodoro", "timer",
+    "stopwatch", "code", "links", "flashcard", "quiz",
+}
+_PINNED_TYPES = {"pomodoro", "timer", "stopwatch"}
 
 
 def _work_dir(work_dir: Path | None = None) -> Path:
@@ -128,6 +132,45 @@ def _normalize_links(links: Any, fallback_content: str = "") -> list[dict[str, s
     return out[:10]
 
 
+def _normalize_quiz_questions(questions: Any, fallback_content: str = "") -> list[dict[str, Any]]:
+    """Normalize MCQ / interactive quiz questions for a single compact deck card."""
+    out: list[dict[str, Any]] = []
+    if isinstance(questions, list):
+        for entry in questions[:15]:
+            if not isinstance(entry, dict):
+                continue
+            q_text = " ".join(str(entry.get("question") or entry.get("q") or "").split())[:280]
+            raw_opts = entry.get("options") or entry.get("choices") or []
+            opts = [" ".join(str(o or "").split())[:140] for o in raw_opts if str(o or "").strip()][:5]
+            if not q_text or len(opts) < 2:
+                continue
+            ans_idx = entry.get("correct_index")
+            if ans_idx is None:
+                ans_raw = str(entry.get("answer") or entry.get("correct") or "").strip()
+                ans_idx = 0
+                letter_map = {"a": 0, "b": 1, "c": 2, "d": 3, "e": 4, "أ": 0, "ب": 1, "ج": 2, "د": 3}
+                if ans_raw.lower() in letter_map and letter_map[ans_raw.lower()] < len(opts):
+                    ans_idx = letter_map[ans_raw.lower()]
+                else:
+                    for i, opt in enumerate(opts):
+                        if ans_raw and (ans_raw.casefold() == opt.casefold() or ans_raw.casefold() in opt.casefold()):
+                            ans_idx = i
+                            break
+            try:
+                idx_int = max(0, min(len(opts) - 1, int(ans_idx)))
+            except (TypeError, ValueError):
+                idx_int = 0
+            expl = " ".join(str(entry.get("explanation") or entry.get("why") or "").split())[:280]
+            out.append({
+                "question": q_text,
+                "options": opts,
+                "correct_index": idx_int,
+                "explanation": expl,
+                "selected_index": None,
+            })
+    return out
+
+
 def push_card(
     title: str,
     content: str = "",
@@ -135,6 +178,7 @@ def push_card(
     card_type: str = "note",
     items: list[Any] | None = None,
     links: list[Any] | None = None,
+    questions: list[Any] | None = None,
     answer: str = "",
     language: str = "",
     duration_minutes: float | None = None,
@@ -144,9 +188,11 @@ def push_card(
     work_dir: Path | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Create or update a floating desktop HUD card."""
+    """Create or update a floating desktop HUD card (never evicts active timers/pomodoros)."""
     ts = time.time() if now is None else float(now)
     ctype = str(card_type or "note").strip().lower()
+    if ctype == "mcq":
+        ctype = "quiz"
     if ctype not in VALID_CARD_TYPES:
         ctype = "note"
 
@@ -161,6 +207,7 @@ def push_card(
             "code": "كود سريع",
             "links": "روابط مقترحة",
             "flashcard": "بطاقة مراجعة",
+            "quiz": "اختبار سريع (MCQ)",
         }.get(ctype, "بطاقة جارفيس")
 
     cid = re.sub(r"[^A-Za-z0-9_-]", "", str(card_id or ""))[:40] or f"card_{secrets.token_hex(4)}"
@@ -176,7 +223,14 @@ def push_card(
         "auto_close_at": (ts + float(auto_close_seconds)) if float(auto_close_seconds or 0) > 0 else 0.0,
     }
 
-    if ctype == "checklist":
+    if ctype == "quiz":
+        norm_q = _normalize_quiz_questions(questions, fallback_content=clean_content)
+        if not norm_q:
+            return {"ok": False, "error": "Quiz/MCQ card requires a 'questions' list with question, options (2+), and correct_index."}
+        card["questions"] = norm_q
+        card["current_index"] = 0
+        card["content"] = ""
+    elif ctype == "checklist":
         norm_items = _normalize_items(items, fallback_content=clean_content)
         if not norm_items:
             return {"ok": False, "error": "Checklist card requires at least one item."}
@@ -218,8 +272,10 @@ def push_card(
     with _LOCK:
         cards = [c for c in _load_raw(work_dir) if c.get("id") != cid]
         cards.append(card)
-        if len(cards) > MAX_ACTIVE_CARDS:
-            cards = cards[-MAX_ACTIVE_CARDS:]
+        # Never evict active Pomodoro / Timer / Stopwatch cards when trimming old cards!
+        while len(cards) > MAX_ACTIVE_CARDS:
+            drop_idx = next((i for i, c in enumerate(cards[:-1]) if c.get("type") not in _PINNED_TYPES), 0)
+            cards.pop(drop_idx)
         _save_raw(cards, work_dir)
 
     log_background_event(
@@ -347,6 +403,43 @@ def control_timer_card(
         return {"ok": False, "error": "Timer card not found."}
 
 
+def answer_quiz_card(
+    card_id: str,
+    action: str,
+    *,
+    option_index: int | None = None,
+    work_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Handle interactive MCQ quiz card clicks (answer, next, prev, restart)."""
+    act = str(action or "").strip().lower()
+    with _LOCK:
+        cards = _load_raw(work_dir)
+        for card in cards:
+            if card.get("id") == card_id and card.get("type") == "quiz":
+                qs = card.get("questions") or []
+                if not qs:
+                    return {"ok": False, "error": "Quiz card has no questions."}
+                cur = max(0, min(len(qs) - 1, int(card.get("current_index") or 0)))
+                if act == "select":
+                    if option_index is None or not (0 <= option_index < len(qs[cur].get("options") or [])):
+                        return {"ok": False, "error": "Invalid option index."}
+                    qs[cur]["selected_index"] = int(option_index)
+                elif act == "next":
+                    card["current_index"] = min(len(qs) - 1, cur + 1)
+                elif act == "prev":
+                    card["current_index"] = max(0, cur - 1)
+                elif act == "restart":
+                    for q in qs:
+                        q["selected_index"] = None
+                    card["current_index"] = 0
+                else:
+                    return {"ok": False, "error": f"Unsupported quiz action: {act}"}
+                card["updated_at"] = time.time()
+                _save_raw(cards, work_dir)
+                return {"ok": True, "card": card}
+        return {"ok": False, "error": "Quiz card not found."}
+
+
 def save_card_to_learning(card_id: str, *, work_dir: Path | None = None) -> dict[str, Any]:
     """Save a HUD card's content directly into the SM-2 learning bot database."""
     from modules.core import learning_engine as le
@@ -363,6 +456,14 @@ def save_card_to_learning(card_id: str, *, work_dir: Path | None = None) -> dict
         body = "\n".join(lines).strip()
     elif target.get("type") == "flashcard":
         body = f"سؤال: {target.get('question', '')}\nجواب: {target.get('answer', '')}".strip()
+    elif target.get("type") == "quiz":
+        q_lines: list[str] = []
+        for idx, q in enumerate(target.get("questions") or [], 1):
+            opts = q.get("options") or []
+            cidx = int(q.get("correct_index") or 0)
+            ans = opts[cidx] if 0 <= cidx < len(opts) else ""
+            q_lines.append(f"{idx}. {q.get('question', '')} → الإجابة: {ans}")
+        body = "\n".join(q_lines).strip()
     elif target.get("type") == "links":
         lines = [f"- {lk.get('label', '')}: {lk.get('url', '')}" for lk in (target.get("links") or [])]
         body = "\n".join(lines).strip()

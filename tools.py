@@ -724,8 +724,9 @@ TOOL_DECLARATIONS = [
                 "description": (
                     "Display a sleek modern floating HUD card on Sir's Windows desktop right next to JARVIS Pet. "
                     "Use ONLY when Sir explicitly asks to show something in a desktop card, starts a Pomodoro/timer/stopwatch in a card, "
-                    "or asks for an interactive checklist, code snippet, links list, flashcard, or summary card on screen. "
-                    "Supports card_type: 'note' | 'summary' | 'checklist' | 'pomodoro' | 'timer' | 'stopwatch' | 'code' | 'links' | 'flashcard'."
+                    "or asks for an interactive MCQ quiz, checklist, code snippet, links list, flashcard, or summary card on screen. "
+                    "IMPORTANT: For multi-question MCQ quizzes (e.g. 5 MCQ questions), ALWAYS call show_desktop_card ONCE with card_type='quiz' and the full 'questions' array — NEVER spam multiple separate flashcard calls! "
+                    "Supports card_type: 'note' | 'summary' | 'checklist' | 'pomodoro' | 'timer' | 'stopwatch' | 'code' | 'links' | 'flashcard' | 'quiz'."
                 ),
 
                 "parameters": {
@@ -734,13 +735,13 @@ TOOL_DECLARATIONS = [
 
                     "properties": {
 
-                        "title": {"type": "STRING", "description": "Short clear card header (e.g. 'جلسة بومودورو', 'ملخص سريع', 'قائمة المراجعة')."},
+                        "title": {"type": "STRING", "description": "Short clear card header (e.g. 'جلسة بومودورو', 'اختبار ميكانيك (5 أسئلة)', 'قائمة المراجعة')."},
 
-                        "content": {"type": "STRING", "description": "Body text for note/summary/code cards, question front for flashcard, or optional subtitle for timer/stopwatch."},
+                        "content": {"type": "STRING", "description": "Body text for note/summary/code cards, question front for single flashcard, or optional subtitle for timer/stopwatch."},
 
                         "card_type": {
                             "type": "STRING",
-                            "description": "One of: 'note', 'summary', 'checklist', 'pomodoro', 'timer', 'stopwatch', 'code', 'links', 'flashcard'.",
+                            "description": "One of: 'note', 'summary', 'checklist', 'pomodoro', 'timer', 'stopwatch', 'code', 'links', 'flashcard', 'quiz'. Use 'quiz' for any multi-question MCQ set.",
                         },
 
                         "items": {
@@ -753,6 +754,21 @@ TOOL_DECLARATIONS = [
                             "type": "ARRAY",
                             "items": {"type": "STRING"},
                             "description": "List of 'Label | https://...' items when card_type='links'.",
+                        },
+
+                        "questions": {
+                            "type": "ARRAY",
+                            "items": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "question": {"type": "STRING", "description": "Question text."},
+                                    "options": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "2 to 4 answer choices."},
+                                    "correct_index": {"type": "INTEGER", "description": "0-based index of the correct option."},
+                                    "explanation": {"type": "STRING", "description": "Short 1-line explanation shown after answering."},
+                                },
+                                "required": ["question", "options", "correct_index"],
+                            },
+                            "description": "Full list of MCQ questions inside ONE interactive quiz card when card_type='quiz'.",
                         },
 
                         "answer": {
@@ -4221,6 +4237,7 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             card_type=str(arguments.get("card_type", "note")),
             items=arguments.get("items") if isinstance(arguments.get("items"), list) else None,
             links=arguments.get("links") if isinstance(arguments.get("links"), list) else None,
+            questions=arguments.get("questions") if isinstance(arguments.get("questions"), list) else None,
             answer=str(arguments.get("answer", "")),
             language=str(arguments.get("language", "")),
             duration_minutes=arguments.get("duration_minutes"),

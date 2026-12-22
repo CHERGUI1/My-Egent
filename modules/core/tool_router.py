@@ -88,7 +88,7 @@ _TOOL_BILINGUAL_TAGS: dict[str, str] = {
     "mute_system_volume": "اكتم كتم الصامت الصوت mute unmute silence",
     "media_control": "موسيقى اغنية وقف شغل التالي السابق pause play next previous media",
     "set_gaming_mode": "وضع الالعاب العاب جيمينج فريمات gaming mode fps valorant",
-    "show_desktop_card": "بطاقة بطاقه بومودورو برومودورو كرونو ساعة ايقاف تايمر قائمة مهام ملخص كود روابط بطاقة مراجعة في البطاقة card pomodoro timer stopwatch checklist code links flashcard hud",
+    "show_desktop_card": "بطاقة بطاقه بومودورو برومودورو كرونو ساعة ايقاف تايمر قائمة مهام ملخص كود روابط بطاقة مراجعة اختبار اسئلة mcq في البطاقة card pomodoro timer stopwatch checklist code links flashcard quiz mcq hud",
     "dismiss_desktop_card": "اغلق البطاقة اخفي البطاقة امسح البطاقة close hide dismiss card hud",
     "tv_control": "تلفاز تلفزيون تلفزة تيفي يوتيوب اعلان كاست tv smarttv youtube skip ad cast",
     "take_screenshot": "لقطة شاشة صورة الشاشة صور الشاشة screenshot capture screen",
