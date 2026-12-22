@@ -25,6 +25,7 @@ from modules.core.background_log import log_background_event
 _ROOT = Path(__file__).resolve().parent.parent.parent
 _LOCK = threading.RLock()
 MAX_ACTIVE_CARDS = 5
+MAX_ARCHIVED_CARDS = 25
 VALID_CARD_TYPES = {
     "note", "summary", "checklist", "pomodoro", "timer",
     "stopwatch", "code", "links", "flashcard", "quiz",
@@ -45,8 +46,11 @@ def _store_path(work_dir: Path | None = None) -> Path:
     return _work_dir(work_dir) / "hud_cards.json"
 
 
-def _load_raw(work_dir: Path | None = None) -> list[dict[str, Any]]:
-    path = _store_path(work_dir)
+def _archive_path(work_dir: Path | None = None) -> Path:
+    return _work_dir(work_dir) / "hud_cards_archive.json"
+
+
+def _load_json_list(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
     try:
@@ -58,12 +62,37 @@ def _load_raw(work_dir: Path | None = None) -> list[dict[str, Any]]:
     return []
 
 
-def _save_raw(cards: list[dict[str, Any]], work_dir: Path | None = None) -> None:
-    path = _store_path(work_dir)
+def _save_json_list(path: Path, cards: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(cards, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, path)
+
+
+def _load_raw(work_dir: Path | None = None) -> list[dict[str, Any]]:
+    return _load_json_list(_store_path(work_dir))
+
+
+def _save_raw(cards: list[dict[str, Any]], work_dir: Path | None = None) -> None:
+    _save_json_list(_store_path(work_dir), cards)
+
+
+def _archive_cards(dismissed: list[dict[str, Any]], work_dir: Path | None = None) -> None:
+    """Preserve closed cards (checklists with ticks, quizzes, notes) so Sir can reopen them later."""
+    if not dismissed:
+        return
+    ts = time.time()
+    arch_path = _archive_path(work_dir)
+    archived = _load_json_list(arch_path)
+    dismissed_ids = {str(c.get("id")) for c in dismissed}
+    archived = [c for c in archived if str(c.get("id")) not in dismissed_ids]
+    for c in dismissed:
+        copy_c = dict(c)
+        copy_c["archived_at"] = ts
+        archived.append(copy_c)
+    if len(archived) > MAX_ARCHIVED_CARDS:
+        archived = archived[-MAX_ARCHIVED_CARDS:]
+    _save_json_list(arch_path, archived)
 
 
 def _normalize_items(items: Any, fallback_content: str = "") -> list[dict[str, Any]]:
@@ -107,15 +136,22 @@ def list_cards(*, work_dir: Path | None = None, now: float | None = None) -> lis
         return active
 
 
-def summarize_active_cards(*, work_dir: Path | None = None, now: float | None = None) -> dict[str, Any]:
-    """Return live ground-truth state of all currently open desktop HUD cards for JARVIS."""
+def summarize_active_cards(
+    *,
+    include_archived: bool = False,
+    work_dir: Path | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Return live ground-truth state of currently open (and optionally archived) desktop HUD cards."""
     ts = time.time() if now is None else float(now)
     cards = list_cards(work_dir=work_dir, now=ts)
-    if not cards:
+    archived = _load_json_list(_archive_path(work_dir)) if include_archived else []
+    if not cards and not archived:
         return {
             "ok": True,
             "count": 0,
             "cards": [],
+            "archived_cards": [],
             "message": "لا توجد أي بطاقة مفتوحة على سطح المكتب حالياً (0 بطاقات).",
         }
 
@@ -172,11 +208,35 @@ def summarize_active_cards(*, work_dir: Path | None = None, now: float | None = 
             lines.append(f"- [{ctype}] «{title}» (id={cid})")
         enriched.append(item)
 
+    archived_summary: list[dict[str, Any]] = []
+    arch_lines: list[str] = []
+    if archived:
+        for ac in reversed(archived[-8:]):
+            entry = {"id": ac.get("id"), "type": ac.get("type"), "title": ac.get("title")}
+            if ac.get("type") == "checklist":
+                its = ac.get("items") or []
+                done_c = sum(1 for i in its if i.get("done"))
+                entry["done_count"] = done_c
+                entry["total_count"] = len(its)
+                arch_lines.append(f"- [مؤرشفة:{ac.get('type')}] «{ac.get('title')}» (id={ac.get('id')}): مكتمل {done_c}/{len(its)}")
+            else:
+                arch_lines.append(f"- [مؤرشفة:{ac.get('type')}] «{ac.get('title')}» (id={ac.get('id')})")
+            archived_summary.append(entry)
+
+    msg_parts: list[str] = []
+    if enriched:
+        msg_parts.append(f"البطاقات المفتوحة حالياً ({len(enriched)}):\n" + "\n".join(lines))
+    else:
+        msg_parts.append("لا توجد أي بطاقة مفتوحة على سطح المكتب حالياً (0 بطاقات).")
+    if arch_lines:
+        msg_parts.append(f"البطاقات المغلقة السابقة المحفوظة في الأرشيف ({len(arch_lines)}):\n" + "\n".join(arch_lines))
+
     return {
         "ok": True,
         "count": len(enriched),
         "cards": enriched,
-        "message": f"البطاقات المفتوحة حالياً ({len(enriched)}):\n" + "\n".join(lines),
+        "archived_cards": archived_summary,
+        "message": "\n\n".join(msg_parts),
     }
 
 
@@ -370,23 +430,123 @@ def push_card(
 
 
 def dismiss_card(card_id: str = "all", *, work_dir: Path | None = None) -> dict[str, Any]:
-    """Dismiss one HUD card by id or all cards."""
+    """Dismiss one HUD card by id or all cards, archiving them so Sir can restore them later with full state."""
     target = str(card_id or "all").strip()
     with _LOCK:
         cards = _load_raw(work_dir)
         if target.lower() in {"all", "*", ""}:
             removed = len(cards)
+            if cards:
+                _archive_cards(cards, work_dir)
             _save_raw([], work_dir)
-            return {"ok": True, "removed": removed, "message": "تم إغلاق جميع البطاقات العائمة."}
+            return {"ok": True, "removed": removed, "message": "تم إغلاق جميع البطاقات العائمة وحفظها في الأرشيف."}
+        dismissed = [c for c in cards if c.get("id") == target]
         remaining = [c for c in cards if c.get("id") != target]
-        removed = len(cards) - len(remaining)
+        removed = len(dismissed)
         if removed:
+            _archive_cards(dismissed, work_dir)
             _save_raw(remaining, work_dir)
         return {
             "ok": removed > 0,
             "removed": removed,
-            "message": "تم إغلاق البطاقة." if removed else f"لم يتم العثور على البطاقة {target}.",
+            "message": "تم إغلاق البطاقة وحفظ حالتها في الأرشيف." if removed else f"لم يتم العثور على البطاقة {target}.",
         }
+
+
+def restore_archived_card(query: str = "", *, work_dir: Path | None = None, now: float | None = None) -> dict[str, Any]:
+    """Reopen a previously closed HUD card from archive with all checkmarks/quiz progress intact."""
+    ts = time.time() if now is None else float(now)
+    q = str(query or "").strip().casefold()
+    with _LOCK:
+        arch_path = _archive_path(work_dir)
+        archived = _load_json_list(arch_path)
+        if not archived:
+            return {"ok": False, "error": "لا توجد بطاقات سابقة محفوظة في الأرشيف."}
+
+        chosen_idx: int | None = None
+        if not q or q in {"last", "latest", "recent", "الاخيرة", "الأخيرة", "السابقة", "البارحة", "قائمة"}:
+            if "قائمة" in q or "checklist" in q:
+                for i in range(len(archived) - 1, -1, -1):
+                    if archived[i].get("type") == "checklist":
+                        chosen_idx = i
+                        break
+            if chosen_idx is None:
+                chosen_idx = len(archived) - 1
+        else:
+            for i in range(len(archived) - 1, -1, -1):
+                c = archived[i]
+                hay = f"{c.get('id', '')} {c.get('title', '')} {c.get('type', '')}".casefold()
+                if q in hay:
+                    chosen_idx = i
+                    break
+            if chosen_idx is None:
+                # Token overlap match for Arabic/English phrases like "قائمة المراجعة"
+                q_toks = [t for t in re.split(r"\s+", q) if len(t) >= 3]
+                best_i, best_hits = None, 0
+                for i in range(len(archived) - 1, -1, -1):
+                    c = archived[i]
+                    hay = f"{c.get('title', '')} {c.get('type', '')}".casefold()
+                    hits = sum(1 for t in q_toks if t in hay)
+                    if hits > best_hits:
+                        best_hits = hits
+                        best_i = i
+                chosen_idx = best_i if best_i is not None else len(archived) - 1
+
+        card = archived.pop(chosen_idx)
+        card.pop("archived_at", None)
+        card["updated_at"] = ts
+        _save_json_list(arch_path, archived)
+
+        active = [c for c in _load_raw(work_dir) if c.get("id") != card.get("id")]
+        active.append(card)
+        while len(active) > MAX_ACTIVE_CARDS:
+            drop_idx = next((i for i, c in enumerate(active[:-1]) if c.get("type") not in _PINNED_TYPES), 0)
+            active.pop(drop_idx)
+        _save_raw(active, work_dir)
+        return {
+            "ok": True,
+            "card": card,
+            "message": f"تمت استعادة البطاقة «{card.get('title', '')}» بنفس حالتها وعلاماتها السابقة.",
+        }
+
+
+_ORDINAL_MAP = {
+    "1": 0, "first": 0, "الاولى": 0, "الأولى": 0, "الاول": 0, "الأول": 0, "واحد": 0,
+    "2": 1, "second": 1, "الثانية": 1, "الثاني": 1, "اثنين": 1, "الثانيه": 1,
+    "3": 2, "third": 2, "الثالثة": 2, "الثالث": 2, "ثلاثة": 2, "الثالثه": 2,
+    "4": 3, "fourth": 3, "الرابعة": 3, "الرابع": 3, "اربعة": 3, "الرابعه": 3,
+    "5": 4, "fifth": 4, "الخامسة": 4, "الخامس": 4, "خمسة": 4, "الخامسه": 4,
+    "6": 5, "sixth": 5, "السادسة": 5, "السادس": 5,
+    "7": 6, "seventh": 6, "السابعة": 6, "السابع": 6,
+    "8": 7, "eighth": 7, "الثامنة": 7, "الثامن": 7,
+    "9": 8, "ninth": 8, "التاسعة": 8, "التاسع": 8,
+    "10": 9, "tenth": 9, "العاشرة": 9, "العاشر": 9,
+}
+
+
+def _find_checklist_index(items: list[dict[str, Any]], selector: str | int) -> int | None:
+    if isinstance(selector, int):
+        idx = selector - 1 if selector >= 1 else selector
+        return idx if 0 <= idx < len(items) else None
+    raw = str(selector or "").strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        idx = int(raw) - 1
+        return idx if 0 <= idx < len(items) else None
+    low = raw.casefold()
+    # Direct text match first
+    for i, it in enumerate(items):
+        txt = str(it.get("text") or "").casefold()
+        if low == txt or (len(low) >= 2 and low in txt):
+            return i
+    # Check ordinal words like "المهمة الثالثة" or "3"
+    for tok in re.split(r"[\s#:\-]+", low):
+        if tok in _ORDINAL_MAP:
+            idx = _ORDINAL_MAP[tok]
+            if 0 <= idx < len(items):
+                return idx
+    return None
 
 
 def toggle_checklist_item(card_id: str, index: int, *, work_dir: Path | None = None) -> dict[str, Any]:
@@ -500,14 +660,20 @@ def update_card(
     *,
     add_items: list[str] | None = None,
     remove_item: str = "",
+    check_item: str | int | None = None,
+    uncheck_item: str | int | None = None,
+    restore_query: str = "",
     append_content: str = "",
     timer_action: str = "",
     add_minutes: float | None = None,
     work_dir: Path | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Update an already-open desktop HUD card in place (add checklist tasks, extend/break Pomodoro, append note)."""
+    """Update an open desktop HUD card in place (check/uncheck/add/remove tasks, control timer, or restore an archived card)."""
     ts = time.time() if now is None else float(now)
+    if str(restore_query or "").strip():
+        return restore_archived_card(str(restore_query), work_dir=work_dir, now=ts)
+
     with _LOCK:
         cards = _load_raw(work_dir)
         if not cards:
@@ -517,10 +683,9 @@ def update_card(
         if card_id.strip():
             target = next((c for c in cards if c.get("id") == card_id.strip()), None)
         else:
-            # Smart target selection when Sir doesn't specify a card_id
             if timer_action or add_minutes is not None:
                 target = next((c for c in reversed(cards) if c.get("type") in _PINNED_TYPES), None)
-            elif add_items or remove_item:
+            elif add_items or remove_item or check_item is not None or uncheck_item is not None:
                 target = next((c for c in reversed(cards) if c.get("type") == "checklist"), None)
             if target is None:
                 target = cards[-1]
@@ -537,20 +702,36 @@ def update_card(
             return control_timer_card(tid, act, add_seconds=secs, work_dir=work_dir, now=ts)
 
         changed = False
+        action_notes: list[str] = []
         if ctype == "checklist":
             items = list(target.get("items") or [])
+            if check_item not in (None, ""):
+                idx = _find_checklist_index(items, check_item)
+                if idx is None:
+                    return {"ok": False, "error": f"لم أجد المهمة «{check_item}» داخل القائمة."}
+                items[idx]["done"] = True
+                changed = True
+                action_notes.append(f"تم تعليم «{items[idx]['text']}» كمكتملة ✓")
+            if uncheck_item not in (None, ""):
+                idx = _find_checklist_index(items, uncheck_item)
+                if idx is None:
+                    return {"ok": False, "error": f"لم أجد المهمة «{uncheck_item}» داخل القائمة."}
+                items[idx]["done"] = False
+                changed = True
+                action_notes.append(f"تم إلغاء علامة «{items[idx]['text']}»")
             if add_items:
                 for raw in add_items:
                     txt = " ".join(str(raw or "").strip().lstrip("-*•[] ").split())[:220]
                     if txt:
                         items.append({"text": txt, "done": False})
                         changed = True
+                        action_notes.append(f"أُضيفت «{txt}»")
             if remove_item.strip():
-                needle = remove_item.strip().casefold()
-                before = len(items)
-                items = [it for it in items if needle not in str(it.get("text") or "").casefold()]
-                if len(items) < before:
+                idx = _find_checklist_index(items, remove_item)
+                if idx is not None:
+                    removed_txt = items.pop(idx)["text"]
                     changed = True
+                    action_notes.append(f"حُذفت «{removed_txt}»")
             target["items"] = items[:20]
         elif append_content.strip():
             prev = str(target.get("content") or "").strip()
@@ -562,7 +743,8 @@ def update_card(
 
         target["updated_at"] = ts
         _save_raw(cards, work_dir)
-        return {"ok": True, "card": target, "message": f"تم تحديث البطاقة «{target.get('title', '')}» بنجاح."}
+        detail = (" — " + "، ".join(action_notes)) if action_notes else ""
+        return {"ok": True, "card": target, "message": f"تم تحديث البطاقة «{target.get('title', '')}»{detail}."}
 
 
 def answer_quiz_card(

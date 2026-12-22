@@ -825,11 +825,24 @@ TOOL_DECLARATIONS = [
 
                 "description": (
                     "Check the LIVE ground-truth list of currently open floating desktop HUD cards, including remaining Pomodoro/timer time, "
-                    "checked/remaining checklist items, and MCQ quiz score/mistakes. ALWAYS call this before saying whether any card is open "
-                    "or reporting card progress — never guess from conversation memory because Sir can close (X) or click cards directly."
+                    "checked/remaining checklist items, and MCQ quiz score/mistakes. Set include_archived=true to also inspect recently closed cards "
+                    "so Sir can reopen yesterday's checklist with all checkmarks intact. ALWAYS call this before saying whether any card is open."
                 ),
 
-                "parameters": {"type": "OBJECT", "properties": {}},
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "include_archived": {
+                            "type": "BOOLEAN",
+                            "description": "Set true to also list previously closed cards saved in archive.",
+                        },
+
+                    },
+
+                },
 
             },
 
@@ -838,8 +851,10 @@ TOOL_DECLARATIONS = [
                 "name": "update_desktop_card",
 
                 "description": (
-                    "Update an already-open floating desktop card in place without recreating it: add/remove checklist items, "
-                    "append text to a note card, or control a running Pomodoro/timer/stopwatch (pause, resume, extend, start_break, start_focus, reset)."
+                    "Update an already-open floating desktop card in place OR restore a previously closed card from archive: "
+                    "check_item / uncheck_item (by task name or 1-based number like '3' or 'الثالثة'), add_items, remove_item, "
+                    "append_content, control a timer/Pomodoro (pause, resume, extend, start_break, start_focus, reset), "
+                    "or set restore_query (e.g. 'قائمة المراجعة' or 'last') to reopen a closed card with all its previous checkmarks intact."
                 ),
 
                 "parameters": {
@@ -850,9 +865,15 @@ TOOL_DECLARATIONS = [
 
                         "card_id": {"type": "STRING", "description": "Optional card ID (leave empty to auto-target the matching open card)."},
 
+                        "check_item": {"type": "STRING", "description": "Task text OR 1-based task number/ordinal (e.g. '3', 'الثالثة', or task title) to mark DONE ✓."},
+
+                        "uncheck_item": {"type": "STRING", "description": "Task text OR 1-based task number to mark NOT DONE."},
+
                         "add_items": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "New tasks to append to an open checklist card."},
 
-                        "remove_item": {"type": "STRING", "description": "Task text substring to remove from an open checklist card."},
+                        "remove_item": {"type": "STRING", "description": "Task text or number to remove from an open checklist card."},
+
+                        "restore_query": {"type": "STRING", "description": "Reopen a previously closed card from archive by title/keyword or 'last' (keeps all checkmarks!)."},
 
                         "append_content": {"type": "STRING", "description": "Extra text line(s) to append to an open note/summary card."},
 
@@ -4298,14 +4319,17 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
 
         "list_desktop_cards": lambda: __import__(
             "modules.desktop.hud_cards", fromlist=["summarize_active_cards"]
-        ).summarize_active_cards(),
+        ).summarize_active_cards(include_archived=bool(arguments.get("include_archived", False))),
 
         "update_desktop_card": lambda: __import__(
             "modules.desktop.hud_cards", fromlist=["update_card"]
         ).update_card(
             str(arguments.get("card_id", "")),
+            check_item=arguments.get("check_item"),
+            uncheck_item=arguments.get("uncheck_item"),
             add_items=arguments.get("add_items") if isinstance(arguments.get("add_items"), list) else None,
             remove_item=str(arguments.get("remove_item", "")),
+            restore_query=str(arguments.get("restore_query", "")),
             append_content=str(arguments.get("append_content", "")),
             timer_action=str(arguments.get("timer_action", "")),
             add_minutes=arguments.get("add_minutes"),

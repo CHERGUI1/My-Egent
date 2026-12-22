@@ -357,3 +357,43 @@ def test_pomodoro_break_cycle_and_update_card(tmp_path: Path) -> None:
     assert upd["ok"] is True and len(upd["card"]["items"]) == 2
     rem = hc.update_card(remove_item="مراجعة", work_dir=tmp_path, now=t0)
     assert rem["ok"] is True and len(rem["card"]["items"]) == 1
+
+
+def test_voice_check_uncheck_by_ordinal_and_archive_restore_preserves_ticks(tmp_path: Path) -> None:
+    t0 = 1_700_000_000.0
+    chk = hc.push_card(
+        "قائمة الدراسة",
+        items=["مراجعة الفصل 1", "حل التمرين 2", "قراءة الملخص", "مراجعة القوانين"],
+        card_type="checklist",
+        work_dir=tmp_path,
+        now=t0,
+    )
+    cid = chk["card"]["id"]
+
+    # Check by Arabic ordinal ("المهمة الثالثة") and by number ("1")
+    r1 = hc.update_card(check_item="المهمة الثالثة", work_dir=tmp_path, now=t0 + 5)
+    assert r1["ok"] is True and r1["card"]["items"][2]["done"] is True
+    r2 = hc.update_card(check_item="1", work_dir=tmp_path, now=t0 + 10)
+    assert r2["ok"] is True and r2["card"]["items"][0]["done"] is True
+
+    # Uncheck by text substring
+    r3 = hc.update_card(uncheck_item="الفصل 1", work_dir=tmp_path, now=t0 + 12)
+    assert r3["ok"] is True and r3["card"]["items"][0]["done"] is False
+
+    # Tick item 2 too -> items 2 & 3 are checked (2/4 done)
+    hc.update_card(check_item="2", work_dir=tmp_path, now=t0 + 15)
+
+    # Dismiss card (user clicks X or closes it) -> moves to archive with both ticks preserved!
+    hc.dismiss_card(cid, work_dir=tmp_path)
+    assert hc.summarize_active_cards(work_dir=tmp_path)["count"] == 0
+    with_arch = hc.summarize_active_cards(include_archived=True, work_dir=tmp_path)
+    assert len(with_arch["archived_cards"]) == 1
+    assert with_arch["archived_cards"][0]["done_count"] == 2
+
+    # Next day: Sir asks "افتح قائمة الدراسة التي كنا نعمل عليها البارحة"
+    restored = hc.update_card(restore_query="قائمة الدراسة", work_dir=tmp_path, now=t0 + 86_400)
+    assert restored["ok"] is True
+    items = restored["card"]["items"]
+    assert items[1]["done"] is True and items[2]["done"] is True
+    assert items[0]["done"] is False and items[3]["done"] is False
+    assert hc.summarize_active_cards(work_dir=tmp_path)["count"] == 1
