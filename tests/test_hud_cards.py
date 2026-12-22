@@ -237,9 +237,39 @@ def test_floating_card_window_renders_all_types_without_tcl_errors() -> None:
             "arguments": {"channel": "study-chat", "message": "هيا نبدأ!"},
         })
         wa.win.update_idletasks()
-        assert len(wa.outer.winfo_children()) >= 3
+        assert len(wa.outer.winfo_children()) == 2
+        assert len(wa._content_parent.winfo_children()) >= 3
         assert wa.outer.winfo_reqheight() >= 120
         wa.destroy()
+
+        # Also verify minimize/expand pill toggles cleanly within the same Tk root
+        wm = hr._FloatingCardWindow(
+            root,
+            "card:mini_test",
+            on_action=lambda _p: None,
+            on_decision=lambda _t, _ok, _ed: None,
+            on_local_close=lambda _k: None,
+        )
+        wm.hide()
+        wm.update_from_card({
+            "id": "mini_test",
+            "type": "pomodoro",
+            "title": "بومودورو",
+            "phase": "break",
+            "duration_seconds": 300,
+            "remaining_seconds": 300,
+            "ends_at": 9e9,
+            "paused": False,
+        })
+        wm.win.update_idletasks()
+        full_h = wm.outer.winfo_reqheight()
+        wm._toggle_minimize()
+        assert wm._minimized is True
+        wm.win.update_idletasks()
+        assert wm.outer.winfo_reqheight() < full_h
+        wm._toggle_minimize()
+        assert wm._minimized is False
+        wm.destroy()
     finally:
         root.destroy()
 
@@ -301,3 +331,29 @@ def test_list_desktop_cards_reflects_live_close_and_progress(tmp_path: Path) -> 
     hc.dismiss_card(cid, work_dir=tmp_path)
     after = hc.summarize_active_cards(work_dir=tmp_path)
     assert after["count"] == 0
+
+
+def test_pomodoro_break_cycle_and_update_card(tmp_path: Path) -> None:
+    assert "update_desktop_card" in tools._VOICE_TOOL_NAMES
+    t0 = 1_700_000_000.0
+    pomo = hc.push_card("بومودورو", card_type="pomodoro", duration_minutes=25, work_dir=tmp_path, now=t0)
+    pid = pomo["card"]["id"]
+    assert pomo["card"]["phase"] == "focus" and pomo["card"]["sessions_completed"] == 0
+
+    # Switch to 5-minute break via update_card
+    brk = hc.update_card(timer_action="start_break", add_minutes=5, work_dir=tmp_path, now=t0 + 1500)
+    assert brk["ok"] is True
+    assert brk["card"]["phase"] == "break"
+    assert brk["card"]["sessions_completed"] == 1
+    assert brk["card"]["duration_seconds"] == 300
+
+    # Start next 25-minute focus session
+    foc = hc.update_card(pid, timer_action="start_focus", add_minutes=25, work_dir=tmp_path, now=t0 + 1800)
+    assert foc["ok"] is True and foc["card"]["phase"] == "focus" and foc["card"]["duration_seconds"] == 1500
+
+    # Add & remove checklist items in place via update_card
+    hc.push_card("مهامي", items=["مراجعة"], card_type="checklist", work_dir=tmp_path, now=t0)
+    upd = hc.update_card(add_items=["حل التمرين 4"], work_dir=tmp_path, now=t0)
+    assert upd["ok"] is True and len(upd["card"]["items"]) == 2
+    rem = hc.update_card(remove_item="مراجعة", work_dir=tmp_path, now=t0)
+    assert rem["ok"] is True and len(rem["card"]["items"]) == 1

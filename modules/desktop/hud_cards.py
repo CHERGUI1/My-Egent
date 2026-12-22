@@ -338,6 +338,9 @@ def push_card(
         card["remaining_seconds"] = dur_sec
         card["ends_at"] = ts + dur_sec
         card["paused"] = False
+        if ctype == "pomodoro":
+            card["phase"] = "focus"
+            card["sessions_completed"] = 0
     else:
         if not clean_content:
             return {"ok": False, "error": "Card content cannot be empty for a note/summary card."}
@@ -468,12 +471,98 @@ def control_timer_card(
                     card["paused"] = False
                     card["remaining_seconds"] = dur
                     card["ends_at"] = ts + dur
+                elif act == "start_break":
+                    dur = max(60, min(int(add_seconds) if add_seconds else 300, 3_600))
+                    if card.get("phase", "focus") == "focus":
+                        card["sessions_completed"] = int(card.get("sessions_completed") or 0) + 1
+                    card["phase"] = "break"
+                    card["duration_seconds"] = dur
+                    card["remaining_seconds"] = dur
+                    card["ends_at"] = ts + dur
+                    card["paused"] = False
+                elif act == "start_focus":
+                    dur = max(60, min(int(add_seconds) if add_seconds else 1_500, 7_200))
+                    card["phase"] = "focus"
+                    card["duration_seconds"] = dur
+                    card["remaining_seconds"] = dur
+                    card["ends_at"] = ts + dur
+                    card["paused"] = False
                 else:
                     return {"ok": False, "error": f"Unsupported timer action: {act}"}
                 card["updated_at"] = ts
                 _save_raw(cards, work_dir)
                 return {"ok": True, "card": card}
         return {"ok": False, "error": "Timer card not found."}
+
+
+def update_card(
+    card_id: str = "",
+    *,
+    add_items: list[str] | None = None,
+    remove_item: str = "",
+    append_content: str = "",
+    timer_action: str = "",
+    add_minutes: float | None = None,
+    work_dir: Path | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Update an already-open desktop HUD card in place (add checklist tasks, extend/break Pomodoro, append note)."""
+    ts = time.time() if now is None else float(now)
+    with _LOCK:
+        cards = _load_raw(work_dir)
+        if not cards:
+            return {"ok": False, "error": "لا توجد أي بطاقة مفتوحة لتعديلها."}
+
+        target: dict[str, Any] | None = None
+        if card_id.strip():
+            target = next((c for c in cards if c.get("id") == card_id.strip()), None)
+        else:
+            # Smart target selection when Sir doesn't specify a card_id
+            if timer_action or add_minutes is not None:
+                target = next((c for c in reversed(cards) if c.get("type") in _PINNED_TYPES), None)
+            elif add_items or remove_item:
+                target = next((c for c in reversed(cards) if c.get("type") == "checklist"), None)
+            if target is None:
+                target = cards[-1]
+
+        if target is None:
+            return {"ok": False, "error": f"لم يتم العثور على البطاقة {card_id}."}
+
+        tid = str(target["id"])
+        ctype = str(target.get("type") or "note")
+
+        if timer_action or (add_minutes is not None and ctype in _PINNED_TYPES):
+            act = timer_action.strip().lower() or "extend"
+            secs = int(round(float(add_minutes) * 60.0)) if add_minutes is not None else (300 if act == "start_break" else 1_500 if act == "start_focus" else 300)
+            return control_timer_card(tid, act, add_seconds=secs, work_dir=work_dir, now=ts)
+
+        changed = False
+        if ctype == "checklist":
+            items = list(target.get("items") or [])
+            if add_items:
+                for raw in add_items:
+                    txt = " ".join(str(raw or "").strip().lstrip("-*•[] ").split())[:220]
+                    if txt:
+                        items.append({"text": txt, "done": False})
+                        changed = True
+            if remove_item.strip():
+                needle = remove_item.strip().casefold()
+                before = len(items)
+                items = [it for it in items if needle not in str(it.get("text") or "").casefold()]
+                if len(items) < before:
+                    changed = True
+            target["items"] = items[:20]
+        elif append_content.strip():
+            prev = str(target.get("content") or "").strip()
+            target["content"] = (f"{prev}\n{append_content.strip()}" if prev else append_content.strip())[:3_000]
+            changed = True
+
+        if not changed:
+            return {"ok": False, "error": "لم يتم تحديد أي تعديل صالح للبطاقة."}
+
+        target["updated_at"] = ts
+        _save_raw(cards, work_dir)
+        return {"ok": True, "card": target, "message": f"تم تحديث البطاقة «{target.get('title', '')}» بنجاح."}
 
 
 def answer_quiz_card(

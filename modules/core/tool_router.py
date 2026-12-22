@@ -91,6 +91,7 @@ _TOOL_BILINGUAL_TAGS: dict[str, str] = {
     "show_desktop_card": "بطاقة بطاقه بومودورو برومودورو كرونو ساعة ايقاف تايمر قائمة مهام ملخص كود روابط بطاقة مراجعة اختبار اسئلة mcq في البطاقة card pomodoro timer stopwatch checklist code links flashcard quiz mcq hud",
     "dismiss_desktop_card": "اغلق البطاقة اخفي البطاقة امسح البطاقة close hide dismiss card hud",
     "list_desktop_cards": "هل هناك بطاقة مفتوحة البطاقات المفتوحة حالة البطاقة كم بقي في البومودورو شنو بقى في القائمة list open cards status",
+    "update_desktop_card": "اضف مهمة للبطاقة عدل البطاقة مدد البومودورو استراحة 5 دقائق اوقف البومودورو update card add task break extend pomodoro",
     "tv_control": "تلفاز تلفزيون تلفزة تيفي يوتيوب اعلان كاست tv smarttv youtube skip ad cast",
     "take_screenshot": "لقطة شاشة صورة الشاشة صور الشاشة screenshot capture screen",
     "analyze_screen": "اقرا الشاشة شوف الشاشة ترجم الشاشة حلل الشاشة read see analyze screen",
@@ -317,7 +318,7 @@ def route_tools(
         "بطاقة", "بطاقه", "البطاقة", "البطاقه", "بومودورو", "برومودورو", "كرونو", "ساعة إيقاف", "ساعة ايقاف",
         "قائمة مهام", "قائمه مهام",
     )):
-        groups.append({"show_desktop_card", "dismiss_desktop_card", "list_desktop_cards"})
+        groups.append({"show_desktop_card", "dismiss_desktop_card", "list_desktop_cards", "update_desktop_card"})
         domains.append("hud_card")
     if any(t in value for t in (
         "system status", "system health", "running apps", "open apps", "open windows", "running programs",

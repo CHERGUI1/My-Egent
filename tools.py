@@ -835,6 +835,39 @@ TOOL_DECLARATIONS = [
 
             {
 
+                "name": "update_desktop_card",
+
+                "description": (
+                    "Update an already-open floating desktop card in place without recreating it: add/remove checklist items, "
+                    "append text to a note card, or control a running Pomodoro/timer/stopwatch (pause, resume, extend, start_break, start_focus, reset)."
+                ),
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "card_id": {"type": "STRING", "description": "Optional card ID (leave empty to auto-target the matching open card)."},
+
+                        "add_items": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "New tasks to append to an open checklist card."},
+
+                        "remove_item": {"type": "STRING", "description": "Task text substring to remove from an open checklist card."},
+
+                        "append_content": {"type": "STRING", "description": "Extra text line(s) to append to an open note/summary card."},
+
+                        "timer_action": {"type": "STRING", "description": "Optional timer/Pomodoro action: pause | resume | extend | start_break | start_focus | reset."},
+
+                        "add_minutes": {"type": "NUMBER", "description": "Duration in minutes for extend/start_break/start_focus."},
+
+                    },
+
+                },
+
+            },
+
+            {
+
                 "name": "send_telegram_file",
 
                 "description": (
@@ -2863,7 +2896,7 @@ _VOICE_TOOL_NAMES = {
     "inspect_whatsapp_study_image",
     "send_discord_message", "check_discord_messages", "discord_control", "send_telegram_message", "list_telegram_groups", "send_telegram_file", "tv_control",
     "check_recent_emails", "get_email_watcher_status", "set_gaming_mode",
-    "show_desktop_card", "dismiss_desktop_card", "list_desktop_cards",
+    "show_desktop_card", "dismiss_desktop_card", "list_desktop_cards", "update_desktop_card",
     # Persistent reminders, commitments, memory, routines, interests & video studio
     "local_timer_reminder", "acknowledge_reminder", "save_commitment",
     "update_commitment", "get_companion_briefing",
@@ -4266,6 +4299,17 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
         "list_desktop_cards": lambda: __import__(
             "modules.desktop.hud_cards", fromlist=["summarize_active_cards"]
         ).summarize_active_cards(),
+
+        "update_desktop_card": lambda: __import__(
+            "modules.desktop.hud_cards", fromlist=["update_card"]
+        ).update_card(
+            str(arguments.get("card_id", "")),
+            add_items=arguments.get("add_items") if isinstance(arguments.get("add_items"), list) else None,
+            remove_item=str(arguments.get("remove_item", "")),
+            append_content=str(arguments.get("append_content", "")),
+            timer_action=str(arguments.get("timer_action", "")),
+            add_minutes=arguments.get("add_minutes"),
+        ),
 
         "send_telegram_file": lambda: __import__(
             "modules.core.telegram_service", fromlist=["request_telegram_file_send"]
