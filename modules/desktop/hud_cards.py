@@ -25,7 +25,7 @@ from modules.core.background_log import log_background_event
 _ROOT = Path(__file__).resolve().parent.parent.parent
 _LOCK = threading.RLock()
 MAX_ACTIVE_CARDS = 5
-VALID_CARD_TYPES = {"note", "summary", "checklist", "pomodoro", "timer"}
+VALID_CARD_TYPES = {"note", "summary", "checklist", "pomodoro", "timer", "stopwatch", "code", "links", "flashcard"}
 
 
 def _work_dir(work_dir: Path | None = None) -> Path:
@@ -103,12 +103,40 @@ def list_cards(*, work_dir: Path | None = None, now: float | None = None) -> lis
         return active
 
 
+def _normalize_links(links: Any, fallback_content: str = "") -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    if isinstance(links, list):
+        for entry in links:
+            if isinstance(entry, dict):
+                url = str(entry.get("url") or "").strip()
+                label = " ".join(str(entry.get("label") or entry.get("title") or url).split())[:90]
+                if url.startswith(("http://", "https://")):
+                    out.append({"label": label or url[:60], "url": url[:500]})
+            elif isinstance(entry, str):
+                m = re.search(r"https?://\S+", entry)
+                if m:
+                    url = m.group(0).rstrip(").,;]")
+                    label = entry.replace(m.group(0), "").strip(" -:|•")[:90] or url[:60]
+                    out.append({"label": label, "url": url[:500]})
+    if not out and fallback_content.strip():
+        for raw_line in fallback_content.splitlines():
+            m = re.search(r"https?://\S+", raw_line)
+            if m:
+                url = m.group(0).rstrip(").,;]")
+                label = raw_line.replace(m.group(0), "").strip(" -:|•*")[:90] or url[:60]
+                out.append({"label": label, "url": url[:500]})
+    return out[:10]
+
+
 def push_card(
     title: str,
     content: str = "",
     *,
     card_type: str = "note",
     items: list[Any] | None = None,
+    links: list[Any] | None = None,
+    answer: str = "",
+    language: str = "",
     duration_minutes: float | None = None,
     auto_close_seconds: float = 0.0,
     source: str = "jarvis",
@@ -125,14 +153,15 @@ def push_card(
     clean_title = " ".join(str(title or "").split())[:100]
     clean_content = str(content or "").strip()[:3_000]
     if not clean_title:
-        if ctype == "pomodoro":
-            clean_title = "جلسة بومودورو"
-        elif ctype == "timer":
-            clean_title = "مؤقّت جارفيس"
-        elif ctype == "checklist":
-            clean_title = "قائمة مهام"
-        else:
-            clean_title = "بطاقة جارفيس"
+        clean_title = {
+            "pomodoro": "جلسة بومودورو",
+            "timer": "مؤقّت جارفيس",
+            "stopwatch": "ساعة إيقاف",
+            "checklist": "قائمة مهام",
+            "code": "كود سريع",
+            "links": "روابط مقترحة",
+            "flashcard": "بطاقة مراجعة",
+        }.get(ctype, "بطاقة جارفيس")
 
     cid = re.sub(r"[^A-Za-z0-9_-]", "", str(card_id or ""))[:40] or f"card_{secrets.token_hex(4)}"
 
@@ -153,6 +182,26 @@ def push_card(
             return {"ok": False, "error": "Checklist card requires at least one item."}
         card["items"] = norm_items
         card["content"] = ""
+    elif ctype == "links":
+        norm_links = _normalize_links(links, fallback_content=clean_content)
+        if not norm_links:
+            return {"ok": False, "error": "Links card requires at least one valid http(s) URL."}
+        card["links"] = norm_links
+        card["content"] = ""
+    elif ctype == "flashcard":
+        clean_answer = str(answer or "").strip()[:2_000]
+        if not clean_content:
+            return {"ok": False, "error": "Flashcard requires a question/front in 'content'."}
+        card["question"] = clean_content
+        card["answer"] = clean_answer or "لا توجد إجابة مسجّلة."
+    elif ctype == "code":
+        if not clean_content:
+            return {"ok": False, "error": "Code card requires code text in 'content'."}
+        card["language"] = str(language or "").strip()[:24]
+    elif ctype == "stopwatch":
+        card["started_at"] = ts
+        card["elapsed_seconds"] = 0
+        card["paused"] = False
     elif ctype in {"pomodoro", "timer"}:
         default_mins = 25.0 if ctype == "pomodoro" else 5.0
         mins = float(duration_minutes) if duration_minutes not in (None, "") else default_mins
@@ -238,6 +287,30 @@ def control_timer_card(
     with _LOCK:
         cards = _load_raw(work_dir)
         for card in cards:
+            if card.get("id") == card_id and card.get("type") == "stopwatch":
+                paused = bool(card.get("paused", False))
+                elapsed = (
+                    float(card.get("elapsed_seconds") or 0.0)
+                    if paused
+                    else max(0.0, ts - float(card.get("started_at") or ts))
+                )
+                if act == "toggle_pause":
+                    act = "resume" if paused else "pause"
+                if act == "pause":
+                    card["paused"] = True
+                    card["elapsed_seconds"] = int(round(elapsed))
+                elif act == "resume":
+                    card["paused"] = False
+                    card["started_at"] = ts - elapsed
+                elif act == "reset":
+                    card["paused"] = False
+                    card["elapsed_seconds"] = 0
+                    card["started_at"] = ts
+                else:
+                    return {"ok": False, "error": f"Unsupported stopwatch action: {act}"}
+                card["updated_at"] = ts
+                _save_raw(cards, work_dir)
+                return {"ok": True, "card": card}
             if card.get("id") == card_id and card.get("type") in {"pomodoro", "timer"}:
                 paused = bool(card.get("paused", False))
                 rem = (
@@ -287,6 +360,11 @@ def save_card_to_learning(card_id: str, *, work_dir: Path | None = None) -> dict
     title = str(target.get("title") or "ملاحظة من جارفيس").strip()
     if target.get("type") == "checklist":
         lines = [f"- {it.get('text', '')}" for it in (target.get("items") or []) if it.get("text")]
+        body = "\n".join(lines).strip()
+    elif target.get("type") == "flashcard":
+        body = f"سؤال: {target.get('question', '')}\nجواب: {target.get('answer', '')}".strip()
+    elif target.get("type") == "links":
+        lines = [f"- {lk.get('label', '')}: {lk.get('url', '')}" for lk in (target.get("links") or [])]
         body = "\n".join(lines).strip()
     else:
         body = str(target.get("content") or "").strip()

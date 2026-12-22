@@ -88,7 +88,7 @@ _TOOL_BILINGUAL_TAGS: dict[str, str] = {
     "mute_system_volume": "اكتم كتم الصامت الصوت mute unmute silence",
     "media_control": "موسيقى اغنية وقف شغل التالي السابق pause play next previous media",
     "set_gaming_mode": "وضع الالعاب العاب جيمينج فريمات gaming mode fps valorant",
-    "show_desktop_card": "بطاقة بطاقه بومودورو برومودورو تايمر قائمة مهام ملخص في البطاقة اعرض بطاقة card pomodoro timer checklist hud",
+    "show_desktop_card": "بطاقة بطاقه بومودورو برومودورو كرونو ساعة ايقاف تايمر قائمة مهام ملخص كود روابط بطاقة مراجعة في البطاقة card pomodoro timer stopwatch checklist code links flashcard hud",
     "dismiss_desktop_card": "اغلق البطاقة اخفي البطاقة امسح البطاقة close hide dismiss card hud",
     "tv_control": "تلفاز تلفزيون تلفزة تيفي يوتيوب اعلان كاست tv smarttv youtube skip ad cast",
     "take_screenshot": "لقطة شاشة صورة الشاشة صور الشاشة screenshot capture screen",
@@ -312,8 +312,9 @@ def route_tools(
         groups.append({"local_timer_reminder", "schedule_voice_reminder", "list_voice_reminders", "cancel_voice_reminder", "show_desktop_card"})
         domains.append("reminders")
     if any(t in value for t in (
-        "card", "desktop card", "hud", "pomodoro", "checklist",
-        "بطاقة", "بطاقه", "البطاقة", "البطاقه", "بومودورو", "برومودورو", "قائمة مهام", "قائمه مهام",
+        "card", "desktop card", "hud", "pomodoro", "stopwatch", "checklist", "flashcard",
+        "بطاقة", "بطاقه", "البطاقة", "البطاقه", "بومودورو", "برومودورو", "كرونو", "ساعة إيقاف", "ساعة ايقاف",
+        "قائمة مهام", "قائمه مهام",
     )):
         groups.append({"show_desktop_card", "dismiss_desktop_card"})
         domains.append("hud_card")

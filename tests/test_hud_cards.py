@@ -125,3 +125,45 @@ def test_hud_renderer_draft_and_rtl_helpers() -> None:
     )
     assert field == "message" and val == "هيا للدراسة!"
     assert "study-chat" in hr._approval_recipient_label({"arguments": {"channel": "study-chat"}})
+
+
+def test_stopwatch_code_links_and_flashcard_cards(tmp_path: Path) -> None:
+    t0 = 1_700_000_000.0
+
+    # Stopwatch count-up, pause, resume, reset
+    sw = hc.push_card("كرونو الدراسة", card_type="stopwatch", work_dir=tmp_path, now=t0)
+    assert sw["ok"] is True
+    sid = sw["card"]["id"]
+    p = hc.control_timer_card(sid, "toggle_pause", work_dir=tmp_path, now=t0 + 95)
+    assert p["ok"] is True and p["card"]["paused"] is True and p["card"]["elapsed_seconds"] == 95
+    r = hc.control_timer_card(sid, "reset", work_dir=tmp_path, now=t0 + 120)
+    assert r["ok"] is True and r["card"]["paused"] is False and r["card"]["elapsed_seconds"] == 0
+
+    # Code card
+    code_res = hc.push_card("أمر Git", "git status -sb", card_type="code", language="bash", work_dir=tmp_path, now=t0)
+    assert code_res["ok"] is True and code_res["card"]["language"] == "bash"
+
+    # Links card (auto-parses URLs + labels)
+    lnk_res = hc.push_card(
+        "مراجع ميكانيك",
+        links=["MIT OCW | https://ocw.mit.edu", "Khan Academy - https://khanacademy.org"],
+        card_type="links",
+        work_dir=tmp_path,
+        now=t0,
+    )
+    assert lnk_res["ok"] is True and len(lnk_res["card"]["links"]) == 2
+
+    # Flashcard + save directly to SM-2
+    fc_res = hc.push_card(
+        "قانون نيوتن الثاني",
+        "ما هي العلاقة بين القوة والتسارع؟",
+        card_type="flashcard",
+        answer="F = m * a",
+        work_dir=tmp_path,
+        now=t0,
+    )
+    assert fc_res["ok"] is True and fc_res["card"]["answer"] == "F = m * a"
+    saved = hc.save_card_to_learning(fc_res["card"]["id"], work_dir=tmp_path)
+    assert saved["ok"] is True
+    stored = le.get_card(int(saved["card_id"]), work_dir=tmp_path)
+    assert stored is not None and "F = m * a" in stored["content"]

@@ -722,10 +722,10 @@ TOOL_DECLARATIONS = [
                 "name": "show_desktop_card",
 
                 "description": (
-                    "Display a sleek floating interactive HUD card on Sir's Windows desktop right next to JARVIS Pet. "
-                    "Use ONLY when Sir explicitly asks to show something in a desktop card, starts a Pomodoro/visual timer in a card, "
-                    "or asks for an interactive checklist/summary card on screen (do NOT pop up cards unprompted for ordinary replies). "
-                    "Supports card_type: 'note' | 'summary' | 'checklist' | 'pomodoro' | 'timer'."
+                    "Display a sleek modern floating HUD card on Sir's Windows desktop right next to JARVIS Pet. "
+                    "Use ONLY when Sir explicitly asks to show something in a desktop card, starts a Pomodoro/timer/stopwatch in a card, "
+                    "or asks for an interactive checklist, code snippet, links list, flashcard, or summary card on screen. "
+                    "Supports card_type: 'note' | 'summary' | 'checklist' | 'pomodoro' | 'timer' | 'stopwatch' | 'code' | 'links' | 'flashcard'."
                 ),
 
                 "parameters": {
@@ -736,17 +736,33 @@ TOOL_DECLARATIONS = [
 
                         "title": {"type": "STRING", "description": "Short clear card header (e.g. 'جلسة بومودورو', 'ملخص سريع', 'قائمة المراجعة')."},
 
-                        "content": {"type": "STRING", "description": "Readable body text for note/summary cards, or optional note for timer cards."},
+                        "content": {"type": "STRING", "description": "Body text for note/summary/code cards, question front for flashcard, or optional subtitle for timer/stopwatch."},
 
                         "card_type": {
                             "type": "STRING",
-                            "description": "One of: 'note', 'summary', 'checklist', 'pomodoro', 'timer'. Defaults to 'note'.",
+                            "description": "One of: 'note', 'summary', 'checklist', 'pomodoro', 'timer', 'stopwatch', 'code', 'links', 'flashcard'.",
                         },
 
                         "items": {
                             "type": "ARRAY",
                             "items": {"type": "STRING"},
                             "description": "List of interactive checkable task items when card_type='checklist'.",
+                        },
+
+                        "links": {
+                            "type": "ARRAY",
+                            "items": {"type": "STRING"},
+                            "description": "List of 'Label | https://...' items when card_type='links'.",
+                        },
+
+                        "answer": {
+                            "type": "STRING",
+                            "description": "Back-side answer text when card_type='flashcard'.",
+                        },
+
+                        "language": {
+                            "type": "STRING",
+                            "description": "Optional programming language label (e.g. 'python', 'bash') when card_type='code'.",
                         },
 
                         "duration_minutes": {
@@ -4204,6 +4220,9 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             str(arguments.get("content", "")),
             card_type=str(arguments.get("card_type", "note")),
             items=arguments.get("items") if isinstance(arguments.get("items"), list) else None,
+            links=arguments.get("links") if isinstance(arguments.get("links"), list) else None,
+            answer=str(arguments.get("answer", "")),
+            language=str(arguments.get("language", "")),
             duration_minutes=arguments.get("duration_minutes"),
             auto_close_seconds=float(arguments.get("auto_close_seconds") or 0.0),
             source="jarvis",
