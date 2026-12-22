@@ -1,0 +1,303 @@
+"""Unified Floating Desktop HUD Card Store for JARVIS.
+
+Provides a clean, thread-safe, zero-LLM-overhead card store (`work/hud_cards.json`)
+rendered natively by `jarvis_pet.pyw`. Any JARVIS tool or proactive background module
+can push actionable cards without spawning extra processes:
+- `note` / `summary`: structured text card (copyable + 1-click Save to SM-2 Learning).
+- `checklist`: interactive tickable task list synced back to disk.
+- `pomodoro` / `timer`: live local countdown with pause/resume/+5m/done state.
+Pending approvals & editable message drafts are mirrored live from `tools.py`
+through `/api/hud/state` so approval logic stays in one place.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from modules.core.background_log import log_background_event
+
+_ROOT = Path(__file__).resolve().parent.parent.parent
+_LOCK = threading.RLock()
+MAX_ACTIVE_CARDS = 5
+VALID_CARD_TYPES = {"note", "summary", "checklist", "pomodoro", "timer"}
+
+
+def _work_dir(work_dir: Path | None = None) -> Path:
+    if work_dir is not None:
+        return Path(work_dir)
+    env_dir = os.environ.get("JARVIS_WORK_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return _ROOT / "work"
+
+
+def _store_path(work_dir: Path | None = None) -> Path:
+    return _work_dir(work_dir) / "hud_cards.json"
+
+
+def _load_raw(work_dir: Path | None = None) -> list[dict[str, Any]]:
+    path = _store_path(work_dir)
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [c for c in data if isinstance(c, dict) and c.get("id")]
+    except (OSError, json.JSONDecodeError):
+        pass
+    return []
+
+
+def _save_raw(cards: list[dict[str, Any]], work_dir: Path | None = None) -> None:
+    path = _store_path(work_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cards, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _normalize_items(items: Any, fallback_content: str = "") -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if isinstance(items, list):
+        for entry in items:
+            if isinstance(entry, dict):
+                txt = " ".join(str(entry.get("text") or "").split())[:220]
+                if txt:
+                    out.append({"text": txt, "done": bool(entry.get("done", False))})
+            else:
+                txt = " ".join(str(entry or "").strip().lstrip("-*•[] ").split())[:220]
+                if txt:
+                    out.append({"text": txt, "done": False})
+    if not out and fallback_content.strip():
+        for raw_line in fallback_content.splitlines():
+            clean = raw_line.strip()
+            done = clean.lower().startswith(("[x]", "- [x]", "* [x]", "✅"))
+            clean = re.sub(r"^(?:[-*•]\s*)?(?:\[[ xX]\]\s*|✅\s*|⬜\s*)", "", clean).strip()
+            clean = " ".join(clean.split())[:220]
+            if clean:
+                out.append({"text": clean, "done": done})
+    return out[:20]
+
+
+def list_cards(*, work_dir: Path | None = None, now: float | None = None) -> list[dict[str, Any]]:
+    """Return active non-expired HUD cards."""
+    ts = time.time() if now is None else float(now)
+    with _LOCK:
+        raw = _load_raw(work_dir)
+        active: list[dict[str, Any]] = []
+        changed = False
+        for card in raw:
+            auto_close = float(card.get("auto_close_at") or 0.0)
+            if auto_close > 0.0 and ts >= auto_close:
+                changed = True
+                continue
+            active.append(card)
+        if changed:
+            _save_raw(active, work_dir)
+        return active
+
+
+def push_card(
+    title: str,
+    content: str = "",
+    *,
+    card_type: str = "note",
+    items: list[Any] | None = None,
+    duration_minutes: float | None = None,
+    auto_close_seconds: float = 0.0,
+    source: str = "jarvis",
+    card_id: str = "",
+    work_dir: Path | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Create or update a floating desktop HUD card."""
+    ts = time.time() if now is None else float(now)
+    ctype = str(card_type or "note").strip().lower()
+    if ctype not in VALID_CARD_TYPES:
+        ctype = "note"
+
+    clean_title = " ".join(str(title or "").split())[:100]
+    clean_content = str(content or "").strip()[:3_000]
+    if not clean_title:
+        if ctype == "pomodoro":
+            clean_title = "جلسة بومودورو"
+        elif ctype == "timer":
+            clean_title = "مؤقّت جارفيس"
+        elif ctype == "checklist":
+            clean_title = "قائمة مهام"
+        else:
+            clean_title = "بطاقة جارفيس"
+
+    cid = re.sub(r"[^A-Za-z0-9_-]", "", str(card_id or ""))[:40] or f"card_{secrets.token_hex(4)}"
+
+    card: dict[str, Any] = {
+        "id": cid,
+        "type": ctype,
+        "title": clean_title,
+        "content": clean_content,
+        "source": str(source or "jarvis")[:40],
+        "created_at": ts,
+        "updated_at": ts,
+        "auto_close_at": (ts + float(auto_close_seconds)) if float(auto_close_seconds or 0) > 0 else 0.0,
+    }
+
+    if ctype == "checklist":
+        norm_items = _normalize_items(items, fallback_content=clean_content)
+        if not norm_items:
+            return {"ok": False, "error": "Checklist card requires at least one item."}
+        card["items"] = norm_items
+        card["content"] = ""
+    elif ctype in {"pomodoro", "timer"}:
+        default_mins = 25.0 if ctype == "pomodoro" else 5.0
+        mins = float(duration_minutes) if duration_minutes not in (None, "") else default_mins
+        mins = max(0.1, min(mins, 480.0))
+        dur_sec = int(round(mins * 60.0))
+        card["duration_seconds"] = dur_sec
+        card["remaining_seconds"] = dur_sec
+        card["ends_at"] = ts + dur_sec
+        card["paused"] = False
+    else:
+        if not clean_content:
+            return {"ok": False, "error": "Card content cannot be empty for a note/summary card."}
+
+    with _LOCK:
+        cards = [c for c in _load_raw(work_dir) if c.get("id") != cid]
+        cards.append(card)
+        if len(cards) > MAX_ACTIVE_CARDS:
+            cards = cards[-MAX_ACTIVE_CARDS:]
+        _save_raw(cards, work_dir)
+
+    log_background_event(
+        "hud",
+        "card_pushed",
+        ok=True,
+        detail=f"{ctype}#{cid}: {clean_title[:60]}",
+        data={"card_id": cid, "type": ctype, "source": card["source"]},
+        work_dir=work_dir,
+    )
+    return {
+        "ok": True,
+        "card": card,
+        "message": f"تم عرض البطاقة «{clean_title}» على سطح المكتب.",
+    }
+
+
+def dismiss_card(card_id: str = "all", *, work_dir: Path | None = None) -> dict[str, Any]:
+    """Dismiss one HUD card by id or all cards."""
+    target = str(card_id or "all").strip()
+    with _LOCK:
+        cards = _load_raw(work_dir)
+        if target.lower() in {"all", "*", ""}:
+            removed = len(cards)
+            _save_raw([], work_dir)
+            return {"ok": True, "removed": removed, "message": "تم إغلاق جميع البطاقات العائمة."}
+        remaining = [c for c in cards if c.get("id") != target]
+        removed = len(cards) - len(remaining)
+        if removed:
+            _save_raw(remaining, work_dir)
+        return {
+            "ok": removed > 0,
+            "removed": removed,
+            "message": "تم إغلاق البطاقة." if removed else f"لم يتم العثور على البطاقة {target}.",
+        }
+
+
+def toggle_checklist_item(card_id: str, index: int, *, work_dir: Path | None = None) -> dict[str, Any]:
+    """Toggle done/undone state of a checklist item inside an active HUD card."""
+    with _LOCK:
+        cards = _load_raw(work_dir)
+        for card in cards:
+            if card.get("id") == card_id and card.get("type") == "checklist":
+                items = card.get("items") or []
+                if 0 <= index < len(items):
+                    items[index]["done"] = not bool(items[index].get("done"))
+                    card["updated_at"] = time.time()
+                    _save_raw(cards, work_dir)
+                    return {"ok": True, "card": card}
+                return {"ok": False, "error": "Item index out of range."}
+        return {"ok": False, "error": "Checklist card not found."}
+
+
+def control_timer_card(
+    card_id: str,
+    action: str,
+    *,
+    add_seconds: int = 300,
+    work_dir: Path | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Pause, resume, extend, or reset a Pomodoro/timer HUD card."""
+    ts = time.time() if now is None else float(now)
+    act = str(action or "").strip().lower()
+    with _LOCK:
+        cards = _load_raw(work_dir)
+        for card in cards:
+            if card.get("id") == card_id and card.get("type") in {"pomodoro", "timer"}:
+                paused = bool(card.get("paused", False))
+                rem = (
+                    float(card.get("remaining_seconds") or 0.0)
+                    if paused
+                    else max(0.0, float(card.get("ends_at") or ts) - ts)
+                )
+                if act == "toggle_pause":
+                    act = "resume" if paused else "pause"
+                if act == "pause":
+                    card["paused"] = True
+                    card["remaining_seconds"] = int(round(rem))
+                    card["ends_at"] = 0.0
+                elif act == "resume":
+                    card["paused"] = False
+                    card["ends_at"] = ts + max(1.0, rem)
+                elif act == "extend":
+                    delta = max(30, min(int(add_seconds), 7_200))
+                    card["duration_seconds"] = int(card.get("duration_seconds") or 0) + delta
+                    if paused:
+                        card["remaining_seconds"] = int(round(rem)) + delta
+                    else:
+                        card["ends_at"] = max(ts, float(card.get("ends_at") or ts)) + delta
+                elif act == "reset":
+                    dur = max(60, int(card.get("duration_seconds") or 1_500))
+                    card["paused"] = False
+                    card["remaining_seconds"] = dur
+                    card["ends_at"] = ts + dur
+                else:
+                    return {"ok": False, "error": f"Unsupported timer action: {act}"}
+                card["updated_at"] = ts
+                _save_raw(cards, work_dir)
+                return {"ok": True, "card": card}
+        return {"ok": False, "error": "Timer card not found."}
+
+
+def save_card_to_learning(card_id: str, *, work_dir: Path | None = None) -> dict[str, Any]:
+    """Save a HUD card's content directly into the SM-2 learning bot database."""
+    from modules.core import learning_engine as le
+
+    with _LOCK:
+        cards = _load_raw(work_dir)
+        target = next((c for c in cards if c.get("id") == card_id), None)
+    if target is None:
+        return {"ok": False, "error": "البطاقة غير موجودة."}
+
+    title = str(target.get("title") or "ملاحظة من جارفيس").strip()
+    if target.get("type") == "checklist":
+        lines = [f"- {it.get('text', '')}" for it in (target.get("items") or []) if it.get("text")]
+        body = "\n".join(lines).strip()
+    else:
+        body = str(target.get("content") or "").strip()
+    if not body:
+        return {"ok": False, "error": "لا يوجد محتوى نصي لحفظه في بوت التعلّم."}
+
+    res = le.add_card(
+        domain_name="ملاحظات سريعة",
+        title=title,
+        content=body,
+        source_ref=f"hud_card:{card_id}",
+        work_dir=work_dir,
+    )
+    return res

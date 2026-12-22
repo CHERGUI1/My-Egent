@@ -14,7 +14,6 @@ PID_FILE = WORK / "jarvis.pid"
 PHONE_PID_FILE = WORK / "jarvis-phone.pid"
 LIVE_PID_FILE = WORK / "jarvis-live.pid"
 PET_PID_FILE = WORK / "jarvis-pet.pid"
-QUICKBAR_PID_FILE = WORK / "jarvis-quickbar.pid"
 WHATSAPP_PID_FILE = WORK / "jarvis-whatsapp.pid"
 
 
@@ -70,9 +69,8 @@ def main() -> None:
     phone_killed = False if keep_dashboard else _kill_pid(PHONE_PID_FILE, "phone_dashboard.py")
     live_killed = _kill_pid(LIVE_PID_FILE, "phone_live_bridge.py")
     pet_killed = _kill_pid(PET_PID_FILE, "jarvis_pet.pyw")
-    quickbar_killed = False if keep_dashboard else _kill_pid(QUICKBAR_PID_FILE, "quick_bar.pyw")
     whatsapp_killed = False if keep_dashboard else _kill_pid(WHATSAPP_PID_FILE, "server.js")
-    if launcher_killed or main_killed or phone_killed or live_killed or pet_killed or quickbar_killed or whatsapp_killed:
+    if launcher_killed or main_killed or phone_killed or live_killed or pet_killed or whatsapp_killed:
         try:
             from modules.core.background_log import log_background_event
             log_background_event(

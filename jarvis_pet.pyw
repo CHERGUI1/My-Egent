@@ -11,13 +11,17 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
 import tkinter as tk
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-from config import PHONE_TOKEN
-
 ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from config import PHONE_TOKEN
+from modules.desktop.hud_renderer import FloatingHudManager
 
 def token() -> str:
     return PHONE_TOKEN
@@ -56,11 +60,14 @@ class RobotPet:
 
         self.state = 'SLEEP'
         self.task_detail = ''
+        self.gaming_mode = False
         self.phase = 0.0
         self.zzz_phase = 0.0
+        self.hud = FloatingHudManager(self.root, token_fn=token)
 
         self.tick()
-        self.root.after(1500, self.poll)
+        self.root.after(1000, self._tick_hud_timers)
+        self.root.after(1200, self.poll)
         self.root.mainloop()
 
     def _load_position(self) -> tuple[int, int]:
@@ -105,25 +112,40 @@ class RobotPet:
             pyw = ROOT / '.venv' / 'Scripts' / 'python.exe'
         subprocess.Popen([str(pyw), str(launcher)], cwd=ROOT)
 
+    def _tick_hud_timers(self) -> None:
+        try:
+            self.hud.tick_timers()
+        except Exception:
+            pass
+        self.root.after(1000, self._tick_hud_timers)
+
     def poll(self) -> None:
         try:
-            task_req = Request('http://127.0.0.1:8765/api/mobile/tasks', headers={'X-Jarvis-Token': token()})
-            with urlopen(task_req, timeout=1.2) as response:
+            req = Request('http://127.0.0.1:8765/api/hud/state', headers={'X-Jarvis-Token': token()})
+            with urlopen(req, timeout=1.5) as response:
                 data = json.loads(response.read().decode('utf-8'))
-                tasks = data.get('active_tasks') or data.get('tasks') or []
 
-            active = next((item for item in tasks if item.get('state') in {'queued', 'running', 'awaiting_confirmation'}), None)
-            if active:
+            self.gaming_mode = bool(data.get('gaming_mode', False))
+            active_task = str(data.get('active_task') or '').strip()
+            if active_task:
                 self.state = 'WORKING'
-                self.task_detail = str(active.get('request', ''))[:24]
+                self.task_detail = active_task[:24]
             else:
                 self.state = 'READY'
                 self.task_detail = ''
+
+            self.hud.sync(
+                gaming_mode=self.gaming_mode,
+                hud_enabled=bool(data.get('hud_enabled', True)),
+                cards=data.get('cards') or [],
+                pending_approvals=data.get('pending_approvals') or [],
+            )
         except Exception:
             self.state = 'SLEEP'
             self.task_detail = ''
 
-        self.root.after(1600, self.poll)
+        # Slow down polling in Gaming Mode so Valorant FPS stays untouched
+        self.root.after(5000 if self.gaming_mode else 1500, self.poll)
 
     def draw_rounded_pill(self, x1, y1, x2, y2, r, fill, outline, width=1):
         points = [
@@ -244,7 +266,8 @@ class RobotPet:
         sub_desc = self.task_detail if self.state == 'WORKING' else ('Click to open dashboard' if self.state == 'READY' else 'Zzz · Idle')
         self.canvas.create_text(tx, 66, text=sub_desc, fill='#6c829c', anchor='w', font=('Segoe UI', 7))
 
-        self.root.after(16, self.tick)
+        # Pause 60fps pet animation during Gaming Mode to protect Valorant FPS
+        self.root.after(1200 if self.gaming_mode else 16, self.tick)
 
 if __name__ == '__main__':
     RobotPet()

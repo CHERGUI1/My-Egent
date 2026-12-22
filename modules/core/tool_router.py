@@ -88,6 +88,8 @@ _TOOL_BILINGUAL_TAGS: dict[str, str] = {
     "mute_system_volume": "اكتم كتم الصامت الصوت mute unmute silence",
     "media_control": "موسيقى اغنية وقف شغل التالي السابق pause play next previous media",
     "set_gaming_mode": "وضع الالعاب العاب جيمينج فريمات gaming mode fps valorant",
+    "show_desktop_card": "بطاقة بطاقه بومودورو برومودورو تايمر قائمة مهام ملخص في البطاقة اعرض بطاقة card pomodoro timer checklist hud",
+    "dismiss_desktop_card": "اغلق البطاقة اخفي البطاقة امسح البطاقة close hide dismiss card hud",
     "tv_control": "تلفاز تلفزيون تلفزة تيفي يوتيوب اعلان كاست tv smarttv youtube skip ad cast",
     "take_screenshot": "لقطة شاشة صورة الشاشة صور الشاشة screenshot capture screen",
     "analyze_screen": "اقرا الشاشة شوف الشاشة ترجم الشاشة حلل الشاشة read see analyze screen",
@@ -307,8 +309,14 @@ def route_tools(
         groups.append({"get_weather"})
         domains.append("weather")
     if any(t in value for t in ("remind", "reminder", "timer", "alarm", "تذكير", "مؤقت", "منبه", "ذكرني")):
-        groups.append({"local_timer_reminder", "schedule_voice_reminder", "list_voice_reminders", "cancel_voice_reminder"})
+        groups.append({"local_timer_reminder", "schedule_voice_reminder", "list_voice_reminders", "cancel_voice_reminder", "show_desktop_card"})
         domains.append("reminders")
+    if any(t in value for t in (
+        "card", "desktop card", "hud", "pomodoro", "checklist",
+        "بطاقة", "بطاقه", "البطاقة", "البطاقه", "بومودورو", "برومودورو", "قائمة مهام", "قائمه مهام",
+    )):
+        groups.append({"show_desktop_card", "dismiss_desktop_card"})
+        domains.append("hud_card")
     if any(t in value for t in (
         "system status", "system health", "running apps", "open apps", "open windows", "running programs",
         "حالة النظام", "حالة الجهاز", "التطبيقات الشغالة", "التطبيقات المفتوحة", "البرامج الشغالة",

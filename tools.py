@@ -719,6 +719,76 @@ TOOL_DECLARATIONS = [
 
             {
 
+                "name": "show_desktop_card",
+
+                "description": (
+                    "Display a sleek floating interactive HUD card on Sir's Windows desktop right next to JARVIS Pet. "
+                    "Use ONLY when Sir explicitly asks to show something in a desktop card, starts a Pomodoro/visual timer in a card, "
+                    "or asks for an interactive checklist/summary card on screen (do NOT pop up cards unprompted for ordinary replies). "
+                    "Supports card_type: 'note' | 'summary' | 'checklist' | 'pomodoro' | 'timer'."
+                ),
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "title": {"type": "STRING", "description": "Short clear card header (e.g. 'جلسة بومودورو', 'ملخص سريع', 'قائمة المراجعة')."},
+
+                        "content": {"type": "STRING", "description": "Readable body text for note/summary cards, or optional note for timer cards."},
+
+                        "card_type": {
+                            "type": "STRING",
+                            "description": "One of: 'note', 'summary', 'checklist', 'pomodoro', 'timer'. Defaults to 'note'.",
+                        },
+
+                        "items": {
+                            "type": "ARRAY",
+                            "items": {"type": "STRING"},
+                            "description": "List of interactive checkable task items when card_type='checklist'.",
+                        },
+
+                        "duration_minutes": {
+                            "type": "NUMBER",
+                            "description": "Countdown length in minutes when card_type='pomodoro' (default 25) or 'timer' (default 5).",
+                        },
+
+                        "auto_close_seconds": {
+                            "type": "NUMBER",
+                            "description": "Optional auto-dismiss timeout in seconds (0 = stay until Sir closes it).",
+                        },
+
+                    },
+
+                    "required": ["title"],
+
+                },
+
+            },
+
+            {
+
+                "name": "dismiss_desktop_card",
+
+                "description": "Close one floating desktop HUD card by card_id, or close all active cards when card_id='all'.",
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "card_id": {"type": "STRING", "description": "Card ID to dismiss, or 'all' (default)."},
+
+                    },
+
+                },
+
+            },
+
+            {
+
                 "name": "send_telegram_file",
 
                 "description": (
@@ -2747,6 +2817,7 @@ _VOICE_TOOL_NAMES = {
     "inspect_whatsapp_study_image",
     "send_discord_message", "check_discord_messages", "discord_control", "send_telegram_message", "list_telegram_groups", "send_telegram_file", "tv_control",
     "check_recent_emails", "get_email_watcher_status", "set_gaming_mode",
+    "show_desktop_card", "dismiss_desktop_card",
     # Persistent reminders, commitments, memory, routines, interests & video studio
     "local_timer_reminder", "acknowledge_reminder", "save_commitment",
     "update_commitment", "get_companion_briefing",
@@ -4125,6 +4196,22 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             "count": len(gs),
             "message": ("Known Telegram groups: " + ", ".join(f"{g['title']} ({g['chat_id']})" for g in gs)) if gs else "No Telegram groups indexed yet. Add the bot to a group and send one message there.",
         })(__import__("modules.core.telegram_service", fromlist=["list_telegram_groups"]).list_telegram_groups()),
+
+        "show_desktop_card": lambda: __import__(
+            "modules.desktop.hud_cards", fromlist=["push_card"]
+        ).push_card(
+            str(arguments.get("title", "")),
+            str(arguments.get("content", "")),
+            card_type=str(arguments.get("card_type", "note")),
+            items=arguments.get("items") if isinstance(arguments.get("items"), list) else None,
+            duration_minutes=arguments.get("duration_minutes"),
+            auto_close_seconds=float(arguments.get("auto_close_seconds") or 0.0),
+            source="jarvis",
+        ),
+
+        "dismiss_desktop_card": lambda: __import__(
+            "modules.desktop.hud_cards", fromlist=["dismiss_card"]
+        ).dismiss_card(str(arguments.get("card_id", "all"))),
 
         "send_telegram_file": lambda: __import__(
             "modules.core.telegram_service", fromlist=["request_telegram_file_send"]

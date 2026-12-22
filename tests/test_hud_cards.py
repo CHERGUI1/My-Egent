@@ -1,0 +1,127 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from modules.core import learning_engine as le
+from modules.core import tool_router
+from modules.desktop import hud_cards as hc
+from modules.desktop import hud_renderer as hr
+import tools
+
+
+def test_push_list_and_dismiss_hud_cards(tmp_path: Path) -> None:
+    now = 1_700_000_000.0
+    res = hc.push_card(
+        "ملخص الترموديناميك",
+        "القانون الأول: حفظ الطاقة ΔU = Q - W",
+        card_type="summary",
+        work_dir=tmp_path,
+        now=now,
+    )
+    assert res["ok"] is True
+    cid = res["card"]["id"]
+
+    cards = hc.list_cards(work_dir=tmp_path, now=now + 5)
+    assert len(cards) == 1 and cards[0]["id"] == cid
+
+    # Auto-expiring card vanishes after deadline
+    hc.push_card(
+        "تنبيه سريع",
+        "ينتهي بعد 10 ثوان",
+        auto_close_seconds=10,
+        work_dir=tmp_path,
+        now=now,
+    )
+    assert len(hc.list_cards(work_dir=tmp_path, now=now + 5)) == 2
+    assert len(hc.list_cards(work_dir=tmp_path, now=now + 15)) == 1
+
+    # Dismiss single card
+    dis = hc.dismiss_card(cid, work_dir=tmp_path)
+    assert dis["ok"] is True and dis["removed"] == 1
+    assert hc.list_cards(work_dir=tmp_path, now=now + 20) == []
+
+
+def test_pomodoro_and_checklist_interactive_controls(tmp_path: Path) -> None:
+    t0 = 1_700_000_000.0
+    pomo = hc.push_card("جلسة بومودورو", card_type="pomodoro", work_dir=tmp_path, now=t0)
+    assert pomo["ok"] is True
+    pid = pomo["card"]["id"]
+    assert pomo["card"]["duration_seconds"] == 25 * 60
+    assert pomo["card"]["paused"] is False
+
+    # Pause after 100s -> 1400s remaining
+    paused = hc.control_timer_card(pid, "toggle_pause", work_dir=tmp_path, now=t0 + 100)
+    assert paused["ok"] is True
+    assert paused["card"]["paused"] is True
+    assert paused["card"]["remaining_seconds"] == 1400
+
+    # Extend by +5 min while paused
+    ext = hc.control_timer_card(pid, "extend", add_seconds=300, work_dir=tmp_path, now=t0 + 120)
+    assert ext["ok"] is True
+    assert ext["card"]["remaining_seconds"] == 1700
+
+    # Resume -> ends_at = now + 1700
+    resumed = hc.control_timer_card(pid, "toggle_pause", work_dir=tmp_path, now=t0 + 200)
+    assert resumed["ok"] is True
+    assert resumed["card"]["paused"] is False
+    assert resumed["card"]["ends_at"] == t0 + 200 + 1700
+
+    # Checklist auto-splits newline content and toggles cleanly
+    chk = hc.push_card(
+        "مهام الدراسة",
+        "- مراجعة الفصل 1\n- حل تمرين 3\n- [x] طباعة الملخص",
+        card_type="checklist",
+        work_dir=tmp_path,
+        now=t0,
+    )
+    assert chk["ok"] is True
+    cid = chk["card"]["id"]
+    items = chk["card"]["items"]
+    assert len(items) == 3
+    assert items[0]["done"] is False and items[2]["done"] is True
+
+    toggled = hc.toggle_checklist_item(cid, 0, work_dir=tmp_path)
+    assert toggled["ok"] is True
+    assert toggled["card"]["items"][0]["done"] is True
+
+
+def test_save_hud_card_to_sm2_learning(tmp_path: Path) -> None:
+    res = hc.push_card(
+        "معادلة برنولي",
+        "P + 1/2 * rho * v^2 + rho * g * h = const",
+        card_type="note",
+        work_dir=tmp_path,
+    )
+    cid = res["card"]["id"]
+    saved = hc.save_card_to_learning(cid, work_dir=tmp_path)
+    assert saved["ok"] is True
+    stored = le.get_card(int(saved["card_id"]), work_dir=tmp_path)
+    assert stored is not None
+    assert "برنولي" in stored["title"]
+
+
+def test_tool_router_and_voice_exposure_for_desktop_cards() -> None:
+    assert "show_desktop_card" in tools._VOICE_TOOL_NAMES
+    assert "dismiss_desktop_card" in tools._VOICE_TOOL_NAMES
+
+    all_decls = tools.TOOL_DECLARATIONS[0]["function_declarations"]
+    pomo_route = tool_router.route_tools("يا جارفيس شغّل بومودورو في البطاقة من فضلك", all_decls)
+    assert "show_desktop_card" in pomo_route.allowed
+
+    card_route = tool_router.route_tools("يا جارفيس أعطني بطاقة فيها ملخص سريع", all_decls)
+    assert "show_desktop_card" in card_route.allowed
+
+    # Plain greeting stays 0-tool chat (no unprompted cards!)
+    chat_route = tool_router.route_tools("مرحبا كيف حالك اليوم؟", all_decls)
+    assert chat_route.allowed == set()
+
+
+def test_hud_renderer_draft_and_rtl_helpers() -> None:
+    assert hr._is_arabic_dominant("مرحباً بكم في جلسة الدراسة") is True
+    assert hr._is_arabic_dominant("Hello world from Python") is False
+
+    field, val = hr._extract_editable_draft_field(
+        {"tool": "send_discord_message", "arguments": {"channel": "study-chat", "message": "هيا للدراسة!"}}
+    )
+    assert field == "message" and val == "هيا للدراسة!"
+    assert "study-chat" in hr._approval_recipient_label({"arguments": {"channel": "study-chat"}})

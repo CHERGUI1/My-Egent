@@ -17,7 +17,6 @@ PID_FILE = WORK / "jarvis.pid"
 PHONE_PID_FILE = WORK / "jarvis-phone.pid"
 LIVE_PID_FILE = WORK / "jarvis-live.pid"
 PET_PID_FILE = WORK / "jarvis-pet.pid"
-QUICKBAR_PID_FILE = WORK / "jarvis-quickbar.pid"
 WHATSAPP_PID_FILE = WORK / "jarvis-whatsapp.pid"
 _LAUNCHER_MUTEX = None
 
@@ -160,18 +159,13 @@ def main() -> None:
     bg_env = {**os.environ, "JARVIS_BG": "1"}
 
     watched_sources = _project_source_files(ROOT)
-    managed_services: list[tuple[str, Path, str]] = [
+    for script, pid_file, marker in (
         ("main.py", PID_FILE, "main.py"),
         ("phone_dashboard.py", PHONE_PID_FILE, "phone_dashboard.py"),
         ("phone_live_bridge.py", LIVE_PID_FILE, "phone_live_bridge.py"),
         ("jarvis_pet.pyw", PET_PID_FILE, "jarvis_pet.pyw"),
-    ]
-    if os.getenv("JARVIS_QUICK_BAR_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}:
-        if (ROOT / "quick_bar.pyw").is_file():
-            managed_services.append(("quick_bar.pyw", QUICKBAR_PID_FILE, "quick_bar.pyw"))
-
-    for script, pid_file, marker in managed_services:
-        if script in ("phone_dashboard.py", "main.py", "quick_bar.pyw"):
+    ):
+        if script in ("phone_dashboard.py", "main.py", "jarvis_pet.pyw"):
             _restart_service_if_stale(pid_file, marker, watched_sources)
         if not _already_running(pid_file, marker):
             process = subprocess.Popen(

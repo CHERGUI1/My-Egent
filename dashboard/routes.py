@@ -1163,6 +1163,45 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 })
                 return
 
+            if clean_path == "/api/hud/state" and self._authorized():
+                from modules.desktop import hud_cards as _hud
+                from tools import list_pending_confirmations as _list_pending
+                try:
+                    from modules.core.gaming_mode import is_enabled as _hud_gaming_enabled
+                    is_gaming = bool(_hud_gaming_enabled())
+                except Exception:
+                    is_gaming = False
+                hud_enabled = os.getenv("JARVIS_HUD_CARDS_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
+                active_task = ""
+                if TASK_LEDGER:
+                    try:
+                        active_list = TASK_LEDGER.active()
+                        first_act = next(
+                            (t for t in active_list if t.get("state") in {"queued", "running", "awaiting_confirmation"}),
+                            None,
+                        )
+                        if first_act:
+                            active_task = str(first_act.get("request") or "")[:40]
+                    except Exception:
+                        active_task = ""
+                pending_list: list[dict[str, Any]] = []
+                if hud_enabled and not is_gaming:
+                    try:
+                        pending_list = _list_pending()
+                    except Exception:
+                        pending_list = []
+                cards_list = _hud.list_cards(work_dir=WORK) if (hud_enabled and not is_gaming) else []
+                self._respond(HTTPStatus.OK, {
+                    "ok": True,
+                    "gaming_mode": is_gaming,
+                    "hud_enabled": hud_enabled,
+                    "active_task": active_task,
+                    "cards": cards_list,
+                    "pending_approvals": pending_list,
+                    "server_time": time.time(),
+                })
+                return
+
             if clean_path == "/api/conversation" and self._authorized():
                 import conversation_history
                 if TASK_LEDGER and hasattr(TASK_LEDGER, "all"):
@@ -2585,61 +2624,32 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 self._respond(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return
 
-            if clean_path == "/api/quick":
+            if clean_path == "/api/hud/action":
                 if not self._authorized():
                     return
-                body = self._body(max_size=4_500_000)
+                body = self._body(max_size=65_536)
                 if body is None:
                     return
-                if not limiter.allow():
-                    self._respond(HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": "Requests are limited. Try again in a minute."})
-                    return
-                from modules.desktop.quick_actions import analyze_quick_image, execute_quick_request
-                from modules.core import learning_engine as _le
-                import conversation_history as _ch
-
-                quick_req_id = secrets.token_urlsafe(12)
-                raw_label = str(body.get("input") or "").strip() or "[Quick Bar]"
-
-                def _run_quick_chat(prompt_text: str) -> str:
-                    conv_id = _ch.begin_turn(raw_label[:400], "desktop")
+                from modules.desktop import hud_cards as _hud
+                act = str(body.get("action") or "").strip().lower()
+                cid = str(body.get("card_id") or "").strip()
+                if act == "dismiss":
+                    res = _hud.dismiss_card(cid or "all", work_dir=WORK)
+                elif act == "toggle_item":
                     try:
-                        recent_hist = _ch.recent_context_messages(limit=6)
-                        out_reply = run_phone_turn(
-                            client_pool,
-                            model,
-                            prompt_text,
-                            recent_hist,
-                            client_request_id=quick_req_id,
-                            workspace_id="general",
-                            channel="desktop",
-                        )
-                        _ch.finish_turn(conv_id, out_reply, "completed")
-                        return out_reply
-                    except Exception as _exc:
-                        _ch.finish_turn(conv_id, f"Quick Bar error: {_exc}", "failed")
-                        raise
-
-                try:
-                    result = execute_quick_request(
-                        body,
-                        run_chat_fn=_run_quick_chat,
-                        vision_fn=lambda p, img, mime: analyze_quick_image(client_pool, model, p, img, mime_type=mime),
-                        generate_card_fn=_le.default_generate,
-                        work_dir=WORK,
-                    )
-                    log_background_event(
-                        "quick_bar",
-                        f"action_{result.get('action', 'general')}",
-                        ok=bool(result.get("ok")),
-                        detail=raw_label[:120],
-                        work_dir=WORK,
-                    )
-                    self._respond(HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST, result)
-                except Exception as exc:
-                    err_low = str(exc).lower()
-                    status_code = HTTPStatus.TOO_MANY_REQUESTS if any(k in err_low for k in ("429", "quota", "resource_exhausted")) else HTTPStatus.BAD_GATEWAY
-                    self._respond(status_code, {"ok": False, "error": f"Quick Bar error: {exc}"})
+                        idx = int(body.get("index", -1))
+                    except (TypeError, ValueError):
+                        idx = -1
+                    res = _hud.toggle_checklist_item(cid, idx, work_dir=WORK)
+                elif act == "timer":
+                    t_act = str(body.get("timer_action") or "toggle_pause").strip().lower()
+                    add_sec = int(body.get("add_seconds") or 300)
+                    res = _hud.control_timer_card(cid, t_act, add_seconds=add_sec, work_dir=WORK)
+                elif act == "save_learning":
+                    res = _hud.save_card_to_learning(cid, work_dir=WORK)
+                else:
+                    res = {"ok": False, "error": f"Unknown HUD action: {act}"}
+                self._respond(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return
 
             body = {} if clean_path in {"/api/service/start", "/api/service/stop", "/api/mic/mute", "/api/permissions/reject-all", "/api/screenshot/test"} and self.headers.get("Content-Length", "0") in {"", "0"} else self._body()
