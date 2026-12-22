@@ -1720,15 +1720,17 @@ def main() -> None:
     import conversation_history
     conversation_history.start_stale_turn_reaper()
 
-    # Launch Modern Cockpit UI Dashboard in background thread
-    try:
-        import threading
-        from ui_dashboard import launch_dashboard
-        ui_thread = threading.Thread(target=lambda: launch_dashboard().mainloop(), daemon=True, name="JarvisCockpitUI")
-        ui_thread.start()
-        print("[main] Jarvis 2.0 Cockpit Dashboard launched.")
-    except Exception as exc:
-        print(f"[main] Cockpit UI launch notice: {exc}")
+    # Legacy Tkinter Cockpit UI is disabled by default (replaced by desktop_pc_next web panel).
+    # Set JARVIS_COCKPIT_UI=1 in .env only if you explicitly want the old Tkinter window.
+    if os.getenv("JARVIS_COCKPIT_UI", "0").strip().lower() in {"1", "true", "yes", "on"}:
+        try:
+            import threading
+            from ui_dashboard import launch_dashboard
+            ui_thread = threading.Thread(target=lambda: launch_dashboard().mainloop(), daemon=True, name="JarvisCockpitUI")
+            ui_thread.start()
+            print("[main] Jarvis 2.0 Cockpit Dashboard launched.")
+        except Exception as exc:
+            print(f"[main] Cockpit UI launch notice: {exc}")
 
     try:
         import discord_service
