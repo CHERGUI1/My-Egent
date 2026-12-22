@@ -45,6 +45,36 @@ def test_digest_and_learning_rotate_past_invalid_first_key(monkeypatch: pytest.M
     assert tried_keys == ["BAD_KEY_1", "GOOD_KEY_2"]
 
 
+def test_digest_tries_same_model_on_second_key_before_downgrading(monkeypatch: pytest.MonkeyPatch) -> None:
+    import config
+    from google import genai
+
+    monkeypatch.setattr(config, "get_api_keys", lambda: ["KEY_1_QUOTA", "KEY_2_OK"])
+    attempts: list[tuple[str, str]] = []
+
+    class FakeModels:
+        def __init__(self, key: str) -> None:
+            self.key = key
+
+        def generate_content(self, **kw):
+            model = str(kw.get("model", ""))
+            attempts.append((model, self.key))
+            if self.key == "KEY_1_QUOTA":
+                raise RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")
+            return SimpleNamespace(
+                text="ok from key 2",
+                usage_metadata=SimpleNamespace(prompt_token_count=5, candidates_token_count=2, total_token_count=7),
+            )
+
+    monkeypatch.setattr(genai, "Client", lambda api_key: SimpleNamespace(models=FakeModels(api_key)))
+    text, _ = conversation_digest.gemini_generate("hi")
+    assert text == "ok from key 2"
+    # Must try the SAME primary model on KEY_2 before downgrading to fallback model!
+    assert len(attempts) == 2
+    assert attempts[0][0] == attempts[1][0]
+    assert [k for _, k in attempts] == ["KEY_1_QUOTA", "KEY_2_OK"]
+
+
 def test_main_live_voice_rotates_on_invalid_api_key_before_fatal() -> None:
     src = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
     assert "bad_auth_keys" in src

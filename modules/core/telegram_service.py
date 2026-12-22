@@ -187,10 +187,13 @@ def transcribe_voice_bytes(audio_bytes: bytes, mime_type: str = "audio/ogg") -> 
     )
     last_error = "unknown error"
     models = list(dict.fromkeys([MODEL_ROLE_FAST_TOOLS, "gemini-3.1-flash-lite", "gemini-2.5-flash"]))
-    for key in keys:
-        client = genai.Client(api_key=key)
-        for model in models:
+    dead_keys: set[int] = set()
+    for model in models:
+        for idx, key in enumerate(keys):
+            if idx in dead_keys:
+                continue
             try:
+                client = genai.Client(api_key=key)
                 response = client.models.generate_content(
                     model=model,
                     contents=[types.Part.from_bytes(data=audio_bytes, mime_type=mime_type), prompt],
@@ -203,7 +206,7 @@ def transcribe_voice_bytes(audio_bytes: bytes, mime_type: str = "audio/ogg") -> 
                 last_error = f"{type(exc).__name__}: {str(exc)[:140]}"
                 err_low = str(exc).lower()
                 if any(tok in err_low for tok in ("api key not valid", "api_key_invalid", "unauthenticated", "permission")):
-                    break
+                    dead_keys.add(idx)
     return {"ok": False, "error": f"Voice transcription failed ({last_error})"}
 
 

@@ -557,10 +557,13 @@ def default_generate(prompt: str) -> str:
         raise RuntimeError("No Gemini API key configured.")
     last_exc: Exception | None = None
     models = list(dict.fromkeys([MODEL_ROLE_FAST_TOOLS, "gemini-3.1-flash-lite", "gemini-2.5-flash"]))
-    for key in keys:
-        client = genai.Client(api_key=key)
-        for model in models:
+    dead_keys: set[int] = set()
+    for model in models:
+        for idx, key in enumerate(keys):
+            if idx in dead_keys:
+                continue
             try:
+                client = genai.Client(api_key=key)
                 resp = client.models.generate_content(
                     model=model,
                     contents=prompt,
@@ -573,8 +576,7 @@ def default_generate(prompt: str) -> str:
                 last_exc = exc
                 err_low = str(exc).lower()
                 if any(tok in err_low for tok in ("api key not valid", "api_key_invalid", "unauthenticated", "permission")):
-                    break
-            last_exc = exc
+                    dead_keys.add(idx)
     raise RuntimeError(f"Learning model failed: {type(last_exc).__name__ if last_exc else 'empty'}")
 
 

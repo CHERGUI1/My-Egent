@@ -171,10 +171,14 @@ def gemini_generate(prompt: str) -> tuple[str, dict[str, Any]]:
         raise RuntimeError("no Gemini API key configured")
     last_error: Exception | None = None
     models = list(dict.fromkeys([MODEL_ROLE_FAST_TOOLS, "gemini-3.1-flash-lite"]))
-    for key in keys:
-        client = genai.Client(api_key=key)
-        for model in models:
+    dead_keys: set[int] = set()
+    # Model-first: exhaust all healthy keys on the stronger model before downgrading.
+    for model in models:
+        for idx, key in enumerate(keys):
+            if idx in dead_keys:
+                continue
             try:
+                client = genai.Client(api_key=key)
                 response = client.models.generate_content(
                     model=model,
                     contents=prompt,
@@ -188,11 +192,11 @@ def gemini_generate(prompt: str) -> tuple[str, dict[str, Any]]:
                     "total_tokens": getattr(meta, "total_token_count", None),
                 }
                 return str(response.text or ""), usage
-            except Exception as exc:  # try next model or next key
+            except Exception as exc:
                 last_error = exc
                 err_low = str(exc).lower()
                 if any(tok in err_low for tok in ("api key not valid", "api_key_invalid", "unauthenticated", "permission")):
-                    break  # skip remaining models on this dead key and try next key immediately
+                    dead_keys.add(idx)
     raise RuntimeError(f"digest model failed: {type(last_error).__name__}")
 
 
