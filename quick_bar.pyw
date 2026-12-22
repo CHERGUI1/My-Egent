@@ -588,7 +588,11 @@ class JarvisQuickBar:
         self.result_box.configure(state=tk.NORMAL)
         self.result_box.delete("1.0", tk.END)
         if body_text:
-            self.result_box.insert("1.0", body_text)
+            ar_chars = sum(1 for ch in body_text if "\u0600" <= ch <= "\u06ff")
+            self.result_box.tag_configure("rtl", justify="right")
+            self.result_box.tag_configure("ltr", justify="left")
+            tag = "rtl" if ar_chars > len(body_text) * 0.18 else "ltr"
+            self.result_box.insert("1.0", body_text, tag)
         self.result_box.configure(state=tk.DISABLED)
         x, y = self.root.winfo_x(), self.root.winfo_y()
         self.root.geometry(f"{self.BAR_WIDTH}x{self.EXPANDED_HEIGHT}+{x}+{y}")
@@ -625,7 +629,7 @@ class JarvisQuickBar:
         def _worker() -> None:
             headers = {"Content-Type": "application/json"}
             if PHONE_TOKEN:
-                headers["Authorization"] = f"Bearer {PHONE_TOKEN}"
+                headers["X-Jarvis-Token"] = PHONE_TOKEN
             try:
                 with httpx.Client(timeout=95.0) as client:
                     resp = client.post(DASHBOARD_URL, json=payload, headers=headers)

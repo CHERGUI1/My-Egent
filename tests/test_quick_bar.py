@@ -159,3 +159,9 @@ def test_execute_quick_request_routes_vision_chat_and_guards_clipboard(tmp_path:
     )
     assert r4["ok"] is True and r4["kind"] == "learning_card"
     assert r4["card"]["domain"] == "فيزياء"
+
+
+def test_quick_bar_uses_dashboard_x_jarvis_token_header() -> None:
+    src = Path("quick_bar.pyw").read_text(encoding="utf-8")
+    assert 'headers["X-Jarvis-Token"]' in src
+    assert 'headers["Authorization"]' not in src
