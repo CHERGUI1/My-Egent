@@ -71,20 +71,26 @@ def extractor_generate(prompt: str) -> tuple[str, dict[str, Any]]:
         keys = get_api_keys()
         if not keys:
             raise RuntimeError("no Gemini API key configured")
-        client = genai.Client(api_key=keys[0])
-        response = client.models.generate_content(
-            model=custom_model,
-            contents=prompt,
-            config=types.GenerateContentConfig(temperature=0.2, max_output_tokens=1100),
-        )
-        meta = getattr(response, "usage_metadata", None)
-        usage = {
-            "model": custom_model,
-            "prompt_tokens": getattr(meta, "prompt_token_count", None),
-            "output_tokens": getattr(meta, "candidates_token_count", None),
-            "total_tokens": getattr(meta, "total_token_count", None),
-        }
-        return str(response.text or ""), usage
+        last_exc: Exception | None = None
+        for key in keys:
+            try:
+                client = genai.Client(api_key=key)
+                response = client.models.generate_content(
+                    model=custom_model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(temperature=0.2, max_output_tokens=1100),
+                )
+                meta = getattr(response, "usage_metadata", None)
+                usage = {
+                    "model": custom_model,
+                    "prompt_tokens": getattr(meta, "prompt_token_count", None),
+                    "output_tokens": getattr(meta, "candidates_token_count", None),
+                    "total_tokens": getattr(meta, "total_token_count", None),
+                }
+                return str(response.text or ""), usage
+            except Exception as exc:
+                last_exc = exc
+        raise last_exc or RuntimeError("extractor model failed")
     except Exception as exc:
         log_background_event(
             "memory_extractor",

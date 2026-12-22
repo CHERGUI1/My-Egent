@@ -1420,6 +1420,7 @@ async def run() -> None:
 
     max_reconnects = max(1, int(os.getenv("JARVIS_MAX_RECONNECTS", "5")))
     key_idx = 0
+    bad_auth_keys: set[int] = set()
     client = genai.Client(api_key=api_keys[0])
     mcp_bridge = MCPBridge()
     asyncio.create_task(mcp_bridge.watch_configuration(), name="mcp-config-watcher")
@@ -1610,24 +1611,43 @@ async def run() -> None:
                     continue
 
                 print(f"[live error] {type(exc).__name__}: {exc}")
-                if any(k in message for k in ("quota", "resource_exhausted", "429", "rate limit", "permission", "unauthenticated")):
-                    if len(api_keys) > 1:
-                        key_idx = (key_idx + 1) % len(api_keys)
-                        next_key = api_keys[key_idx]
-                        client = genai.Client(api_key=next_key)
-                        log_live_session_disconnected(
-                            _WORK_DIR,
-                            current_model,
-                            exc,
-                            session_duration_seconds=session_duration,
-                            healthy_disconnect=False,
-                            resume_handle_sent=resume_handle_sent,
-                            resume_succeeded=session_state.resume_succeeded,
-                        )
-                        print(f"[live] Quota/Auth issue encountered. Auto-rotated to API key #{key_idx + 1} of {len(api_keys)}...")
-                        notify("Jarvis Key Rotated", f"Switched to Gemini API key #{key_idx + 1}.")
-                        await asyncio.sleep(0.5)
-                        continue
+                is_auth_key_err = any(
+                    k in message
+                    for k in ("api key not valid", "api_key_invalid", "invalid api key", "unauthenticated", "permission")
+                )
+                is_rotatable_err = is_auth_key_err or any(
+                    k in message for k in ("quota", "resource_exhausted", "429", "rate limit")
+                )
+                if is_auth_key_err:
+                    bad_auth_keys.add(key_idx)
+                if is_rotatable_err and len(api_keys) > 1 and len(bad_auth_keys) < len(api_keys):
+                    for step in range(1, len(api_keys)):
+                        cand = (key_idx + step) % len(api_keys)
+                        if cand not in bad_auth_keys:
+                            key_idx = cand
+                            break
+                    next_key = api_keys[key_idx]
+                    client = genai.Client(api_key=next_key)
+                    log_live_session_disconnected(
+                        _WORK_DIR,
+                        current_model,
+                        exc,
+                        session_duration_seconds=session_duration,
+                        healthy_disconnect=False,
+                        resume_handle_sent=resume_handle_sent,
+                        resume_succeeded=session_state.resume_succeeded,
+                    )
+                    log_background_event(
+                        "live_voice",
+                        "api_key_rotated",
+                        ok=True,
+                        detail=f"Rotated to Gemini API key #{key_idx + 1}/{len(api_keys)} after {type(exc).__name__}",
+                        work_dir=_WORK_DIR,
+                    )
+                    print(f"[live] Quota/Auth issue encountered. Auto-rotated to API key #{key_idx + 1} of {len(api_keys)}...")
+                    notify("Jarvis Key Rotated", f"Switched to Gemini API key #{key_idx + 1}.")
+                    await asyncio.sleep(0.5)
+                    continue
 
                 if any(fatal in message for fatal in FATAL_ERRORS):
                     log_live_session_disconnected(

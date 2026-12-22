@@ -180,25 +180,30 @@ def transcribe_voice_bytes(audio_bytes: bytes, mime_type: str = "audio/ogg") -> 
     from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=keys[0])
     prompt = (
         "Transcribe this voice message accurately in its original language "
         "(Arabic, Moroccan Darija, French, or English; keep mixed terms as spoken). "
         "Return ONLY the exact transcription text with no commentary or prefix."
     )
     last_error = "unknown error"
-    for model in dict.fromkeys([MODEL_ROLE_FAST_TOOLS, "gemini-3.1-flash-lite", "gemini-2.5-flash"]):
-        try:
-            response = client.models.generate_content(
-                model=model,
-                contents=[types.Part.from_bytes(data=audio_bytes, mime_type=mime_type), prompt],
-            )
-            text = " ".join(str(response.text or "").strip().split())
-            if text:
-                return {"ok": True, "text": text, "model": model}
-            last_error = "empty transcription"
-        except Exception as exc:
-            last_error = f"{type(exc).__name__}: {str(exc)[:140]}"
+    models = list(dict.fromkeys([MODEL_ROLE_FAST_TOOLS, "gemini-3.1-flash-lite", "gemini-2.5-flash"]))
+    for key in keys:
+        client = genai.Client(api_key=key)
+        for model in models:
+            try:
+                response = client.models.generate_content(
+                    model=model,
+                    contents=[types.Part.from_bytes(data=audio_bytes, mime_type=mime_type), prompt],
+                )
+                text = " ".join(str(response.text or "").strip().split())
+                if text:
+                    return {"ok": True, "text": text, "model": model}
+                last_error = "empty transcription"
+            except Exception as exc:
+                last_error = f"{type(exc).__name__}: {str(exc)[:140]}"
+                err_low = str(exc).lower()
+                if any(tok in err_low for tok in ("api key not valid", "api_key_invalid", "unauthenticated", "permission")):
+                    break
     return {"ok": False, "error": f"Voice transcription failed ({last_error})"}
 
 

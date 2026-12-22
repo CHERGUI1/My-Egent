@@ -169,25 +169,30 @@ def gemini_generate(prompt: str) -> tuple[str, dict[str, Any]]:
     keys = get_api_keys()
     if not keys:
         raise RuntimeError("no Gemini API key configured")
-    client = genai.Client(api_key=keys[0])
     last_error: Exception | None = None
-    for model in dict.fromkeys([MODEL_ROLE_FAST_TOOLS, "gemini-3.1-flash-lite"]):
-        try:
-            response = client.models.generate_content(
-                model=model,
-                contents=prompt,
-                config=types.GenerateContentConfig(temperature=0.2, max_output_tokens=900),
-            )
-            meta = getattr(response, "usage_metadata", None)
-            usage = {
-                "model": model,
-                "prompt_tokens": getattr(meta, "prompt_token_count", None),
-                "output_tokens": getattr(meta, "candidates_token_count", None),
-                "total_tokens": getattr(meta, "total_token_count", None),
-            }
-            return str(response.text or ""), usage
-        except Exception as exc:  # try the next model
-            last_error = exc
+    models = list(dict.fromkeys([MODEL_ROLE_FAST_TOOLS, "gemini-3.1-flash-lite"]))
+    for key in keys:
+        client = genai.Client(api_key=key)
+        for model in models:
+            try:
+                response = client.models.generate_content(
+                    model=model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(temperature=0.2, max_output_tokens=900),
+                )
+                meta = getattr(response, "usage_metadata", None)
+                usage = {
+                    "model": model,
+                    "prompt_tokens": getattr(meta, "prompt_token_count", None),
+                    "output_tokens": getattr(meta, "candidates_token_count", None),
+                    "total_tokens": getattr(meta, "total_token_count", None),
+                }
+                return str(response.text or ""), usage
+            except Exception as exc:  # try next model or next key
+                last_error = exc
+                err_low = str(exc).lower()
+                if any(tok in err_low for tok in ("api key not valid", "api_key_invalid", "unauthenticated", "permission")):
+                    break  # skip remaining models on this dead key and try next key immediately
     raise RuntimeError(f"digest model failed: {type(last_error).__name__}")
 
 
