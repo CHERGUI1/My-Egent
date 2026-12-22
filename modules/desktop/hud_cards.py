@@ -107,6 +107,79 @@ def list_cards(*, work_dir: Path | None = None, now: float | None = None) -> lis
         return active
 
 
+def summarize_active_cards(*, work_dir: Path | None = None, now: float | None = None) -> dict[str, Any]:
+    """Return live ground-truth state of all currently open desktop HUD cards for JARVIS."""
+    ts = time.time() if now is None else float(now)
+    cards = list_cards(work_dir=work_dir, now=ts)
+    if not cards:
+        return {
+            "ok": True,
+            "count": 0,
+            "cards": [],
+            "message": "لا توجد أي بطاقة مفتوحة على سطح المكتب حالياً (0 بطاقات).",
+        }
+
+    enriched: list[dict[str, Any]] = []
+    lines: list[str] = []
+    for c in cards:
+        ctype = str(c.get("type") or "note")
+        cid = str(c.get("id") or "")
+        title = str(c.get("title") or "")
+        item: dict[str, Any] = {"id": cid, "type": ctype, "title": title}
+
+        if ctype in {"pomodoro", "timer"}:
+            paused = bool(c.get("paused", False))
+            rem = int(round(float(c.get("remaining_seconds") or 0))) if paused else max(0, int(round(float(c.get("ends_at") or ts) - ts)))
+            mins, secs = divmod(rem, 60)
+            item["paused"] = paused
+            item["remaining_seconds"] = rem
+            status = "متوقف مؤقتاً" if paused else ("منتهي" if rem <= 0 else "يعمل")
+            lines.append(f"- [{ctype}] «{title}» (id={cid}): المتبقي {mins:02d}:{secs:02d} ({status})")
+        elif ctype == "stopwatch":
+            paused = bool(c.get("paused", False))
+            elap = int(round(float(c.get("elapsed_seconds") or 0))) if paused else max(0, int(round(ts - float(c.get("started_at") or ts))))
+            mins, secs = divmod(elap, 60)
+            item["paused"] = paused
+            item["elapsed_seconds"] = elap
+            lines.append(f"- [stopwatch] «{title}» (id={cid}): المنقضي {mins:02d}:{secs:02d} ({'متوقف' if paused else 'يعمل'})")
+        elif ctype == "checklist":
+            items = c.get("items") or []
+            done = [it["text"] for it in items if it.get("done")]
+            todo = [it["text"] for it in items if not it.get("done")]
+            item["done_count"] = len(done)
+            item["total_count"] = len(items)
+            item["remaining_items"] = todo
+            lines.append(f"- [checklist] «{title}» (id={cid}): مكتمل {len(done)}/{len(items)}" + (f" | المتبقي: {', '.join(todo[:5])}" if todo else " | مكتملة بالكامل"))
+        elif ctype == "quiz":
+            qs = c.get("questions") or []
+            answered = [q for q in qs if q.get("selected_index") is not None]
+            correct = [q for q in answered if int(q["selected_index"]) == int(q.get("correct_index") or 0)]
+            wrong = [
+                {
+                    "question": q.get("question"),
+                    "chosen": (q.get("options") or [])[int(q["selected_index"])] if 0 <= int(q["selected_index"]) < len(q.get("options") or []) else "",
+                    "correct": (q.get("options") or [])[int(q.get("correct_index") or 0)] if 0 <= int(q.get("correct_index") or 0) < len(q.get("options") or []) else "",
+                }
+                for q in answered
+                if int(q["selected_index"]) != int(q.get("correct_index") or 0)
+            ]
+            item["answered"] = len(answered)
+            item["total"] = len(qs)
+            item["score"] = len(correct)
+            item["wrong_answers"] = wrong
+            lines.append(f"- [quiz] «{title}» (id={cid}): تمت الإجابة على {len(answered)}/{len(qs)} | النتيجة {len(correct)}/{len(answered) or len(qs)}")
+        else:
+            lines.append(f"- [{ctype}] «{title}» (id={cid})")
+        enriched.append(item)
+
+    return {
+        "ok": True,
+        "count": len(enriched),
+        "cards": enriched,
+        "message": f"البطاقات المفتوحة حالياً ({len(enriched)}):\n" + "\n".join(lines),
+    }
+
+
 def _normalize_links(links: Any, fallback_content: str = "") -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     if isinstance(links, list):

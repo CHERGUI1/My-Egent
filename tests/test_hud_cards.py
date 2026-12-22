@@ -276,3 +276,28 @@ def test_mcq_quiz_deck_flow_and_sm2_save(tmp_path: Path) -> None:
 
     saved = hc.save_card_to_learning(qid, work_dir=tmp_path)
     assert saved["ok"] is True
+
+
+def test_list_desktop_cards_reflects_live_close_and_progress(tmp_path: Path) -> None:
+    assert "list_desktop_cards" in tools._VOICE_TOOL_NAMES
+    all_decls = tools.TOOL_DECLARATIONS[0]["function_declarations"]
+    r = tool_router.route_tools("هل هناك بطاقة مفتوحة الآن؟", all_decls)
+    assert "list_desktop_cards" in r.allowed
+
+    # Empty initially
+    empty = hc.summarize_active_cards(work_dir=tmp_path)
+    assert empty["ok"] is True and empty["count"] == 0
+
+    # Push checklist + tick 1 item -> summary reports exact remaining item
+    chk = hc.push_card("مهامي", items=["مهمة 1", "مهمة 2"], card_type="checklist", work_dir=tmp_path)
+    cid = chk["card"]["id"]
+    hc.toggle_checklist_item(cid, 0, work_dir=tmp_path)
+    live = hc.summarize_active_cards(work_dir=tmp_path)
+    assert live["count"] == 1
+    assert live["cards"][0]["done_count"] == 1
+    assert live["cards"][0]["remaining_items"] == ["مهمة 2"]
+
+    # User clicks X (dismiss) -> summary immediately reports 0 open cards
+    hc.dismiss_card(cid, work_dir=tmp_path)
+    after = hc.summarize_active_cards(work_dir=tmp_path)
+    assert after["count"] == 0

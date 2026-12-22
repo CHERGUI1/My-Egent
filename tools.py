@@ -821,6 +821,20 @@ TOOL_DECLARATIONS = [
 
             {
 
+                "name": "list_desktop_cards",
+
+                "description": (
+                    "Check the LIVE ground-truth list of currently open floating desktop HUD cards, including remaining Pomodoro/timer time, "
+                    "checked/remaining checklist items, and MCQ quiz score/mistakes. ALWAYS call this before saying whether any card is open "
+                    "or reporting card progress — never guess from conversation memory because Sir can close (X) or click cards directly."
+                ),
+
+                "parameters": {"type": "OBJECT", "properties": {}},
+
+            },
+
+            {
+
                 "name": "send_telegram_file",
 
                 "description": (
@@ -2849,7 +2863,7 @@ _VOICE_TOOL_NAMES = {
     "inspect_whatsapp_study_image",
     "send_discord_message", "check_discord_messages", "discord_control", "send_telegram_message", "list_telegram_groups", "send_telegram_file", "tv_control",
     "check_recent_emails", "get_email_watcher_status", "set_gaming_mode",
-    "show_desktop_card", "dismiss_desktop_card",
+    "show_desktop_card", "dismiss_desktop_card", "list_desktop_cards",
     # Persistent reminders, commitments, memory, routines, interests & video studio
     "local_timer_reminder", "acknowledge_reminder", "save_commitment",
     "update_commitment", "get_companion_briefing",
@@ -4248,6 +4262,10 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
         "dismiss_desktop_card": lambda: __import__(
             "modules.desktop.hud_cards", fromlist=["dismiss_card"]
         ).dismiss_card(str(arguments.get("card_id", "all"))),
+
+        "list_desktop_cards": lambda: __import__(
+            "modules.desktop.hud_cards", fromlist=["summarize_active_cards"]
+        ).summarize_active_cards(),
 
         "send_telegram_file": lambda: __import__(
             "modules.core.telegram_service", fromlist=["request_telegram_file_send"]
