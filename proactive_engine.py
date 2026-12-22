@@ -373,7 +373,14 @@ def _get_active_app() -> str:
 def _watcher_loop() -> None:
     """Background thread: check context every CHECK_INTERVAL seconds."""
     global _active_app_cache
+    from modules.core.gaming_mode import skip_if_enabled
     while True:
+        if skip_if_enabled("proactive_watcher"):
+            # A frozen cache would make is_fullscreen_game_active() report the
+            # pre-gaming window; empty it so callers read the live foreground.
+            _active_app_cache = ""
+            time.sleep(CHECK_INTERVAL)
+            continue
         try:
             app = _get_active_app()
             if app != _active_app_cache:
