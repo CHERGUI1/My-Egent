@@ -688,7 +688,7 @@ TOOL_DECLARATIONS = [
 
                 "name": "send_telegram_message",
 
-                "description": "Send a verified message to the user's own locked Telegram chat (TELEGRAM_ALLOWED_CHAT_ID only). Use when Sir asks JARVIS to send a note, summary, link, or reminder to his Telegram. Never claims success unless Telegram returns a verified message_id.",
+                "description": "Send a verified message to the user's own locked Telegram DM (when target is empty) OR to an owner-indexed Telegram group by group name or numeric chat_id (e.g. target='الدراسة' or target='-5504497269'). Use list_telegram_groups first if unsure of the group name. Never claims success unless Telegram returns a verified message_id.",
 
                 "parameters": {
 
@@ -696,13 +696,24 @@ TOOL_DECLARATIONS = [
 
                     "properties": {
 
-                        "message": {"type": "STRING", "description": "Text to send to Sir's Telegram chat."},
+                        "message": {"type": "STRING", "description": "Text to send to Telegram."},
+                        "target": {"type": "STRING", "description": "Optional Telegram group name or numeric chat_id (leave empty to send to Sir's private Telegram DM)."},
 
                     },
 
                     "required": ["message"],
 
                 },
+
+            },
+
+            {
+
+                "name": "list_telegram_groups",
+
+                "description": "List all Telegram groups that JARVIS knows about and is allowed to send messages to.",
+
+                "parameters": {"type": "OBJECT", "properties": {}},
 
             },
 
@@ -2734,7 +2745,7 @@ _VOICE_TOOL_NAMES = {
     "send_whatsapp_voice_note", "play_whatsapp_voice_note", "transcribe_whatsapp_voice_note",
     "stop_whatsapp_voice_note", "get_whatsapp_group_digest", "manage_whatsapp_watched_groups",
     "inspect_whatsapp_study_image",
-    "send_discord_message", "check_discord_messages", "discord_control", "send_telegram_message", "send_telegram_file", "tv_control",
+    "send_discord_message", "check_discord_messages", "discord_control", "send_telegram_message", "list_telegram_groups", "send_telegram_file", "tv_control",
     "check_recent_emails", "get_email_watcher_status", "set_gaming_mode",
     # Persistent reminders, commitments, memory, routines, interests & video studio
     "local_timer_reminder", "acknowledge_reminder", "save_commitment",
@@ -4103,7 +4114,17 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
 
         "send_telegram_message": lambda: __import__(
             "modules.core.telegram_service", fromlist=["send_telegram_message"]
-        ).send_telegram_message(str(arguments.get("message", ""))),
+        ).send_telegram_message(
+            str(arguments.get("message", "")),
+            target=str(arguments.get("target") or "").strip() or None,
+        ),
+
+        "list_telegram_groups": lambda: (lambda gs: {
+            "ok": True,
+            "groups": gs,
+            "count": len(gs),
+            "message": ("Known Telegram groups: " + ", ".join(f"{g['title']} ({g['chat_id']})" for g in gs)) if gs else "No Telegram groups indexed yet. Add the bot to a group and send one message there.",
+        })(__import__("modules.core.telegram_service", fromlist=["list_telegram_groups"]).list_telegram_groups()),
 
         "send_telegram_file": lambda: __import__(
             "modules.core.telegram_service", fromlist=["request_telegram_file_send"]

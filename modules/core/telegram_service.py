@@ -239,10 +239,157 @@ def markdown_to_telegram_html(text: str) -> str:
     return escaped
 
 
+_GROUPS_LOCK = threading.RLock()
+
+
+def _groups_file(work_dir: Path | None = None) -> Path:
+    return _work_dir(work_dir) / "telegram_groups.json"
+
+
+def _parse_env_allowed_groups() -> dict[str, dict[str, Any]]:
+    raw = os.getenv("TELEGRAM_ALLOWED_GROUPS", "").strip()
+    out: dict[str, dict[str, Any]] = {}
+    if not raw:
+        return out
+    for part in re.split(r"[,;\n]+", raw):
+        token = part.strip()
+        if not token:
+            continue
+        if ":" in token:
+            title, cid = token.rsplit(":", 1)
+            cid = cid.strip()
+            title = title.strip() or cid
+        else:
+            cid = token
+            title = token
+        if cid:
+            out[cid] = {"chat_id": cid, "title": title, "type": "group", "source": "env"}
+    return out
+
+
+def list_telegram_groups(*, work_dir: Path | None = None) -> list[dict[str, Any]]:
+    """List owner-approved Telegram groups known to JARVIS (safe outbound targets only)."""
+    groups = _parse_env_allowed_groups()
+    path = _groups_file(work_dir)
+    with _GROUPS_LOCK:
+        if path.is_file():
+            try:
+                stored = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(stored, dict):
+                    for cid, rec in stored.items():
+                        if isinstance(rec, dict) and str(cid).strip():
+                            groups[str(cid).strip()] = {
+                                "chat_id": str(rec.get("chat_id") or cid).strip(),
+                                "title": str(rec.get("title") or cid).strip(),
+                                "type": str(rec.get("type") or "group"),
+                                "source": str(rec.get("source") or "indexed"),
+                                "updated_at": rec.get("updated_at"),
+                            }
+            except (OSError, json.JSONDecodeError):
+                pass
+    return sorted(groups.values(), key=lambda g: str(g.get("title") or "").casefold())
+
+
+def record_telegram_group(
+    chat_id: str | int,
+    title: str,
+    *,
+    chat_type: str = "group",
+    source: str = "owner_added",
+    work_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Persist an owner-verified Telegram group for outbound messaging (never grants inbound PC control)."""
+    cid = str(chat_id or "").strip()
+    clean_title = " ".join(str(title or "").strip().split())[:120] or cid
+    if not cid or not cid.lstrip("-").isdigit():
+        return {"ok": False, "error": "Invalid group chat_id."}
+    path = _groups_file(work_dir)
+    with _GROUPS_LOCK:
+        stored: dict[str, Any] = {}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    stored = loaded
+            except (OSError, json.JSONDecodeError):
+                stored = {}
+        rec = {
+            "chat_id": cid,
+            "title": clean_title,
+            "type": str(chat_type or "group"),
+            "source": source,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        stored[cid] = rec
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(stored, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    log_background_event(
+        "telegram",
+        "group_indexed",
+        ok=True,
+        detail=f"Indexed Telegram group '{clean_title}' (chat_id={cid})",
+        data={"chat_id": cid, "title": clean_title, "type": chat_type},
+        work_dir=work_dir,
+    )
+    return {"ok": True, "group": rec}
+
+
+def resolve_telegram_target(
+    target: str | int | None,
+    *,
+    allowed_chat_ids: set[str] | None = None,
+    work_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Resolve an outbound Telegram target (empty -> owner DM; group name or chat_id -> registered group)."""
+    import context_store
+
+    allowed = allowed_chat_ids if allowed_chat_ids is not None else set(get_telegram_allowed_chat_ids())
+    raw = str(target or "").strip()
+    if not raw or raw.casefold() in {"me", "myself", "private", "dm", "owner", "نفسي", "الخاص", "محادثتي"}:
+        owner_id = next(iter(sorted(allowed)), "") if allowed else ""
+        if not owner_id:
+            return {"ok": False, "error": "TELEGRAM_ALLOWED_CHAT_ID is not configured."}
+        return {"ok": True, "chat_id": owner_id, "label": "Owner DM", "is_group": False}
+
+    if raw in allowed:
+        return {"ok": True, "chat_id": raw, "label": "Owner DM", "is_group": False}
+
+    groups = list_telegram_groups(work_dir=work_dir)
+    for g in groups:
+        if g["chat_id"] == raw:
+            return {"ok": True, "chat_id": g["chat_id"], "label": g["title"], "is_group": True}
+
+    q_norm = context_store._normalize_rule_text(raw)
+    # Strip generic Arabic/English group words so "مجموعة الدراسة" matches "الدراسة"
+    q_clean = re.sub(r"^(?:مجموعه|مجموعة|كروب|جروب|قروب|group|chat)\s+", "", q_norm).strip() or q_norm
+    matches: list[dict[str, Any]] = []
+    for g in groups:
+        t_norm = context_store._normalize_rule_text(g["title"])
+        if q_clean == t_norm or (len(q_clean) >= 2 and (q_clean in t_norm or t_norm in q_clean)):
+            matches.append(g)
+
+    if len(matches) == 1:
+        g = matches[0]
+        return {"ok": True, "chat_id": g["chat_id"], "label": g["title"], "is_group": True}
+    if len(matches) > 1:
+        names = ", ".join(f"{g['title']} ({g['chat_id']})" for g in matches[:5])
+        return {"ok": False, "error": f"Multiple Telegram groups match '{raw}': {names}. Specify the exact name or chat_id."}
+    if len(groups) == 1 and q_norm in {"مجموعه", "المجموعه", "كروب", "الكروب", "جروب", "الجروب", "قروب", "القروب", "group", "the group"}:
+        g = groups[0]
+        return {"ok": True, "chat_id": g["chat_id"], "label": g["title"], "is_group": True}
+
+    known = ", ".join(f"{g['title']} ({g['chat_id']})" for g in groups[:5])
+    hint = f" Known groups: {known}." if known else " Add the bot to your Telegram group and send one message there so JARVIS indexes it."
+    return {"ok": False, "error": f"Refused to send Telegram message to unknown target '{raw}' (outside TELEGRAM_ALLOWED_CHAT_ID and indexed groups).{hint}"}
+
+
 def send_telegram_message(
     text: str,
     chat_id: str | int | None = None,
     *,
+    target: str | int | None = None,
     token: str | None = None,
     allowed_chat_ids: set[str] | None = None,
     client: httpx.Client | None = None,
@@ -251,23 +398,40 @@ def send_telegram_message(
     reply_markup: dict[str, Any] | None = None,
     parse_html: bool = False,
 ) -> dict[str, Any]:
-    """Send a verified message to the owner's configured Telegram chat_id only."""
+    """Send a verified message to the owner's locked Telegram chat or an owner-indexed Telegram group."""
     bot_token = (token if token is not None else get_telegram_bot_token()).strip()
     if not bot_token:
         return {"ok": False, "error": "TELEGRAM_BOT_TOKEN is not configured."}
     allowed = allowed_chat_ids if allowed_chat_ids is not None else set(get_telegram_allowed_chat_ids())
-    target = str(chat_id).strip() if chat_id is not None and str(chat_id).strip() else (next(iter(sorted(allowed)), "") if allowed else "")
-    if not target:
-        return {"ok": False, "error": "TELEGRAM_ALLOWED_CHAT_ID is not configured."}
-    if not allow_pairing_reply and target not in allowed:
-        log_background_event(
-            "telegram",
-            "outbound_chat_blocked",
-            ok=False,
-            detail=f"Refused outbound message to unapproved chat_id={target}",
-            work_dir=work_dir,
-        )
-        return {"ok": False, "error": "Refused to send Telegram message to a chat_id outside TELEGRAM_ALLOWED_CHAT_ID."}
+    group_ids = {g["chat_id"] for g in list_telegram_groups(work_dir=work_dir)}
+    resolved_label = ""
+    if target is not None and str(target).strip():
+        res_t = resolve_telegram_target(target, allowed_chat_ids=allowed, work_dir=work_dir)
+        if not res_t.get("ok"):
+            log_background_event(
+                "telegram",
+                "outbound_chat_blocked",
+                ok=False,
+                detail=str(res_t.get("error") or f"Refused outbound target={target}"),
+                work_dir=work_dir,
+            )
+            return res_t
+        resolved_chat = str(res_t["chat_id"])
+        resolved_label = str(res_t.get("label") or resolved_chat)
+    else:
+        resolved_chat = str(chat_id).strip() if chat_id is not None and str(chat_id).strip() else (next(iter(sorted(allowed)), "") if allowed else "")
+        if not resolved_chat:
+            return {"ok": False, "error": "TELEGRAM_ALLOWED_CHAT_ID is not configured."}
+        if not allow_pairing_reply and resolved_chat not in allowed and resolved_chat not in group_ids:
+            log_background_event(
+                "telegram",
+                "outbound_chat_blocked",
+                ok=False,
+                detail=f"Refused outbound message to unapproved chat_id={resolved_chat}",
+                work_dir=work_dir,
+            )
+            return {"ok": False, "error": "Refused to send Telegram message to a chat_id outside TELEGRAM_ALLOWED_CHAT_ID."}
+    target = resolved_chat
 
     chunks = chunk_telegram_text(text)
     if not chunks:
@@ -1360,6 +1524,19 @@ def process_update(
             except TypeError:
                 return send_fn(txt, cid, allow_pairing=allow_pairing)
 
+    if isinstance(update.get("my_chat_member"), dict):
+        mcm = update["my_chat_member"]
+        m_chat = mcm.get("chat") or {}
+        m_from = mcm.get("from") or {}
+        m_cid = str(m_chat.get("id", "")).strip()
+        m_type = str(m_chat.get("type", "")).strip()
+        m_title = str(m_chat.get("title") or m_cid).strip()
+        actor_id = str(m_from.get("id", "")).strip()
+        if m_cid and m_type in {"group", "supergroup", "channel"} and actor_id in allowed_chat_ids:
+            record_telegram_group(m_cid, m_title, chat_type=m_type, source="my_chat_member", work_dir=work_dir)
+            return {"ok": True, "action": "group_indexed", "chat_id": m_cid, "title": m_title, "update_id": update_id}
+        return {"ok": True, "action": "ignored_chat_member", "update_id": update_id}
+
     if isinstance(update.get("callback_query"), dict):
         return _process_callback_query(
             update["callback_query"],
@@ -1403,6 +1580,17 @@ def process_update(
         return {"ok": True, "action": "pairing_hint", "chat_id": chat_id, "update_id": update_id}
 
     if chat_id not in allowed_chat_ids:
+        chat_type = str(chat.get("type") or "").strip()
+        sender_user_id = str((message.get("from") or {}).get("id", "")).strip()
+        if chat_type in {"group", "supergroup"} and sender_user_id in allowed_chat_ids:
+            # Index owner's group for safe outbound sending, while still refusing inbound PC commands from groups.
+            record_telegram_group(
+                chat_id,
+                str(chat.get("title") or chat_id),
+                chat_type=chat_type,
+                source="owner_message",
+                work_dir=work_dir,
+            )
         log_background_event(
             "telegram",
             "unauthorized_chat_blocked",
@@ -1761,7 +1949,7 @@ def _poll_loop(token: str, *, role: str = "combined") -> None:
                         log_background_event("learning", "scheduler_error", ok=False, detail=f"{type(exc).__name__}: {exc}")
                 payload: dict[str, Any] = {
                     "timeout": _POLL_TIMEOUT_SECONDS,
-                    "allowed_updates": ["message", "edited_message", "callback_query"],
+                    "allowed_updates": ["message", "edited_message", "callback_query", "my_chat_member"],
                 }
                 if offset > 0:
                     payload["offset"] = offset + 1

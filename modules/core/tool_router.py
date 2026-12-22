@@ -405,7 +405,7 @@ def route_tools(
         groups.append({"check_recent_emails", "get_email_watcher_status"})
         domains.append("email")
     if any(w in value for w in ("telegram", "تليجرام", "تيليجرام", "تلغرام")):
-        groups.append({"send_telegram_message", "send_telegram_file", "manage_learning"})
+        groups.append({"send_telegram_message", "list_telegram_groups", "send_telegram_file", "manage_learning"})
         domains.append("telegram")
     if any(w in value for w in (
         "tv", "smart tv", "eshare", "smarttube", "cast",
