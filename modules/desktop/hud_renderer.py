@@ -227,22 +227,22 @@ class _PillButton(tk.Canvas):
         self._fg = fg
         self._outline = outline
         self._font = font
-        self._h = height
+        self._btn_h = height
         self._r = radius
-        self._w = approx_w
+        self._btn_w = approx_w
 
         # Measure real text width via temporary canvas item
         tmp_id = self.create_text(0, 0, text=text, font=font)
         bbox = self.bbox(tmp_id)
         self.delete(tmp_id)
         if bbox:
-            self._w = max(min_width, int(bbox[2] - bbox[0]) + padx * 2)
-            self.configure(width=self._w)
+            self._btn_w = max(min_width, int(bbox[2] - bbox[0]) + padx * 2)
+            self.configure(width=self._btn_w)
 
-        self._img_normal = _make_pill_image(self._w, self._h, bg_parent, fill, outline, radius=radius)
-        self._img_hover = _make_pill_image(self._w, self._h, bg_parent, hover_fill, outline, radius=radius)
+        self._img_normal = _make_pill_image(self._btn_w, self._btn_h, bg_parent, fill, outline, radius=radius)
+        self._img_hover = _make_pill_image(self._btn_w, self._btn_h, bg_parent, hover_fill, outline, radius=radius)
         self._bg_id = self.create_image(0, 0, anchor="nw", image=self._img_normal)
-        self._txt_id = self.create_text(self._w // 2, self._h // 2, text=text, fill=fg, font=font)
+        self._txt_id = self.create_text(self._btn_w // 2, self._btn_h // 2, text=text, fill=fg, font=font)
 
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
@@ -337,6 +337,7 @@ class _FloatingCardWindow:
         # (inset 14px -> corner distance sqrt(6^2+6^2)=8.5px < 20px radius, zero square poke-through!)
         self.outer = tk.Frame(self.win, bg=BG_CARD, padx=4, pady=2)
         self.outer.pack(fill=tk.BOTH, expand=True, padx=14, pady=14)
+        self.outer.lift()
 
         self._drag_origin: tuple[int, int] | None = None
         self.manually_moved = False
@@ -378,6 +379,7 @@ class _FloatingCardWindow:
             self._bg_photo = _make_glass_card_image(w, h, self._accent, radius=CARD_RADIUS)
             self._bg_canvas.delete("all")
             self._bg_canvas.create_image(0, 0, anchor="nw", image=self._bg_photo)
+            self.outer.lift()
         except Exception:
             pass
 

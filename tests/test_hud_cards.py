@@ -167,3 +167,56 @@ def test_stopwatch_code_links_and_flashcard_cards(tmp_path: Path) -> None:
     assert saved["ok"] is True
     stored = le.get_card(int(saved["card_id"]), work_dir=tmp_path)
     assert stored is not None and "F = m * a" in stored["content"]
+
+
+def test_floating_card_window_renders_all_types_without_tcl_errors() -> None:
+    import tkinter as tk
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        samples = [
+            {"id": "t1", "type": "pomodoro", "title": "بومودورو", "duration_seconds": 1500, "remaining_seconds": 1500, "ends_at": 9e9, "paused": False},
+            {"id": "t2", "type": "stopwatch", "title": "كرونو", "started_at": 100.0, "elapsed_seconds": 0, "paused": False},
+            {"id": "t3", "type": "checklist", "title": "قائمة", "items": [{"text": "مراجعة", "done": False}, {"text": "تمرين", "done": True}]},
+            {"id": "t4", "type": "flashcard", "title": "نيوتن", "question": "القانون الثاني؟", "answer": "F = ma"},
+            {"id": "t5", "type": "code", "title": "كود", "language": "python", "content": "print('hi')"},
+            {"id": "t6", "type": "links", "title": "روابط", "links": [{"label": "MIT", "url": "https://ocw.mit.edu"}]},
+            {"id": "t7", "type": "summary", "title": "ملخص", "content": "خلاصة سريعة للمادة."},
+        ]
+        for sample in samples:
+            w = hr._FloatingCardWindow(
+                root,
+                f"card:{sample['id']}",
+                on_action=lambda _p: None,
+                on_decision=lambda _t, _ok, _ed: None,
+                on_local_close=lambda _k: None,
+            )
+            w.hide()
+            w.update_from_card(sample)
+            w.win.update_idletasks()
+            assert len(w.outer.winfo_children()) >= 2, f"Empty body for {sample['type']}"
+            assert w.outer.winfo_reqheight() >= 80, f"Collapsed height for {sample['type']}"
+            w.destroy()
+
+        # Also test editable draft approval card rendering
+        wa = hr._FloatingCardWindow(
+            root,
+            "approval:tok1",
+            on_action=lambda _p: None,
+            on_decision=lambda _t, _ok, _ed: None,
+            on_local_close=lambda _k: None,
+        )
+        wa.hide()
+        wa.update_from_approval({
+            "token": "tok1",
+            "tool": "send_discord_message",
+            "summary": "إرسال رسالة للدراسة",
+            "arguments": {"channel": "study-chat", "message": "هيا نبدأ!"},
+        })
+        wa.win.update_idletasks()
+        assert len(wa.outer.winfo_children()) >= 3
+        assert wa.outer.winfo_reqheight() >= 120
+        wa.destroy()
+    finally:
+        root.destroy()
