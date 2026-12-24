@@ -1,0 +1,13 @@
+"""UniShare local automation package for J.A.R.V.I.S.
+
+Provides:
+- `check_pending`: Read-only Magic Bytes + local content inspection for pending uploads.
+- `archive_approved`: Atomic/idempotent pipeline (Supabase Storage -> Local Backup ->
+  Google Drive `drive.file` -> Single PATCH DB update -> Storage cleanup).
+- `cli`: Standalone JSON CLI (`python -m modules.unishare.cli <command> --json`).
+"""
+from __future__ import annotations
+
+from modules.unishare.archiver import archive_approved, check_pending, get_unishare_status
+
+__all__ = ["check_pending", "archive_approved", "get_unishare_status"]

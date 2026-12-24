@@ -889,6 +889,57 @@ TOOL_DECLARATIONS = [
 
             {
 
+                "name": "unishare_manager",
+
+                "description": (
+                    "Manage Sir's UniShare university platform (unishare.page) local automation: "
+                    "'check_pending' runs read-only Magic Bytes & local content validation on pending Supabase uploads; "
+                    "'archive_approved' backs up approved staged files locally, uploads them to Google Drive (drive.file), "
+                    "atomically updates Supabase (external_url + file_path=NULL), and cleans up Supabase staging; "
+                    "'status' checks Supabase/Drive/backup readiness."
+                ),
+
+                "parameters": {
+
+                    "type": "OBJECT",
+
+                    "properties": {
+
+                        "action": {
+                            "type": "STRING",
+                            "description": "One of: 'check_pending' | 'archive_approved' | 'status'.",
+                        },
+
+                        "min_files": {
+                            "type": "INTEGER",
+                            "description": "Minimum approved files threshold for archive_approved unless force=true (default 50).",
+                        },
+
+                        "force": {
+                            "type": "BOOLEAN",
+                            "description": "For archive_approved: run immediately even if fewer than min_files are ready.",
+                        },
+
+                        "dry_run": {
+                            "type": "BOOLEAN",
+                            "description": "For archive_approved: preview eligible files and Drive folders without modifying anything.",
+                        },
+
+                        "limit": {
+                            "type": "INTEGER",
+                            "description": "Optional max rows to inspect/archive in one run.",
+                        },
+
+                    },
+
+                    "required": ["action"],
+
+                },
+
+            },
+
+            {
+
                 "name": "send_telegram_file",
 
                 "description": (
@@ -2918,6 +2969,7 @@ _VOICE_TOOL_NAMES = {
     "send_discord_message", "check_discord_messages", "discord_control", "send_telegram_message", "list_telegram_groups", "send_telegram_file", "tv_control",
     "check_recent_emails", "get_email_watcher_status", "set_gaming_mode",
     "show_desktop_card", "dismiss_desktop_card", "list_desktop_cards", "update_desktop_card",
+    "unishare_manager",
     # Persistent reminders, commitments, memory, routines, interests & video studio
     "local_timer_reminder", "acknowledge_reminder", "save_commitment",
     "update_commitment", "get_companion_briefing",
@@ -4333,6 +4385,21 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             append_content=str(arguments.get("append_content", "")),
             timer_action=str(arguments.get("timer_action", "")),
             add_minutes=arguments.get("add_minutes"),
+        ),
+
+        "unishare_manager": lambda: (lambda act, mod: (
+            mod.get_unishare_status() if act == "status"
+            else mod.check_pending(limit=int(arguments.get("limit") or 30)) if act in {"check_pending", "check-pending", "pending"}
+            else mod.archive_approved(
+                min_files=int(arguments.get("min_files") or 50),
+                force=bool(arguments.get("force", False)),
+                dry_run=bool(arguments.get("dry_run", False)),
+                limit=int(arguments.get("limit") or 200),
+            ) if act in {"archive_approved", "archive-approved", "archive"}
+            else {"ok": False, "error": f"Unknown unishare action: {act}. Use 'check_pending', 'archive_approved', or 'status'."}
+        ))(
+            str(arguments.get("action") or "status").strip().lower(),
+            __import__("modules.unishare.archiver", fromlist=["check_pending", "archive_approved", "get_unishare_status"]),
         ),
 
         "send_telegram_file": lambda: __import__(

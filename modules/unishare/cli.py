@@ -1,0 +1,96 @@
+"""Standalone CLI for UniShare local automation (`python -m modules.unishare.cli`)."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+# Ensure .env is loaded when invoked standalone from PowerShell or Task Scheduler
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(Path(__file__).resolve().parent.parent.parent / ".env")
+except Exception:
+    pass
+
+from modules.unishare.archiver import archive_approved, check_pending, get_unishare_status
+from modules.unishare.client import GoogleDriveArchiveClient, get_unishare_config
+
+
+def _emit(payload: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(payload.get("message") or json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m modules.unishare.cli",
+        description="UniShare local moderation & Google Drive archival CLI for J.A.R.V.I.S.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_status = sub.add_parser("status", help="Check UniShare config, Drive OAuth, and backup readiness.")
+    p_status.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    p_auth = sub.add_parser("auth-drive", help="Run one-time Google Drive OAuth login and create UniShare_Archive root.")
+    p_auth.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    p_chk = sub.add_parser("check-pending", help="Read-only Magic Bytes & snippet inspection of pending uploads.")
+    p_chk.add_argument("--limit", type=int, default=30, help="Max pending rows to inspect (default 30).")
+    p_chk.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    p_arc = sub.add_parser("archive-approved", help="Backup + archive approved staged resources to Google Drive.")
+    p_arc.add_argument("--min-files", type=int, default=50, help="Minimum approved files required unless --force (default 50).")
+    p_arc.add_argument("--force", action="store_true", help="Archive immediately even if below --min-files.")
+    p_arc.add_argument("--dry-run", action="store_true", help="Preview eligible files and target paths without mutating anything.")
+    p_arc.add_argument("--limit", type=int, default=200, help="Max approved rows per batch (default 200).")
+    p_arc.add_argument("--backup-dir", type=str, default="", help="Override local backup directory.")
+    p_arc.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "status":
+            res = get_unishare_status()
+        elif args.command == "auth-drive":
+            cfg = get_unishare_config()
+            drv = GoogleDriveArchiveClient(
+                client_secret_path=cfg["client_secret_path"],
+                token_path=cfg["token_path"],
+                folder_cache_path=cfg["folder_cache_path"],
+            )
+            root_id = drv.ensure_folder_path([])
+            res = {
+                "ok": True,
+                "root_folder": "UniShare_Archive",
+                "root_folder_id": root_id,
+                "token_path": cfg["token_path"],
+                "message": f"✅ تم ربط Google Drive بنجاح وإنشاء/التحقق من مجلد UniShare_Archive (id={root_id}).",
+            }
+        elif args.command == "check-pending":
+            res = check_pending(limit=args.limit)
+        elif args.command == "archive-approved":
+            res = archive_approved(
+                min_files=args.min_files,
+                force=bool(args.force),
+                dry_run=bool(args.dry_run),
+                limit=args.limit,
+                backup_dir=args.backup_dir or None,
+            )
+        else:
+            res = {"ok": False, "error": f"Unknown command: {args.command}"}
+    except Exception as exc:
+        res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        _emit(res, getattr(args, "as_json", False))
+        return 1
+
+    _emit(res, getattr(args, "as_json", False))
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

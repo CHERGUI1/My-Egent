@@ -92,6 +92,7 @@ _TOOL_BILINGUAL_TAGS: dict[str, str] = {
     "dismiss_desktop_card": "اغلق البطاقة اخفي البطاقة امسح البطاقة close hide dismiss card hud",
     "list_desktop_cards": "هل هناك بطاقة مفتوحة البطاقات المفتوحة حالة البطاقة كم بقي في البومودورو شنو بقى في القائمة list open cards status",
     "update_desktop_card": "اضف مهمة للبطاقة ضع علامة صح شطب المهمة الثالثة استرجع القائمة البارحة عدل البطاقة مدد البومودورو استراحة 5 دقائق اوقف البومودورو update card check uncheck restore add task break extend pomodoro",
+    "unishare_manager": "يونيشير يوني شير unishare افحص الملفات المعلقة ارشفة جوجل درايف باك اب check pending archive approved drive supabase",
     "tv_control": "تلفاز تلفزيون تلفزة تيفي يوتيوب اعلان كاست tv smarttv youtube skip ad cast",
     "take_screenshot": "لقطة شاشة صورة الشاشة صور الشاشة screenshot capture screen",
     "analyze_screen": "اقرا الشاشة شوف الشاشة ترجم الشاشة حلل الشاشة read see analyze screen",
@@ -304,6 +305,9 @@ def route_tools(
     groups: list[set[str]] = []
     domains: list[str] = []
 
+    if any(t in value for t in ("unishare", "unishaire", "يونيشير", "يوني شير", "check-pending", "archive-approved")):
+        groups.append({"unishare_manager", "show_desktop_card"})
+        domains.append("unishare")
     if any(t in value for t in ("time", "what time", "clock", "الوقت", "الساعة", "كم الساعة")):
         groups.append({"get_current_time"})
         domains.append("time")
