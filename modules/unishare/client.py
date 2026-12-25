@@ -110,10 +110,10 @@ class SupabaseRestClient:
         return {str(r["id"]): r for r in rows if isinstance(r, dict) and r.get("id")}
 
     def fetch_subjects_catalog(self) -> list[dict[str, Any]]:
-        """Return all official UniShare modules from `public.subjects`."""
+        """Return all official UniShare modules (including v1.9.0 `shared_group`) from `public.subjects`."""
         resp = self._client.get(
             f"{self.url}/rest/v1/subjects",
-            params={"select": "id,name,cycle_id,specialization_id,semester_id", "limit": "1000"},
+            params={"select": "id,name,cycle_id,specialization_id,semester_id,shared_group", "limit": "1000"},
             headers=self._headers(),
         )
         resp.raise_for_status()
@@ -144,7 +144,7 @@ class SupabaseRestClient:
         resp = self._client.get(
             f"{self.url}/rest/v1/resources",
             params={
-                "select": "id,title,category,specialization_id,semester_id,subject_id,file_path,external_url,file_name,file_size,status,created_at",
+                "select": "id,title,category,specialization_id,semester_id,subject_id,file_path,external_url,file_name,file_size,file_hash,status,created_at",
                 "status": "eq.pending",
                 "order": "created_at.asc",
                 "limit": str(max(1, min(int(limit), 200))),
@@ -160,7 +160,7 @@ class SupabaseRestClient:
         resp = self._client.get(
             f"{self.url}/rest/v1/resources",
             params={
-                "select": "id,title,category,specialization_id,semester_id,subject_id,file_path,external_url,file_name,file_size,status,created_at",
+                "select": "id,title,category,specialization_id,semester_id,subject_id,file_path,external_url,file_name,file_size,file_hash,status,created_at",
                 "status": "eq.approved",
                 "file_path": "not.is.null",
                 "external_url": "is.null",
@@ -186,8 +186,17 @@ class SupabaseRestClient:
         resp.raise_for_status()
         return resp.content
 
-    def mark_resource_archived(self, resource_id: str, external_url: str) -> dict[str, Any]:
-        """Atomically update external_url AND null file_path in ONE PATCH (respects XOR constraint)."""
+    def mark_resource_archived(
+        self,
+        resource_id: str,
+        external_url: str,
+        *,
+        file_hash: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically update external_url, backfill file_hash if provided, AND null file_path in ONE PATCH."""
+        payload: dict[str, Any] = {"external_url": external_url, "file_path": None}
+        if file_hash:
+            payload["file_hash"] = file_hash
         resp = self._client.patch(
             f"{self.url}/rest/v1/resources",
             params={"id": f"eq.{resource_id}"},
@@ -195,13 +204,13 @@ class SupabaseRestClient:
                 "Content-Type": "application/json",
                 "Prefer": "return=representation",
             }),
-            json={"external_url": external_url, "file_path": None},
+            json=payload,
         )
         resp.raise_for_status()
         rows = resp.json()
         if isinstance(rows, list) and rows:
             return rows[0]
-        return {"id": resource_id, "external_url": external_url, "file_path": None}
+        return {"id": resource_id, **payload}
 
     def delete_storage_file(self, file_path: str) -> bool:
         """Delete the staged temporary object from Supabase Storage AFTER DB update succeeds."""

@@ -154,6 +154,7 @@ def _build_review_prompt(
 ) -> str:
     catalog_lines = [
         f"- {s.get('specialization_id')} | {s.get('semester_id')} | {s.get('id')} | {s.get('name')}"
+        + (f" [shared:{s['shared_group']}]" if s.get("shared_group") else "")
         for s in candidate_subjects
     ]
     catalog_block = "\n".join(catalog_lines) if catalog_lines else "(catalog unavailable)"
@@ -244,6 +245,19 @@ def _validate_and_diff_review(
     det_prof = str(ai_raw.get("detected_professor") or local_signals.get("detected_professor") or "").strip() or None
     det_module = str(ai_raw.get("detected_module") or "").strip() or None
     sug_title = " ".join(str(ai_raw.get("suggested_title") or "").split())[:140] or sub_title
+
+    # Tronc Commun shared_group awareness (UniShare v1.9.0):
+    # If submitted (spec, subj) and suggested (spec, subj) share the same `shared_group`,
+    # the upload already appears in both filieres automatically -> NOT a mismatch!
+    sub_row = subjects_by_key.get((sub_spec, sub_subj)) or {}
+    sug_row = subjects_by_key.get((sug_spec or sub_spec, sug_subj or sub_subj)) or {}
+    same_shared_group = bool(
+        sub_row.get("shared_group")
+        and sub_row.get("shared_group") == sug_row.get("shared_group")
+    )
+    if same_shared_group:
+        sug_spec = sub_spec
+        sug_subj = sub_subj
 
     mismatches: list[str] = []
     if sug_subj and sub_subj and sug_subj != sub_subj:

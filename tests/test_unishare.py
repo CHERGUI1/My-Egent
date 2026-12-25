@@ -514,3 +514,51 @@ def test_dedup_catches_renamed_exact_duplicate_and_recompressed_text_duplicate(t
     # Recompressed duplicate caught via text_hash and downgraded to manual_review!
     assert "possible_content_duplicate" in rev["items"][1]["review"]["mismatches"]
     assert rev["items"][1]["review"]["recommendation"] == "manual_review"
+
+
+def test_shared_group_tronc_commun_does_not_flag_false_filiere_mismatch(tmp_path: Path) -> None:
+    pptx_an1 = _make_minimal_pptx_bytes("Cours Analyse 1 MIP/GE-GM Chapitre 1 Nombres Reels")
+
+    class _SharedSB(_FakeSupabase):
+        def fetch_subjects_catalog(self) -> list[dict[str, Any]]:
+            return [
+                {"id": "analyse-1", "name": "Analyse 1", "cycle_id": "deust", "specialization_id": "mip", "semester_id": "S1", "shared_group": "deust-analyse-1"},
+                {"id": "analyse-1", "name": "Analyse 1", "cycle_id": "deust", "specialization_id": "ge-gm", "semester_id": "S1", "shared_group": "deust-analyse-1"},
+            ]
+
+    sb = _SharedSB(
+        pending=[{
+            "id": "shared-1",
+            "title": "Cours Analyse 1 Chapitre 1",
+            "category": "courses",
+            "specialization_id": "ge-gm",
+            "semester_id": "S1",
+            "subject_id": "analyse-1",
+            "file_path": "pending/an1.pptx",
+            "external_url": None,
+            "file_name": "an1.pptx",
+            "status": "pending",
+        }],
+        files={"pending/an1.pptx": pptx_an1},
+    )
+
+    # Even if AI suggests "mip" from the cover, shared_group=="deust-analyse-1" prevents false wrong_filiere!
+    def fake_ai(_prompt: str, **_kw: Any) -> str:
+        return json.dumps({
+            "detected_module": "Analyse 1",
+            "suggested_specialization_id": "mip",
+            "suggested_semester_id": "S1",
+            "suggested_subject_id": "analyse-1",
+            "suggested_category": "courses",
+            "suggested_title": "Cours Analyse 1 Chapitre 1",
+            "recommendation": "approve",
+            "confidence": "high",
+            "reason": "مادة مشتركة صحيحة.",
+        })
+
+    out = reviewer.review_pending(supabase=sb, ai_fn=fake_ai, work_dir=tmp_path, backup_dir=tmp_path / "empty_bkp")
+    assert out["ok"] is True
+    r0 = out["items"][0]["review"]
+    assert r0["mismatches"] == []
+    assert r0["recommendation"] == "approve"
+    assert r0["suggested_specialization_id"] == "ge-gm"

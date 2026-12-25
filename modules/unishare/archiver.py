@@ -315,6 +315,7 @@ def archive_approved(
 
                 # Step 2: Save organized local backup on PC first & record SHA-256/text_hash in dedup index
                 local_path = save_local_backup(backup_root, segments, fname, rid, data)
+                computed_fh = compute_file_hash(data)
                 try:
                     rel_backup = str(local_path.relative_to(backup_root)).replace("\\", "/")
                     record_archived_hashes(
@@ -336,9 +337,13 @@ def archive_approved(
                 )
                 view_url = drive_res["view_url"]
 
-                # Step 4: Single atomic PATCH (external_url = drive_url, file_path = NULL)
+                # Step 4: Single atomic PATCH (external_url = drive_url, file_path = NULL, plus backfill file_hash if absent)
                 # Respects `resources_file_or_link` XOR CHECK constraint!
-                sb.mark_resource_archived(rid, view_url)
+                backfill_hash = None if row.get("file_hash") else computed_fh
+                try:
+                    sb.mark_resource_archived(rid, view_url, file_hash=backfill_hash)
+                except TypeError:
+                    sb.mark_resource_archived(rid, view_url)
 
                 # Step 5: ONLY after DB update succeeded, delete temp object from Supabase Storage
                 storage_deleted = False
