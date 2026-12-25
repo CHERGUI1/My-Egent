@@ -397,3 +397,17 @@ def test_voice_check_uncheck_by_ordinal_and_archive_restore_preserves_ticks(tmp_
     assert items[1]["done"] is True and items[2]["done"] is True
     assert items[0]["done"] is False and items[3]["done"] is False
     assert hc.summarize_active_cards(work_dir=tmp_path)["count"] == 1
+
+
+def test_push_and_list_warn_when_gaming_mode_hides_cards(tmp_path: Path, monkeypatch: object) -> None:
+    from modules.core import gaming_mode
+
+    monkeypatch.setattr(gaming_mode, "is_enabled", lambda: True)
+    res = hc.push_card("كرونو", card_type="stopwatch", work_dir=tmp_path)
+    assert res["ok"] is True
+    assert res["gaming_mode_hidden"] is True
+    assert "Gaming Mode" in res["message"]
+
+    listed = hc.summarize_active_cards(work_dir=tmp_path)
+    assert listed["gaming_mode_hidden"] is True
+    assert "Gaming Mode" in listed["message"]

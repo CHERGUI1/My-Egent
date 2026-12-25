@@ -231,11 +231,22 @@ def summarize_active_cards(
     if arch_lines:
         msg_parts.append(f"البطاقات المغلقة السابقة المحفوظة في الأرشيف ({len(arch_lines)}):\n" + "\n".join(arch_lines))
 
+    gaming_hidden = False
+    try:
+        from modules.core import gaming_mode as _gm
+        gaming_hidden = bool(_gm.is_enabled())
+    except Exception:
+        gaming_hidden = False
+
+    if gaming_hidden and enriched:
+        msg_parts.append("⚠️ تنبيه: وضع الألعاب (Gaming Mode) مفعّل حالياً، لذلك البطاقات المفتوحة مخفية عن الشاشة حتى يُطفأ وضع الألعاب.")
+
     return {
         "ok": True,
         "count": len(enriched),
         "cards": enriched,
         "archived_cards": archived_summary,
+        "gaming_mode_hidden": gaming_hidden,
         "message": "\n\n".join(msg_parts),
     }
 
@@ -422,10 +433,23 @@ def push_card(
         data={"card_id": cid, "type": ctype, "source": card["source"]},
         work_dir=work_dir,
     )
+    msg = f"تم عرض البطاقة «{clean_title}» على سطح المكتب."
+    gaming_hidden = False
+    try:
+        from modules.core import gaming_mode as _gm
+        if _gm.is_enabled():
+            gaming_hidden = True
+            msg = (
+                f"تم إنشاء البطاقة «{clean_title}»، لكن وضع الألعاب (Gaming Mode) مفعّل حالياً فيُخفي جميع البطاقات العائمة. "
+                "أخبر المستخدم بذلك واسأله هل يطفئ Gaming Mode لتظهر البطاقة فوراً."
+            )
+    except Exception:
+        pass
     return {
         "ok": True,
         "card": card,
-        "message": f"تم عرض البطاقة «{clean_title}» على سطح المكتب.",
+        "gaming_mode_hidden": gaming_hidden,
+        "message": msg,
     }
 
 
