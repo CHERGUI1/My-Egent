@@ -87,10 +87,11 @@ class SupabaseRestClient:
         self.close()
 
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        h = {
-            "apikey": self.service_key,
-            "Authorization": f"Bearer {self.service_key}",
-        }
+        h: dict[str, str] = {"apikey": self.service_key}
+        # New Supabase `sb_secret_...` keys authenticate via `apikey` only (they are NOT JWTs).
+        # Legacy `service_role` JWT keys (`eyJ...`) require `Authorization: Bearer <jwt>` as well.
+        if not self.service_key.startswith("sb_secret_"):
+            h["Authorization"] = f"Bearer {self.service_key}"
         if extra:
             h.update(extra)
         return h

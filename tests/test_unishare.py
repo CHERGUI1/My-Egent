@@ -256,3 +256,14 @@ def test_cli_status_json_and_jarvis_tool_router(capsys: Any) -> None:
     all_decls = tools.TOOL_DECLARATIONS[0]["function_declarations"]
     r = tool_router.route_tools("يا جارفيس افحص الملفات المعلقة في يونيشير", all_decls)
     assert "unishare_manager" in r.allowed
+
+    # Verify both modern sb_secret_ keys and legacy JWT service_role keys produce valid headers
+    from modules.unishare.client import SupabaseRestClient
+
+    c_new = SupabaseRestClient("https://example.supabase.co", "sb_secret_test123")
+    assert c_new._headers() == {"apikey": "sb_secret_test123"}
+    c_new.close()
+
+    c_old = SupabaseRestClient("https://example.supabase.co", "eyJ.legacy.jwt")
+    assert c_old._headers() == {"apikey": "eyJ.legacy.jwt", "Authorization": "Bearer eyJ.legacy.jwt"}
+    c_old.close()
