@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -55,6 +56,19 @@ SUPPORTED_LOCAL_EXTENSIONS = {
     ".pdf", ".docx", ".pptx", ".doc", ".ppt", ".png", ".jpg", ".jpeg", ".webp",
 }
 BULK_CARD_ID = "unishare_bulk_plan"
+_PUBLISH_LOCK = threading.Lock()
+
+
+def _recompute_counts(plan: dict[str, Any]) -> dict[str, int]:
+    items = plan.get("items") or []
+    counts = {
+        "ready": sum(1 for i in items if i.get("status") == "ready"),
+        "needs_review": sum(1 for i in items if i.get("status") == "needs_review"),
+        "rejected": sum(1 for i in items if i.get("status") == "rejected"),
+        "published": sum(1 for i in items if i.get("status") == "published"),
+    }
+    plan["counts"] = counts
+    return counts
 
 
 def _resolve_folder_path(raw_path: str) -> Path:
@@ -606,7 +620,8 @@ def edit_plan_item(
             if specialization_id is not None and str(specialization_id).strip():
                 sp = str(specialization_id).strip()
                 if filieres and sp not in filieres:
-                    return {"ok": False, "error": f"شعبة غير موجودة في Supabase: {sp}"}
+                    avail = ", ".join(sorted(filieres.keys())[:12])
+                    return {"ok": False, "error": f"شعبة غير موجودة في Supabase: {sp}. الشعب المتوفرة حالياً: {avail}"}
                 target["specialization_id"] = sp
                 target["cycle"] = sanitize_segment((filieres.get(sp) or {}).get("cycle_id"), "other")
             if subject_id is not None and str(subject_id).strip():
@@ -614,7 +629,20 @@ def edit_plan_item(
                 subjects = sb.fetch_subjects_catalog()
                 valid_ids = {str(x.get("id") or "") for x in subjects}
                 if valid_ids and sbj not in valid_ids:
-                    return {"ok": False, "error": f"موديول غير موجود في public.subjects: {sbj}"}
+                    tokens = [t for t in re.split(r"[^a-z0-9]+", sbj.lower()) if len(t) >= 3]
+                    scored: list[tuple[int, str]] = []
+                    for s_row in subjects:
+                        sid = str(s_row.get("id") or "")
+                        sname = str(s_row.get("name") or "").lower()
+                        score = sum(1 for t in tokens if t in sid.lower() or t in sname)
+                        if score > 0:
+                            scored.append((score, f"{sid} ({s_row.get('specialization_id')}/{s_row.get('semester_id')})"))
+                    scored.sort(key=lambda x: x[0], reverse=True)
+                    hint = ", ".join(x[1] for x in scored[:6]) if scored else ", ".join(sorted(valid_ids)[:8])
+                    return {
+                        "ok": False,
+                        "error": f"موديول غير موجود في public.subjects: {sbj}. أقرب الموديولات الموجودة حالياً: {hint}",
+                    }
                 target["subject_id"] = sbj
         finally:
             if owns_sb:
@@ -636,12 +664,7 @@ def edit_plan_item(
         target["selected"] = True
 
     # Recompute counts
-    plan["counts"] = {
-        "ready": sum(1 for i in plan["items"] if i.get("status") == "ready"),
-        "needs_review": sum(1 for i in plan["items"] if i.get("status") == "needs_review"),
-        "rejected": sum(1 for i in plan["items"] if i.get("status") == "rejected"),
-        "published": sum(1 for i in plan["items"] if i.get("status") == "published"),
-    }
+    _recompute_counts(plan)
     _save_plan(plan_path, plan)
     if show_card:
         _push_plan_hud_card(plan, work_dir=work_dir)
@@ -668,165 +691,215 @@ def publish_plan(
     """Publish approved items directly to Local Backup + Google Drive + `public.resources` (approved)."""
     cfg = get_unishare_config(work_dir)
     plan_path = Path(cfg["bulk_plan_path"])
-    plan = _load_plan(plan_path)
-    if not plan:
-        return {"ok": False, "error": "لا توجد خطة رفع محفوظة حالياً. شغّل plan_folder أولاً."}
 
-    excluded = {int(n) for n in (exclude_numbers or [])}
-    selected: list[dict[str, Any]] = []
-    if item_numbers:
-        wanted = {int(n) for n in item_numbers} - excluded
-        selected = [i for i in plan["items"] if int(i.get("num") or 0) in wanted and i.get("status") != "published"]
-    else:
-        allowed_statuses = {"ready", "needs_review"} if str(mode).lower() in {"all", "all_non_rejected"} else {"ready"}
-        selected = [
-            i for i in plan["items"]
-            if i.get("status") in allowed_statuses and int(i.get("num") or 0) not in excluded
-        ]
-
-    if not selected:
-        return {"ok": False, "error": "لا توجد ملفات جاهزة للنشر وفق الاختيار المحدد."}
-
-    if dry_run:
-        preview = [
-            {
-                "num": i["num"],
-                "title": i["title"],
-                "target_folder": f"UniShare_Archive/{i.get('cycle', 'other')}/{i.get('specialization_id')}/{i.get('semester_id')}/{i.get('subject_id')}/{i.get('category')}",
+    acquired_lock = False
+    if not dry_run:
+        acquired_lock = _PUBLISH_LOCK.acquire(blocking=False)
+        if not acquired_lock:
+            return {
+                "ok": True,
+                "already_running": True,
+                "published_count": 0,
+                "already_published_count": 0,
+                "published": [],
+                "already_published": [],
+                "failed": [],
+                "message": "⏳ عملية نشر لهذه الخطة قيد التنفيذ بالفعل حالياً — انتظر لحظة حتى تنتهي ولا داعي لتكرار الطلب.",
             }
-            for i in selected
-        ]
-        return {
-            "ok": True,
-            "dry_run": True,
-            "selected_count": len(selected),
-            "preview": preview,
-            "message": f"[معاينة فقط] سيتم نشر {len(selected)} ملف مباشرة إلى الباك أب المحلي وGoogle Drive وUniShare.",
-        }
-
-    backup_root = Path(backup_dir or cfg["backup_dir"]).expanduser().resolve()
-    owns_sb = supabase is None
-    sb = supabase or SupabaseRestClient(cfg["supabase_url"], cfg["service_key"], bucket=cfg["bucket"])
-    drv = drive or GoogleDriveArchiveClient(
-        client_secret_path=cfg["client_secret_path"],
-        token_path=cfg["token_path"],
-        folder_cache_path=cfg["folder_cache_path"],
-    )
-
-    published: list[dict[str, Any]] = []
-    failed: list[dict[str, Any]] = []
 
     try:
-        filieres = sb.fetch_filieres_map()
-        try:
-            remote_hashes = sb.fetch_active_file_hashes() if hasattr(sb, "fetch_active_file_hashes") else {}
-        except Exception:
-            remote_hashes = {}
+        plan = _load_plan(plan_path)
+        if not plan:
+            return {"ok": False, "error": "لا توجد خطة رفع محفوظة حالياً. شغّل plan_folder أولاً."}
 
-        for item in selected:
-            num = int(item["num"])
-            fpath = Path(str(item.get("local_path") or ""))
-            spec = str(item.get("specialization_id") or "").strip()
-            sem = str(item.get("semester_id") or "").strip()
-            subj = str(item.get("subject_id") or "").strip()
-            cat = str(item.get("category") or "courses").strip()
-            title = str(item.get("title") or "").strip()
+        excluded = {int(n) for n in (exclude_numbers or [])}
+        selected: list[dict[str, Any]] = []
+        if item_numbers:
+            wanted = {int(n) for n in item_numbers} - excluded
+            selected = [i for i in plan["items"] if int(i.get("num") or 0) in wanted and i.get("status") != "published"]
+        else:
+            allowed_statuses = {"ready", "needs_review"} if str(mode).lower() in {"all", "all_non_rejected"} else {"ready"}
+            selected = [
+                i for i in plan["items"]
+                if i.get("status") in allowed_statuses and int(i.get("num") or 0) not in excluded
+            ]
 
-            try:
-                if not fpath.is_file():
-                    raise FileNotFoundError(f"الملف لم يعد موجوداً على القرص: {fpath}")
-                if not (spec and sem and subj and title):
-                    raise ValueError("بيانات الشعبة/السداسي/الموديول/العنوان غير مكتملة — عدّل العنصر قبل النشر.")
+        if not selected:
+            already_done = sum(1 for i in plan["items"] if i.get("status") == "published")
+            if already_done:
+                return {
+                    "ok": True,
+                    "published_count": 0,
+                    "already_published_count": already_done,
+                    "published": [],
+                    "already_published": [],
+                    "failed": [],
+                    "message": f"كل الملفات المطلوبة منشورة بالفعل ({already_done} ملف منشور على UniShare).",
+                }
+            return {"ok": False, "error": "لا توجد ملفات جاهزة للنشر وفق الاختيار المحدد."}
 
-                data = fpath.read_bytes()
-                if not data:
-                    raise ValueError("الملف فارغ (0 bytes).")
-                fh = compute_file_hash(data)
-                if fh in remote_hashes:
-                    raise ValueError(f"مكرر بالفعل في Supabase ({remote_hashes[fh].get('title') or fh[:10]}).")
+        if dry_run:
+            preview = [
+                {
+                    "num": i["num"],
+                    "title": i["title"],
+                    "target_folder": f"UniShare_Archive/{i.get('cycle', 'other')}/{i.get('specialization_id')}/{i.get('semester_id')}/{i.get('subject_id')}/{i.get('category')}",
+                }
+                for i in selected
+            ]
+            return {
+                "ok": True,
+                "dry_run": True,
+                "selected_count": len(selected),
+                "preview": preview,
+                "message": f"[معاينة فقط] سيتم نشر {len(selected)} ملف مباشرة إلى الباك أب المحلي وGoogle Drive وUniShare.",
+            }
 
-                cycle = sanitize_segment((filieres.get(spec) or {}).get("cycle_id"), item.get("cycle") or "other")
-                segments = [cycle, sanitize_segment(spec), sanitize_segment(sem), sanitize_segment(subj), sanitize_segment(cat)]
-                fname = sanitize_segment(fpath.name, f"file_{num}.pdf")
-
-                # 1. Local Backup
-                local_bkp = save_local_backup(backup_root, segments, fname, f"bulk{num}", data)
-                # 2. Upload directly to Google Drive (Anyone with link Reader)
-                drive_res = drv.upload_public_file(folder_segments=segments, file_name=local_bkp.name, data=data)
-                view_url = drive_res["view_url"]
-                # 3. Direct approved INSERT into Supabase public.resources (with file_hash!)
-                inserted = sb.insert_approved_resource(
-                    title=title,
-                    category=cat,
-                    specialization_id=spec,
-                    semester_id=sem,
-                    subject_id=subj,
-                    external_url=view_url,
-                    file_name=local_bkp.name,
-                    file_size=len(data),
-                    file_hash=fh,
-                    author_name=cfg["author_name"],
-                )
-                rid = str(inserted.get("id") or "")
-                remote_hashes[fh] = {"source": "supabase_db", "resource_id": rid, "title": title}
-
-                # 4. Append-only local dedup index (persists forever even after moving backups to USB!)
-                try:
-                    rel_bkp = str(local_bkp.relative_to(backup_root)).replace("\\", "/")
-                    record_archived_hashes(
-                        Path(cfg["hash_index_path"]),
-                        rel_path=rel_bkp,
-                        file_name=local_bkp.name,
-                        resource_id=rid,
-                        data=data,
-                    )
-                except Exception:
-                    pass
-
-                item["status"] = "published"
-                item["selected"] = False
-                item["resource_id"] = rid
-                item["drive_file_id"] = drive_res["file_id"]
-                item["external_url"] = view_url
-                item["local_backup"] = str(local_bkp)
-                published.append({
-                    "num": num,
-                    "id": rid,
-                    "title": title,
-                    "external_url": view_url,
-                    "local_backup": str(local_bkp),
-                })
-            except Exception as exc:
-                failed.append({"num": num, "file_name": item.get("file_name"), "error": f"{type(exc).__name__}: {exc}"})
-
-        plan["counts"] = {
-            "ready": sum(1 for i in plan["items"] if i.get("status") == "ready"),
-            "needs_review": sum(1 for i in plan["items"] if i.get("status") == "needs_review"),
-            "rejected": sum(1 for i in plan["items"] if i.get("status") == "rejected"),
-            "published": sum(1 for i in plan["items"] if i.get("status") == "published"),
-        }
-        _save_plan(plan_path, plan)
-        if show_card:
-            _push_plan_hud_card(plan, work_dir=work_dir)
-
-        log_background_event(
-            "unishare",
-            "publish_plan",
-            ok=(len(failed) == 0),
-            detail=f"published={len(published)} failed={len(failed)}",
-            work_dir=work_dir,
+        backup_root = Path(backup_dir or cfg["backup_dir"]).expanduser().resolve()
+        owns_sb = supabase is None
+        sb = supabase or SupabaseRestClient(cfg["supabase_url"], cfg["service_key"], bucket=cfg["bucket"])
+        drv = drive or GoogleDriveArchiveClient(
+            client_secret_path=cfg["client_secret_path"],
+            token_path=cfg["token_path"],
+            folder_cache_path=cfg["folder_cache_path"],
         )
-        msg = f"تم نشر {len(published)} من أصل {len(selected)} ملف مباشرة على UniShare وGoogle Drive والباك أب المحلي."
-        if failed:
-            msg += f" تعذّر نشر {len(failed)} ملف."
-        return {
-            "ok": len(published) > 0 or len(failed) == 0,
-            "published_count": len(published),
-            "published": published,
-            "failed": failed,
-            "counts": plan["counts"],
-            "message": msg,
-        }
+
+        published: list[dict[str, Any]] = []
+        already_published: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+
+        try:
+            filieres = sb.fetch_filieres_map()
+            try:
+                remote_hashes = sb.fetch_active_file_hashes() if hasattr(sb, "fetch_active_file_hashes") else {}
+            except Exception:
+                remote_hashes = {}
+
+            for item in selected:
+                num = int(item["num"])
+                fpath = Path(str(item.get("local_path") or ""))
+                spec = str(item.get("specialization_id") or "").strip()
+                sem = str(item.get("semester_id") or "").strip()
+                subj = str(item.get("subject_id") or "").strip()
+                cat = str(item.get("category") or "courses").strip()
+                title = str(item.get("title") or "").strip()
+
+                try:
+                    if not fpath.is_file():
+                        raise FileNotFoundError(f"الملف لم يعد موجوداً على القرص: {fpath}")
+                    if not (spec and sem and subj and title):
+                        raise ValueError("بيانات الشعبة/السداسي/الموديول/العنوان غير مكتملة — عدّل العنصر قبل النشر.")
+
+                    data = fpath.read_bytes()
+                    if not data:
+                        raise ValueError("الملف فارغ (0 bytes).")
+                    fh = compute_file_hash(data)
+                    if fh in remote_hashes:
+                        existing = remote_hashes[fh]
+                        item["status"] = "published"
+                        item["selected"] = False
+                        if existing.get("resource_id"):
+                            item["resource_id"] = str(existing["resource_id"])
+                        already_published.append({
+                            "num": num,
+                            "id": str(existing.get("resource_id") or ""),
+                            "title": str(existing.get("title") or title),
+                            "file_name": item.get("file_name"),
+                        })
+                        _recompute_counts(plan)
+                        _save_plan(plan_path, plan)
+                        continue
+
+                    cycle = sanitize_segment((filieres.get(spec) or {}).get("cycle_id"), item.get("cycle") or "other")
+                    segments = [cycle, sanitize_segment(spec), sanitize_segment(sem), sanitize_segment(subj), sanitize_segment(cat)]
+                    fname = sanitize_segment(fpath.name, f"file_{num}.pdf")
+
+                    # 1. Local Backup
+                    local_bkp = save_local_backup(backup_root, segments, fname, f"bulk{num}", data)
+                    # 2. Upload directly to Google Drive (Anyone with link Reader)
+                    drive_res = drv.upload_public_file(folder_segments=segments, file_name=local_bkp.name, data=data)
+                    view_url = drive_res["view_url"]
+                    # 3. Direct approved INSERT into Supabase public.resources (with file_hash!)
+                    inserted = sb.insert_approved_resource(
+                        title=title,
+                        category=cat,
+                        specialization_id=spec,
+                        semester_id=sem,
+                        subject_id=subj,
+                        external_url=view_url,
+                        file_name=local_bkp.name,
+                        file_size=len(data),
+                        file_hash=fh,
+                        author_name=cfg["author_name"],
+                    )
+                    rid = str(inserted.get("id") or "")
+                    remote_hashes[fh] = {"source": "supabase_db", "resource_id": rid, "title": title}
+
+                    # 4. Append-only local dedup index (persists forever even after moving backups to USB!)
+                    try:
+                        rel_bkp = str(local_bkp.relative_to(backup_root)).replace("\\", "/")
+                        record_archived_hashes(
+                            Path(cfg["hash_index_path"]),
+                            rel_path=rel_bkp,
+                            file_name=local_bkp.name,
+                            resource_id=rid,
+                            data=data,
+                        )
+                    except Exception:
+                        pass
+
+                    item["status"] = "published"
+                    item["selected"] = False
+                    item["resource_id"] = rid
+                    item["drive_file_id"] = drive_res["file_id"]
+                    item["external_url"] = view_url
+                    item["local_backup"] = str(local_bkp)
+                    published.append({
+                        "num": num,
+                        "id": rid,
+                        "title": title,
+                        "external_url": view_url,
+                        "local_backup": str(local_bkp),
+                    })
+                    # Checkpoint after every single published file so progress is never lost
+                    _recompute_counts(plan)
+                    _save_plan(plan_path, plan)
+                except Exception as exc:
+                    failed.append({"num": num, "file_name": item.get("file_name"), "error": f"{type(exc).__name__}: {exc}"})
+
+            _recompute_counts(plan)
+            _save_plan(plan_path, plan)
+            if show_card:
+                _push_plan_hud_card(plan, work_dir=work_dir)
+
+            log_background_event(
+                "unishare",
+                "publish_plan",
+                ok=(len(failed) == 0),
+                detail=f"published={len(published)} already_published={len(already_published)} failed={len(failed)}",
+                work_dir=work_dir,
+            )
+            parts: list[str] = []
+            if published:
+                parts.append(f"تم نشر {len(published)} ملف جديد مباشرة على UniShare وGoogle Drive والباك أب المحلي")
+            if already_published:
+                parts.append(f"و{len(already_published)} ملف كان منشوراً بالفعل في المنصة (تم تحديث حالته في البطاقة)")
+            if failed:
+                parts.append(f"وتعذّر نشر {len(failed)} ملف")
+            msg = "، ".join(parts) + "." if parts else "لم يتم نشر أي ملف جديد."
+            return {
+                "ok": len(published) > 0 or len(already_published) > 0 or len(failed) == 0,
+                "published_count": len(published),
+                "already_published_count": len(already_published),
+                "published": published,
+                "already_published": already_published,
+                "failed": failed,
+                "counts": plan["counts"],
+                "message": msg,
+            }
+        finally:
+            if owns_sb:
+                sb.close()
     finally:
-        if owns_sb:
-            sb.close()
+        if acquired_lock:
+            _PUBLISH_LOCK.release()

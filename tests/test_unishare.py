@@ -698,3 +698,59 @@ def test_resolve_folder_path_handles_onedrive_desktop_and_prefixes(tmp_path: Pat
     assert bulk_uploader._resolve_folder_path("Desktop/FST") == fst_dir.resolve()
     assert bulk_uploader._resolve_folder_path("FST") == fst_dir.resolve()
     assert bulk_uploader._resolve_folder_path("سطح المكتب/fst") == fst_dir.resolve()
+
+
+def test_publish_plan_lock_prevents_concurrent_race_and_reconciles_existing(tmp_path: Path) -> None:
+    import threading
+
+    f1 = tmp_path / "doc1.pptx"
+    f1.write_bytes(_make_minimal_pptx_bytes("Analyse 3 Chapitre 2"))
+    f1_hash = dedup.compute_file_hash(f1.read_bytes())
+
+    plan_path = tmp_path / "unishare" / "bulk_plan.json"
+    bulk_uploader._save_plan(
+        plan_path,
+        {
+            "folder": str(tmp_path),
+            "created_at": 1.0,
+            "counts": {"ready": 1, "needs_review": 0, "rejected": 0, "published": 0},
+            "items": [
+                {
+                    "num": 1,
+                    "local_path": str(f1),
+                    "file_name": "doc1.pptx",
+                    "status": "ready",
+                    "selected": True,
+                    "cycle": "deust",
+                    "specialization_id": "mip",
+                    "semester_id": "S3",
+                    "subject_id": "analyse-3",
+                    "category": "courses",
+                    "title": "Analyse 3 Ch2",
+                }
+            ],
+        },
+    )
+
+    class _AlreadyInDB(_FakeSupabase):
+        def fetch_active_file_hashes(self) -> dict[str, dict[str, Any]]:
+            return {f1_hash: {"source": "supabase_db", "resource_id": "existing-77", "title": "Analyse 3 Ch2"}}
+
+    # 1. If lock is held by an in-flight publish, a second overlapping call exits immediately (zero race!)
+    assert bulk_uploader._PUBLISH_LOCK.acquire(blocking=False)
+    try:
+        res_locked = bulk_uploader.publish_plan(supabase=_AlreadyInDB(), drive=_FakeDrive(), work_dir=tmp_path, show_card=False)
+        assert res_locked["ok"] is True
+        assert res_locked.get("already_running") is True
+    finally:
+        bulk_uploader._PUBLISH_LOCK.release()
+
+    # 2. If item already exists in Supabase, reconcile as already_published (NOT failed!) and persist status
+    res = bulk_uploader.publish_plan(supabase=_AlreadyInDB(), drive=_FakeDrive(), work_dir=tmp_path, show_card=False)
+    assert res["ok"] is True
+    assert res["failed"] == []
+    assert res["already_published_count"] == 1
+    reloaded = bulk_uploader.get_current_plan(work_dir=tmp_path)
+    assert reloaded["items"][0]["status"] == "published"
+    assert reloaded["items"][0]["resource_id"] == "existing-77"
+    assert threading.active_count() >= 1
