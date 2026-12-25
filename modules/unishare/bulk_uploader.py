@@ -19,6 +19,7 @@ Workflow:
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
@@ -281,7 +282,7 @@ def _push_plan_hud_card(
                 "reason": str(it.get("reason") or "")[:110],
                 "external_url": str(it.get("external_url") or ""),
             }
-            for it in items[:20]
+            for it in items[:100]
         ]
         hud_cards.push_card(
             title,
@@ -428,9 +429,9 @@ def _build_local_classify_prompt(
         "1. اختر ثلاثية `(specialization_id, semester_id, subject_id)` مطابقة حرفياً لأحد سطور القائمة الرسمية أدناه (أو null إن لم يطابق أي موديول؛ لا تخترع IDs غير موجودة).\n"
         "2. قاعدة المشاركة الذهبية (`shared_group`): الموديلات الموسومة بـ `[shared:... -> ...]` يشاركها الموقع تلقائياً لكل الشعب المذكورة! اختر لها شعبة واحدة فقط (فضّل الشعبة المحددة من المستخدم إن كانت ضمن المجموعة، وإلا الشعبة الأنسب) ولا تقلق من باقي الشعب.\n"
         "3. قواعد التسمية النظيفة لـ `title` (مهم جداً):\n"
-        "   - الصيغة المعتمدة: `<النوع> [الرقم] - <اسم الموديول الرسمي> [— الفصل/المحور] [(السنة إن وُجدت فعلياً في الورقة)]`.\n"
+        "   - الصيغة المعتمدة بدون أي أقواس مربعة: النوع والرقم - اسم الموديول الرسمي : الفصل أو المحور (السنة إن وُجدت فعلياً في الورقة).\n"
         "   - أمثلة ممتازة: `TD 4 - Mécanique des Solides`، `Contrôle Continu - Analyse 3 (2024-2025)`، `Cours - Analyse 3 : Fonctions de Plusieurs Variables`، `TD 2 Corrigé - Algorithmique et Programmation 1`.\n"
-        "   - ممنوع منعاً باتاً إدراج أسماء الطلبة أو أصحاب الملخصات/الحلول (مثل أسماء أشخاص مكتوبة في اسم الملف أو الهامش)، وممنوع نسخ الرموز العشوائية أو امتداد الملف (`.pdf`)، وممنوع اختلاق سنة غير موجودة فعلياً في الملف.\n"
+        "   - ممنوع منعاً باتاً إدراج أسماء الطلبة أو أصحاب الملخصات/الحلول (مثل أسماء أشخاص مكتوبة في اسم الملف أو الهامش)، وممنوع الأقواس المربعة `[]` أو الرموز العشوائية أو امتداد الملف (`.pdf`)، وممنوع اختلاق سنة غير موجودة فعلياً في الملف.\n"
         "   - لا تملأ `detected_professor` إلا إذا وُجد اسم أستاذ مسبوق صراحةً بـ `Pr.` أو `Prof.` أو `Enseignant` في ترويسة رسمية (اسم الطالب كاتب الملخص ليس أستاذاً!).\n"
         "4. انتبه لاختصارات FST الشائعة في أسماء الملفات (مثل `MSI` = Mécanique des Solides، `AN1/AN3` = Analyse 1/3، `CC` = Contrôle Continu، `TD` = Travaux Dirigés) وطابقها مع الموديول الرسمي في القائمة.\n"
         "5. إذا كان الملف واضحاً ويطابق موديولاً رسمياً من القائمة اجعل `confidence` = `high`؛ وإن كان غير واضح أو غير أكاديمي اجعل `confidence` = `low`.\n"
@@ -534,9 +535,11 @@ def plan_folder(
 
         batch_fh: dict[str, dict[str, Any]] = {}
         batch_th: dict[str, dict[str, Any]] = {}
-        plan_items: list[dict[str, Any]] = []
+        resolved_items: dict[int, dict[str, Any]] = {}
+        pending_ai_jobs: list[dict[str, Any]] = []
         counts = {"ready": 0, "needs_review": 0, "rejected": 0}
 
+        # Phase 1: Fast local Magic Bytes + 3-layer SHA-256/text_hash dedup (deterministic #1..#N)
         for num, fpath in enumerate(discovered, 1):
             rel_hint = str(fpath.relative_to(root_dir)).replace("\\", "/")
             fname = fpath.name
@@ -569,7 +572,7 @@ def plan_folder(
 
             # 1. Hard reject on corrupt/malware/empty OR exact SHA-256 duplicate (0 LLM tokens!)
             if insp.get("verdict") == "suspicious":
-                item = {
+                resolved_items[num] = {
                     **base_item,
                     "status": "rejected",
                     "title": fpath.stem[:120],
@@ -581,13 +584,12 @@ def plan_folder(
                     "reason": f"ملف غير صالح/مشبوه: {', '.join(insp.get('flags') or ['suspicious'])}",
                 }
                 counts["rejected"] += 1
-                plan_items.append(item)
                 continue
 
             if dup_info and dup_info["kind"] == "exact_duplicate":
                 m_info = dup_info["match"]
                 existing_ref = m_info.get("rel_path") or m_info.get("file_name") or m_info.get("title") or "ملف موجود"
-                item = {
+                resolved_items[num] = {
                     **base_item,
                     "status": "rejected",
                     "flags": [*base_item["flags"], "exact_duplicate"],
@@ -601,7 +603,6 @@ def plan_folder(
                     "reason": f"مكرر حرفياً (SHA-256) للملف: {existing_ref}",
                 }
                 counts["rejected"] += 1
-                plan_items.append(item)
                 continue
 
             # Track unique hash within this batch so duplicate copies inside the same folder are caught too
@@ -610,8 +611,34 @@ def plan_folder(
             if th:
                 batch_th[th] = bmeta
 
-            # 2. Classify against live `public.subjects`
-            signals = insp.get("signals") or {}
+            pending_ai_jobs.append({
+                "num": num,
+                "fpath": fpath,
+                "rel_hint": rel_hint,
+                "fname": fname,
+                "fsize": fsize,
+                "raw_bytes": raw_bytes,
+                "insp": insp,
+                "dup_info": dup_info,
+                "base_item": base_item,
+            })
+
+        # Immediate visual feedback on desktop HUD for larger folders so Sir knows it found the folder right away
+        if show_card and use_ai and len(pending_ai_jobs) >= 4:
+            _push_plan_hud_card(
+                {"items": []},
+                publishing=True,
+                status_note=f"⏳ جاري تصنيف {len(pending_ai_jobs)} ملف داخل «{root_dir.name}» بالتوازي...",
+                work_dir=work_dir,
+            )
+
+        # Phase 2: Classify non-duplicate files in parallel (6x faster for 20-60 file folders!)
+        def _classify_one(job: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            insp = job["insp"]
+            fname = job["fname"]
+            rel_hint = job["rel_hint"]
+            raw_bytes = job["raw_bytes"]
+            fsize = job["fsize"]
             ai_obj: dict[str, Any] = {}
             if use_ai:
                 query_text = f"{fname} {rel_hint} {insp.get('review_excerpt', '')}"
@@ -638,6 +665,30 @@ def plan_folder(
                     ai_obj = _extract_json_object(raw_llm)
                 except Exception as ai_exc:
                     ai_obj = {"confidence": "low", "reason": f"تعذّر التصنيف التلقائي ({type(ai_exc).__name__})"}
+            return int(job["num"]), ai_obj
+
+        ai_results: dict[int, dict[str, Any]] = {}
+        if pending_ai_jobs:
+            worker_count = min(6, len(pending_ai_jobs)) if (use_ai and ai_fn is None) else 1
+            if worker_count > 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="UniSharePlan") as pool:
+                    futs = [pool.submit(_classify_one, job) for job in pending_ai_jobs]
+                    for fut in concurrent.futures.as_completed(futs):
+                        jnum, aobj = fut.result()
+                        ai_results[jnum] = aobj
+            else:
+                for job in pending_ai_jobs:
+                    jnum, aobj = _classify_one(job)
+                    ai_results[jnum] = aobj
+
+        for job in pending_ai_jobs:
+            num = int(job["num"])
+            fpath = job["fpath"]
+            insp = job["insp"]
+            dup_info = job["dup_info"]
+            base_item = job["base_item"]
+            signals = insp.get("signals") or {}
+            ai_obj = ai_results.get(num) or {}
 
             # Validate exact (specialization_id, semester_id, subject_id) triple strictly against live Supabase catalog
             spec = str(ai_obj.get("specialization_id") or "").strip() or None
@@ -673,8 +724,6 @@ def plan_folder(
 
             shared_grp = str((matched_row or {}).get("shared_group") or "").strip() or None
             shared_with = sg_map.get(shared_grp, []) if shared_grp else []
-            # If user explicitly specified `preferred_filiere` and this module's `shared_group` covers it,
-            # snap to `preferred_filiere` so the resource lives under their chosen primary filiere!
             if shared_grp and pref_spec and pref_spec in shared_with and spec != pref_spec:
                 pref_match = next(
                     (s for s in subjects if s.get("specialization_id") == pref_spec and s.get("shared_group") == shared_grp),
@@ -690,7 +739,9 @@ def plan_folder(
             if cat not in {"courses", "td", "exams"}:
                 cat = "courses"
 
-            title = " ".join(str(ai_obj.get("title") or fpath.stem).split())[:140] or fpath.stem[:120]
+            raw_title = str(ai_obj.get("title") or fpath.stem)
+            raw_title = re.sub(r"\[[—\-–\s]*([^\]]+)\]", r": \1", raw_title)
+            title = " ".join(raw_title.split())[:140] or fpath.stem[:120]
             conf = str(ai_obj.get("confidence") or "low").strip().lower()
             if conf not in {"high", "medium", "low"}:
                 conf = "low"
@@ -740,7 +791,9 @@ def plan_folder(
             if dup_info:
                 item["duplicate_of"] = dup_info["match"]
             counts[status] += 1
-            plan_items.append(item)
+            resolved_items[num] = item
+
+        plan_items = [resolved_items[n] for n in sorted(resolved_items.keys())]
 
         plan = {
             "folder": str(root_dir),
