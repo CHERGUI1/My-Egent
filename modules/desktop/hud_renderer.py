@@ -467,9 +467,11 @@ class _FloatingCardWindow:
             cur = int(card.get("current_index") or 0) + 1
             return f"MCQ {cur}/{len(qs)}  ·  {title[:22]}"
         if ctype == "unishare_plan":
+            ps = card.get("plan_summary") or {}
             pitems = card.get("plan_items") or []
-            sel = sum(1 for it in pitems if it.get("selected") and it.get("status") != "published")
-            return f"📦 {sel}/{len(pitems)} محدد  ·  UniShare"
+            total_p = int(ps.get("total_in_plan") or len(pitems))
+            sel = int(ps["selected_count"]) if "selected_count" in ps else sum(1 for it in pitems if it.get("selected") and it.get("status") != "published")
+            return f"📦 {sel}/{total_p} محدد  ·  UniShare"
         return title[:32]
 
     def _toggle_minimize(self) -> None:
@@ -637,6 +639,7 @@ class _FloatingCardWindow:
                 "start": card.get("started_at"),
                 "elap": card.get("elapsed_seconds"),
                 "plan_items": card.get("plan_items"),
+                "plan_summary": card.get("plan_summary"),
                 "publishing": card.get("publishing"),
             },
             sort_keys=True,
@@ -1273,20 +1276,46 @@ class _FloatingCardWindow:
             ).pack(fill=tk.X, pady=3)
 
     def _build_unishare_plan_body(self, card: dict[str, Any], cid: str) -> None:
-        """Interactive, BiDi-safe UniShare bulk upload plan with per-file checkboxes & 1-click Publish."""
+        """Interactive, BiDi-safe, paginated UniShare plan card backed by Single Source of Truth `plan_summary`."""
         parent = self._content_parent
         pitems: list[dict[str, Any]] = list(card.get("plan_items") or [])
+        summary: dict[str, Any] = dict(card.get("plan_summary") or {})
         publishing = bool(card.get("publishing", False))
 
-        n_ready = sum(1 for it in pitems if it.get("status") == "ready")
-        n_rev = sum(1 for it in pitems if it.get("status") == "needs_review")
-        n_rej = sum(1 for it in pitems if it.get("status") == "rejected")
-        n_pub = sum(1 for it in pitems if it.get("status") == "published")
-        selected_count = sum(1 for it in pitems if it.get("selected") and it.get("status") != "published")
+        # Single Source of Truth: ALWAYS read aggregate counts from `plan_summary` when provided!
+        sum_counts = summary.get("counts") if isinstance(summary.get("counts"), dict) else None
+        if sum_counts is not None:
+            n_ready = int(sum_counts.get("ready") or 0)
+            n_rev = int(sum_counts.get("needs_review") or 0)
+            n_rej = int(sum_counts.get("rejected") or 0)
+            n_pub = int(sum_counts.get("published") or 0)
+            n_fail = int(sum_counts.get("failed") or 0)
+            selected_count = int(summary.get("selected_count") or 0)
+            total_in_plan = int(summary.get("total_in_plan") or len(pitems))
+            total_in_folder = int(summary.get("total_in_folder") or total_in_plan)
+            remaining_in_folder = int(summary.get("remaining_in_folder") or 0)
+            cur_page = max(1, int(summary.get("page") or 1))
+            total_pages = max(1, int(summary.get("total_pages") or 1))
+            showing_from = int(summary.get("showing_from") or (1 if pitems else 0))
+            showing_to = int(summary.get("showing_to") or len(pitems))
+        else:
+            n_ready = sum(1 for it in pitems if it.get("status") == "ready")
+            n_rev = sum(1 for it in pitems if it.get("status") == "needs_review")
+            n_rej = sum(1 for it in pitems if it.get("status") == "rejected")
+            n_pub = sum(1 for it in pitems if it.get("status") == "published")
+            n_fail = sum(1 for it in pitems if it.get("status") != "published" and bool(it.get("last_error")))
+            selected_count = sum(1 for it in pitems if it.get("selected") and it.get("status") != "published")
+            total_in_plan = len(pitems)
+            total_in_folder = total_in_plan
+            remaining_in_folder = 0
+            cur_page = 1
+            total_pages = 1
+            showing_from = 1 if pitems else 0
+            showing_to = len(pitems)
 
-        # 1. Clean separated count pills (pure Arabic per pill — zero BiDi collision)
+        # 1. Authoritative summary count pills (always reflect 100% of plan, never just the current page!)
         summary_bar = tk.Frame(parent, bg=BG_CARD)
-        summary_bar.pack(fill=tk.X, pady=(0, 8))
+        summary_bar.pack(fill=tk.X, pady=(0, 6))
 
         def _count_chip(txt: str, fg_c: str, bg_c: str) -> None:
             tk.Label(
@@ -1303,10 +1332,26 @@ class _FloatingCardWindow:
             _count_chip(f"جاهز: {n_ready}", ACCENT_EMERALD, "#122b23")
         if n_rev:
             _count_chip(f"مراجعة: {n_rev}", ACCENT_AMBER, "#2b2113")
+        if n_fail:
+            _count_chip(f"فشل: {n_fail}", "#fecdd3", "#4c1122")
         if n_rej:
             _count_chip(f"مرفوض: {n_rej}", ACCENT_RED, ACCENT_RED_BG)
         if n_pub:
             _count_chip(f"منشور: {n_pub}", ACCENT_CYAN, "#112433")
+
+        # Transparent batch notice whenever the folder has more files than the current batch
+        if remaining_in_folder > 0:
+            tk.Label(
+                parent,
+                text=f"📂 الدفعة الحالية: {total_in_plan} من أصل {total_in_folder} ملف في المجلد ({remaining_in_folder} متبقٍ للدفعة التالية)",
+                font=("Segoe UI", 8),
+                fg=ACCENT_CYAN,
+                bg="#112233",
+                anchor="e",
+                justify=tk.RIGHT,
+                padx=8,
+                pady=4,
+            ).pack(fill=tk.X, pady=(0, 6))
 
         # 2. Scrollable rows container (never clips items or hides action buttons)
         list_wrap = tk.Frame(parent, bg=BG_CARD)
@@ -1357,13 +1402,15 @@ class _FloatingCardWindow:
         wrap_w = max(240, self._card_w - 116)
 
         if not pitems:
+            note_txt = str(card.get("content") or "لا توجد ملفات في الخطة الحالية.").strip()[:160]
             tk.Label(
                 inner,
-                text="لا توجد ملفات في الخطة الحالية.",
+                text=note_txt,
                 font=("Segoe UI", 9),
-                fg=TEXT_MUTED,
+                fg=ACCENT_AMBER if publishing else TEXT_MUTED,
                 bg=BG_SURFACE,
                 pady=16,
+                wraplength=wrap_w,
             ).pack(fill=tk.X)
         else:
             for it in pitems:
@@ -1376,6 +1423,7 @@ class _FloatingCardWindow:
                 subj = str(it.get("subject_id") or "").strip()
                 cat = str(it.get("category") or "").strip()
                 reason = str(it.get("reason") or "").strip()
+                last_err = str(it.get("last_error") or "").strip()
                 ext_url = str(it.get("external_url") or "").strip()
 
                 st_label, st_color, row_bg, row_hover = status_meta.get(
@@ -1471,9 +1519,21 @@ class _FloatingCardWindow:
                     open_lbl.pack(side=tk.RIGHT)
                     open_lbl.bind("<ButtonRelease-1>", lambda _e, u=ext_url: webbrowser.open(u))
 
-                # Line 3: Dedicated pure-Arabic RTL note ONLY when review/rejected
+                # Line 3: Dedicated pure-Arabic RTL note ONLY when review/rejected or explicit publish error
                 r_lbl: tk.Label | None = None
-                if st in {"needs_review", "rejected"} and reason:
+                if last_err and st != "published":
+                    r_lbl = tk.Label(
+                        body_col,
+                        text=f"⚠️ فشل النشر: {last_err}",
+                        font=("Segoe UI", 8, "bold"),
+                        fg="#fecdd3",
+                        bg=row_bg,
+                        anchor="e",
+                        justify=tk.RIGHT,
+                        wraplength=wrap_w,
+                    )
+                    r_lbl.pack(fill=tk.X, pady=(3, 0))
+                elif st in {"needs_review", "rejected"} and reason:
                     r_lbl = tk.Label(
                         body_col,
                         text=reason,
@@ -1517,9 +1577,46 @@ class _FloatingCardWindow:
                     _bind_plan_row(row_widgets, row_widgets + [chk_lbl], row_bg, row_hover, num)
 
         inner.update_idletasks()
-        desired_h = min(336, max(92, inner.winfo_reqheight() + 4))
+        desired_h = min(310, max(92, inner.winfo_reqheight() + 4))
         list_canvas.configure(height=desired_h)
         _sync_scroll()
+
+        # Real server-backed Pagination Bar whenever plan spans multiple pages
+        if total_pages > 1 and not publishing:
+            pg_bar = tk.Frame(parent, bg=BG_CARD)
+            pg_bar.pack(fill=tk.X, pady=(0, 6))
+
+            if cur_page < total_pages:
+                _PillButton(
+                    pg_bar,
+                    "← التالي",
+                    command=lambda np=cur_page + 1: self.on_action({"action": "unishare_page", "card_id": cid, "page": np}),
+                    fill=BG_BTN,
+                    hover_fill=BG_BTN_HOVER,
+                    height=26,
+                    padx=10,
+                    radius=10,
+                ).pack(side=tk.LEFT)
+
+            tk.Label(
+                pg_bar,
+                text=f"صفحة {cur_page} / {total_pages}  ·  عرض {showing_from}–{showing_to} من {total_in_plan}",
+                font=("Segoe UI", 8, "bold"),
+                fg=TEXT_SOFT,
+                bg=BG_CARD,
+            ).pack(side=tk.LEFT, expand=True)
+
+            if cur_page > 1:
+                _PillButton(
+                    pg_bar,
+                    "السابق →",
+                    command=lambda pp=cur_page - 1: self.on_action({"action": "unishare_page", "card_id": cid, "page": pp}),
+                    fill=BG_BTN,
+                    hover_fill=BG_BTN_HOVER,
+                    height=26,
+                    padx=10,
+                    radius=10,
+                ).pack(side=tk.RIGHT)
 
         if n_rev > 0 and not publishing:
             tk.Label(
@@ -1532,14 +1629,14 @@ class _FloatingCardWindow:
                 justify=tk.RIGHT,
             ).pack(fill=tk.X, pady=(0, 7))
 
-        # 3. Bottom action bar — direct Publish button (never clipped!)
+        # 3. Bottom action bar — authoritative Single-Source-of-Truth status/Publish button!
         btns = tk.Frame(parent, bg=BG_CARD)
         btns.pack(fill=tk.X)
 
         if publishing:
             _PillButton(
                 btns,
-                "⏳ جاري النشر إلى Drive وUniShare...",
+                "⏳ جاري التنفيذ...",
                 command=lambda: None,
                 fill=ACCENT_AMBER,
                 hover_fill=ACCENT_AMBER,
@@ -1547,14 +1644,25 @@ class _FloatingCardWindow:
                 padx=14,
             ).pack(side=tk.RIGHT)
         elif selected_count > 0:
+            btn_txt = f"🔁 إعادة نشر المحدّد ({selected_count})" if n_fail > 0 else f"🚀 نشر المحدّد ({selected_count})"
             _PillButton(
                 btns,
-                f"🚀 نشر المحدّد ({selected_count})",
+                btn_txt,
                 command=lambda: self.on_action({"action": "unishare_publish", "card_id": cid}),
-                fill=ACCENT_EMERALD,
-                hover_fill=ACCENT_EMERALD_HOVER,
+                fill=ACCENT_AMBER if n_fail > 0 else ACCENT_EMERALD,
+                hover_fill="#fbbf24" if n_fail > 0 else ACCENT_EMERALD_HOVER,
                 fg=BG_BOTTOM,
                 padx=16,
+            ).pack(side=tk.RIGHT)
+        elif n_fail > 0:
+            _PillButton(
+                btns,
+                f"⚠️ نُشر {n_pub} · فشل {n_fail}",
+                command=lambda: None,
+                fill="#4c1122",
+                hover_fill="#4c1122",
+                fg="#fecdd3",
+                padx=14,
             ).pack(side=tk.RIGHT)
         elif n_pub > 0 and n_ready == 0 and n_rev == 0:
             _PillButton(

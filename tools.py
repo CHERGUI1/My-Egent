@@ -893,7 +893,9 @@ TOOL_DECLARATIONS = [
 
                 "description": (
                     "Manage Sir's UniShare university platform (unishare.page — FST Tangier v1.9.1) local automation. "
-                    "IMPORTANT: Never guess or hardcode old filiere/subject slugs (like mip/ge-gm/mipc) — always inspect live slugs via 'list_catalog' first when editing or unsure. "
+                    "STRICT HONESTY CONTRACT: ALWAYS report exact counts from the tool output (`published`, `already_published`, `rejected`, `failed`, and `remaining_in_folder`). "
+                    "NEVER claim full completion if any file failed, was skipped, or remains in a next batch — explicitly declare every failure and its exact reason. "
+                    "Never guess or hardcode old filiere/subject slugs (like mip/ge-gm/mipc) — always inspect live slugs via 'list_catalog' first when editing or unsure. "
                     "Modules with `shared_group` auto-appear in all sibling filieres on UniShare — upload ONCE under one primary filiere, never duplicate. "
                     "Keep titles clean and academic (never include student/note-taker names or raw filenames). Actions: "
                     "'list_catalog' reads live public.filieres & public.subjects (filter by cycle_id, specialization_id, semester_id, query); "

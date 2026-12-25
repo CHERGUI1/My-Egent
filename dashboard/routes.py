@@ -2659,6 +2659,13 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     except (TypeError, ValueError):
                         inum = 0
                     res = _ubu.toggle_plan_item_selection(inum, work_dir=WORK)
+                elif act == "unishare_page":
+                    from modules.unishare import bulk_uploader as _ubu
+                    try:
+                        pnum = int(payload.get("page", 1))
+                    except (TypeError, ValueError):
+                        pnum = 1
+                    res = _ubu.set_plan_page(pnum, work_dir=WORK)
                 elif act == "unishare_publish":
                     import threading as _th
                     from modules.unishare import bulk_uploader as _ubu

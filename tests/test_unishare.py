@@ -895,3 +895,121 @@ def test_inspector_preserves_word_tail_header_on_long_page_one() -> None:
     sig = inspector.extract_local_signals(out["review_excerpt"], file_name="TD2 Corrigé.pdf")
     assert sig["detected_year"] == "2025-2026"
     assert sig["category_hint"] == "td"
+
+
+def test_single_source_of_truth_pagination_and_honest_partial_failure_declaration(tmp_path: Path) -> None:
+    from modules.desktop import hud_cards
+
+    # 1. Build a 60-item plan simulating 120 total files in folder (50 published + 10 rejected)
+    items = []
+    for i in range(1, 61):
+        st = "rejected" if i <= 10 else "published"
+        items.append({
+            "num": i,
+            "file_name": f"doc_{i:02d}.pdf",
+            "title": f"Cours Analyse {i}",
+            "status": st,
+            "selected": False,
+            "specialization_id": "gmsi" if st == "published" else None,
+            "semester_id": "S3" if st == "published" else None,
+            "subject_id": "analyse-3" if st == "published" else None,
+            "category": "courses",
+        })
+    plan_path = tmp_path / "unishare" / "bulk_plan.json"
+    plan = {
+        "folder": str(tmp_path),
+        "created_at": 1.0,
+        "total_in_folder": 120,
+        "remaining_in_folder": 60,
+        "ui_page": 1,
+        "counts": {},
+        "items": items,
+    }
+    bulk_uploader._recompute_counts(plan)
+    bulk_uploader._save_plan(plan_path, plan)
+    bulk_uploader._push_plan_hud_card(plan, work_dir=tmp_path)
+
+    cards = hud_cards.list_cards(work_dir=tmp_path)
+    assert len(cards) == 1
+    card = cards[0]
+    # Page 1 carries only 15 lightweight rows, YET plan_summary reports exact truth (50 published, 10 rejected, 60 remaining)!
+    assert len(card["plan_items"]) == bulk_uploader.DEFAULT_PAGE_SIZE
+    ps = card["plan_summary"]
+    assert ps["total_in_folder"] == 120
+    assert ps["total_in_plan"] == 60
+    assert ps["remaining_in_folder"] == 60
+    assert ps["counts"]["published"] == 50
+    assert ps["counts"]["rejected"] == 10
+    assert ps["page"] == 1 and ps["total_pages"] == 4
+    assert ps["showing_from"] == 1 and ps["showing_to"] == 15
+
+    # Switch to page 3 -> renders #31..#45 while aggregate counts remain 50/10!
+    pg3 = bulk_uploader.set_plan_page(3, work_dir=tmp_path)
+    assert pg3["ok"] is True and pg3["page"] == 3
+    card3 = hud_cards.list_cards(work_dir=tmp_path)[0]
+    assert card3["plan_items"][0]["num"] == 31
+    assert card3["plan_items"][-1]["num"] == 45
+    assert card3["plan_summary"]["counts"]["published"] == 50
+
+    # 2. Honest failure declaration on partial publish failure (1 succeeds, 1 fails -> ok=False, partial=True, last_error persisted!)
+    good_f = tmp_path / "ok.pptx"
+    good_f.write_bytes(_make_minimal_pptx_bytes("Cours Analyse 3"))
+    missing_f = tmp_path / "missing_deleted.pdf"
+    p_fail = {
+        "folder": str(tmp_path),
+        "created_at": 2.0,
+        "total_in_folder": 2,
+        "remaining_in_folder": 0,
+        "ui_page": 1,
+        "counts": {},
+        "items": [
+            {
+                "num": 1,
+                "local_path": str(good_f),
+                "file_name": "ok.pptx",
+                "status": "ready",
+                "selected": True,
+                "cycle": "deust",
+                "specialization_id": "gmsi",
+                "semester_id": "S3",
+                "subject_id": "analyse-3",
+                "category": "courses",
+                "title": "Cours - Analyse 3",
+            },
+            {
+                "num": 2,
+                "local_path": str(missing_f),
+                "file_name": "missing_deleted.pdf",
+                "status": "ready",
+                "selected": True,
+                "cycle": "deust",
+                "specialization_id": "gmsi",
+                "semester_id": "S3",
+                "subject_id": "analyse-3",
+                "category": "courses",
+                "title": "TD - Analyse 3",
+            },
+        ],
+    }
+    bulk_uploader._save_plan(plan_path, p_fail)
+
+    class _InsertOKSB(_FakeSupabase):
+        def insert_approved_resource(self, **kwargs: Any) -> dict[str, Any]:
+            return {"id": "pub-1", **kwargs}
+
+    pub = bulk_uploader.publish_plan(
+        supabase=_InsertOKSB(),
+        drive=_FakeDrive(),
+        work_dir=tmp_path,
+        backup_dir=tmp_path / "bkp",
+        show_card=True,
+    )
+    assert pub["ok"] is False
+    assert pub["partial"] is True
+    assert pub["published_count"] == 1
+    assert pub["failed_count"] == 1
+    assert "نشر جزئي" in pub["message"] and "#2" in pub["message"]
+    final_card = hud_cards.list_cards(work_dir=tmp_path)[0]
+    assert final_card["plan_summary"]["counts"]["published"] == 1
+    assert final_card["plan_summary"]["counts"]["failed"] == 1
+    assert final_card["plan_items"][1]["last_error"]

@@ -59,6 +59,7 @@ SUPPORTED_LOCAL_EXTENSIONS = {
     ".pdf", ".docx", ".pptx", ".doc", ".ppt", ".png", ".jpg", ".jpeg", ".webp",
 }
 BULK_CARD_ID = "unishare_bulk_plan"
+DEFAULT_PAGE_SIZE = 15
 _PUBLISH_LOCK = threading.Lock()
 
 
@@ -143,9 +144,46 @@ def _recompute_counts(plan: dict[str, Any]) -> dict[str, int]:
         "needs_review": sum(1 for i in items if i.get("status") == "needs_review"),
         "rejected": sum(1 for i in items if i.get("status") == "rejected"),
         "published": sum(1 for i in items if i.get("status") == "published"),
+        "failed": sum(1 for i in items if i.get("status") != "published" and bool(i.get("last_error"))),
     }
     plan["counts"] = counts
     return counts
+
+
+def build_plan_summary(
+    plan: dict[str, Any],
+    *,
+    page: int | None = None,
+    page_size: int = DEFAULT_PAGE_SIZE,
+) -> dict[str, Any]:
+    """Single Source of Truth summary for the entire plan (independent of UI pagination slice)."""
+    items = plan.get("items") or []
+    total_in_plan = len(items)
+    total_in_folder = max(total_in_plan, int(plan.get("total_in_folder") or total_in_plan))
+    remaining_in_folder = max(0, total_in_folder - total_in_plan)
+    counts = _recompute_counts(plan)
+    selected_count = sum(
+        1 for it in items
+        if it.get("status") != "published" and bool(it.get("selected", it.get("status") == "ready"))
+    )
+    psize = max(1, int(page_size or DEFAULT_PAGE_SIZE))
+    total_pages = max(1, (total_in_plan + psize - 1) // psize)
+    raw_page = int(page if page is not None else (plan.get("ui_page") or 1))
+    cur_page = max(1, min(total_pages, raw_page))
+    start_idx = (cur_page - 1) * psize
+    end_idx = min(total_in_plan, start_idx + psize)
+    return {
+        "total_in_folder": total_in_folder,
+        "total_in_plan": total_in_plan,
+        "remaining_in_folder": remaining_in_folder,
+        "counts": counts,
+        "selected_count": selected_count,
+        "page": cur_page,
+        "page_size": psize,
+        "total_pages": total_pages,
+        "showing_from": (start_idx + 1) if total_in_plan else 0,
+        "showing_to": end_idx,
+    }
 
 
 def _resolve_folder_path(raw_path: str) -> Path:
@@ -258,6 +296,8 @@ def format_plan_card_text(plan: dict[str, Any]) -> str:
 def _push_plan_hud_card(
     plan: dict[str, Any],
     *,
+    page: int | None = None,
+    page_size: int = DEFAULT_PAGE_SIZE,
     publishing: bool = False,
     status_note: str = "",
     work_dir: Path | None = None,
@@ -266,7 +306,20 @@ def _push_plan_hud_card(
         from modules.desktop import hud_cards
 
         items = plan.get("items") or []
-        title = f"خطة رفع UniShare ({len(items)} ملفات)"
+        summary = build_plan_summary(plan, page=page, page_size=page_size)
+        total_in_plan = summary["total_in_plan"]
+        total_in_folder = summary["total_in_folder"]
+        if total_in_folder > total_in_plan and total_in_plan > 0:
+            title = f"خطة UniShare ({total_in_plan} من {total_in_folder} ملف)"
+        elif total_in_plan > 0:
+            title = f"خطة رفع UniShare ({total_in_plan} ملفات)"
+        else:
+            title = "خطة رفع UniShare"
+
+        start_idx = (summary["page"] - 1) * summary["page_size"]
+        end_idx = start_idx + summary["page_size"]
+        page_slice = items[start_idx:end_idx]
+
         compact_items = [
             {
                 "num": int(it.get("num") or 0),
@@ -280,15 +333,17 @@ def _push_plan_hud_card(
                 "category": str(it.get("category") or ""),
                 "shared_group": str(it.get("shared_group") or ""),
                 "reason": str(it.get("reason") or "")[:110],
+                "last_error": str(it.get("last_error") or "")[:120],
                 "external_url": str(it.get("external_url") or ""),
             }
-            for it in items[:100]
+            for it in page_slice
         ]
         hud_cards.push_card(
             title,
             status_note or format_plan_card_text(plan),
             card_type="unishare_plan",
             plan_items=compact_items,
+            plan_summary=summary,
             publishing=publishing,
             card_id=BULK_CARD_ID,
             source="unishare",
@@ -296,6 +351,20 @@ def _push_plan_hud_card(
         )
     except Exception:
         pass
+
+
+def set_plan_page(page: int, *, page_size: int = DEFAULT_PAGE_SIZE, work_dir: Path | None = None) -> dict[str, Any]:
+    """Switch the active page of the saved UniShare bulk plan card and re-render."""
+    cfg = get_unishare_config(work_dir)
+    plan_path = Path(cfg["bulk_plan_path"])
+    plan = _load_plan(plan_path)
+    if not plan:
+        return {"ok": False, "error": "لا توجد خطة رفع محفوظة."}
+    summary = build_plan_summary(plan, page=int(page), page_size=page_size)
+    plan["ui_page"] = summary["page"]
+    _save_plan(plan_path, plan)
+    _push_plan_hud_card(plan, page=summary["page"], page_size=page_size, work_dir=work_dir)
+    return {"ok": True, "page": summary["page"], "total_pages": summary["total_pages"], "summary": summary}
 
 
 def toggle_plan_item_selection(item_number: int, *, work_dir: Path | None = None) -> dict[str, Any]:
@@ -477,10 +546,14 @@ def plan_folder(
     if not root_dir.is_dir():
         return {"ok": False, "error": f"المجلد غير موجود: {folder_path}"}
 
-    discovered = sorted(
+    all_discovered = sorted(
         p for p in root_dir.rglob("*")
         if p.is_file() and p.suffix.lower() in SUPPORTED_LOCAL_EXTENSIONS and not p.name.startswith("~$")
-    )[: max(1, min(int(max_files), 150))]
+    )
+    total_in_folder = len(all_discovered)
+    batch_cap = max(1, min(int(max_files), 150))
+    discovered = all_discovered[:batch_cap]
+    remaining_in_folder = max(0, total_in_folder - len(discovered))
 
     if not discovered:
         return {"ok": False, "error": f"لم يتم العثور على ملفات PDF/Office/صور مدعومة داخل: {root_dir}"}
@@ -798,22 +871,31 @@ def plan_folder(
         plan = {
             "folder": str(root_dir),
             "created_at": time.time(),
+            "total_in_folder": total_in_folder,
+            "remaining_in_folder": remaining_in_folder,
+            "ui_page": 1,
             "counts": counts,
             "items": plan_items,
         }
         _save_plan(plan_path, plan)
         if show_card:
-            _push_plan_hud_card(plan, work_dir=work_dir)
+            _push_plan_hud_card(plan, page=1, work_dir=work_dir)
 
         log_background_event(
             "unishare",
             "plan_folder",
             ok=True,
-            detail=f"total={len(plan_items)} ready={counts['ready']} review={counts['needs_review']} rejected={counts['rejected']}",
+            detail=f"total={len(plan_items)}/{total_in_folder} ready={counts['ready']} review={counts['needs_review']} rejected={counts['rejected']}",
             work_dir=work_dir,
         )
+        batch_prefix = (
+            f"تم فحص الدفعة الحالية ({len(plan_items)} من أصل {total_in_folder} ملف في «{root_dir.name}»، "
+            f"ويتبقى {remaining_in_folder} ملفاً للدفعة التالية بعد النشر)"
+            if remaining_in_folder > 0
+            else f"تم فحص {len(plan_items)} ملف في «{root_dir.name}»"
+        )
         msg = (
-            f"تم فحص {len(plan_items)} ملف في «{root_dir.name}»: "
+            f"{batch_prefix}: "
             f"{counts['ready']} جاهز للرفع، "
             f"{counts['needs_review']} يحتاج مراجعة/تأكيد، "
             f"{counts['rejected']} مرفوض/مكرر."
@@ -822,6 +904,8 @@ def plan_folder(
             "ok": True,
             "plan_path": str(plan_path),
             "folder": str(root_dir),
+            "total_in_folder": total_in_folder,
+            "remaining_in_folder": remaining_in_folder,
             "counts": counts,
             "items": plan_items,
             "card_summary": format_plan_card_text(plan),
@@ -1190,6 +1274,7 @@ def publish_plan(
 
                     item["status"] = "published"
                     item["selected"] = False
+                    item.pop("last_error", None)
                     item["resource_id"] = rid
                     item["drive_file_id"] = drive_res["file_id"]
                     item["external_url"] = view_url
@@ -1205,8 +1290,13 @@ def publish_plan(
                     _recompute_counts(plan)
                     _save_plan(plan_path, plan)
                 except Exception as exc:
-                    failed.append({"num": num, "file_name": item.get("file_name"), "error": f"{type(exc).__name__}: {exc}"})
+                    err_str = f"{type(exc).__name__}: {exc}"
+                    item["last_error"] = err_str[:180]
+                    failed.append({"num": num, "file_name": item.get("file_name"), "error": err_str})
+                    _recompute_counts(plan)
+                    _save_plan(plan_path, plan)
 
+            plan["last_publish_errors"] = failed
             _recompute_counts(plan)
             _save_plan(plan_path, plan)
             if show_card:
@@ -1221,20 +1311,29 @@ def publish_plan(
             )
             parts: list[str] = []
             if published:
-                parts.append(f"تم نشر {len(published)} ملف جديد مباشرة على UniShare وGoogle Drive والباك أب المحلي")
+                parts.append(f"تم نشر {len(published)} ملف جديد على UniShare وGoogle Drive والباك أب المحلي")
             if already_published:
-                parts.append(f"و{len(already_published)} ملف كان منشوراً بالفعل في المنصة (تم تحديث حالته في البطاقة)")
+                parts.append(f"و{len(already_published)} ملف كان منشوراً بالفعل في المنصة")
             if failed:
-                parts.append(f"وتعذّر نشر {len(failed)} ملف")
+                failed_brief = "؛ ".join(f"#{f['num']} ({f.get('file_name', '')}: {f['error']})" for f in failed[:5])
+                parts.append(f"⚠️ فشل نشر {len(failed)} ملف: {failed_brief}")
+            rem_f = int(plan.get("remaining_in_folder") or 0)
+            if rem_f > 0:
+                parts.append(f"ملاحظة: يتبقى {rem_f} ملفاً في المجلد للدفعة التالية")
             msg = "، ".join(parts) + "." if parts else "لم يتم نشر أي ملف جديد."
+            if failed and published:
+                msg = "⚠️ نشر جزئي — " + msg
             return {
-                "ok": len(published) > 0 or len(already_published) > 0 or len(failed) == 0,
+                "ok": (len(failed) == 0) and (len(published) > 0 or len(already_published) > 0 or len(selected) == 0),
+                "partial": bool(failed and (published or already_published)),
                 "published_count": len(published),
                 "already_published_count": len(already_published),
+                "failed_count": len(failed),
                 "published": published,
                 "already_published": already_published,
                 "failed": failed,
                 "counts": plan["counts"],
+                "remaining_in_folder": rem_f,
                 "message": msg,
             }
         finally:

@@ -204,6 +204,23 @@ def summarize_active_cards(
             item["score"] = len(correct)
             item["wrong_answers"] = wrong
             lines.append(f"- [quiz] «{title}» (id={cid}): تمت الإجابة على {len(answered)}/{len(qs)} | النتيجة {len(correct)}/{len(answered) or len(qs)}")
+        elif ctype == "unishare_plan":
+            ps = c.get("plan_summary") or {}
+            cnt = ps.get("counts") or {}
+            total_p = int(ps.get("total_in_plan") or len(c.get("plan_items") or []))
+            total_f = int(ps.get("total_in_folder") or total_p)
+            rem_f = int(ps.get("remaining_in_folder") or 0)
+            item["plan_summary"] = ps
+            line = (
+                f"- [unishare_plan] «{title}» (id={cid}): "
+                f"في الخطة {total_p} (في المجلد {total_f}) | "
+                f"جاهز={cnt.get('ready', 0)}، مراجعة={cnt.get('needs_review', 0)}، "
+                f"مرفوض={cnt.get('rejected', 0)}، منشور={cnt.get('published', 0)}، "
+                f"فشل={cnt.get('failed', 0)}"
+            )
+            if rem_f > 0:
+                line += f" | متبقي في المجلد للدفعة التالية={rem_f}"
+            lines.append(line)
         else:
             lines.append(f"- [{ctype}] «{title}» (id={cid})")
         enriched.append(item)
@@ -324,6 +341,7 @@ def push_card(
     links: list[Any] | None = None,
     questions: list[Any] | None = None,
     plan_items: list[dict[str, Any]] | None = None,
+    plan_summary: dict[str, Any] | None = None,
     publishing: bool = False,
     answer: str = "",
     language: str = "",
@@ -370,9 +388,10 @@ def push_card(
     }
 
     if ctype == "unishare_plan":
-        if not isinstance(plan_items, list) or not plan_items:
-            return {"ok": False, "error": "unishare_plan card requires non-empty plan_items."}
-        card["plan_items"] = plan_items[:30]
+        if not isinstance(plan_items, list) or (not plan_items and not publishing):
+            return {"ok": False, "error": "unishare_plan card requires non-empty plan_items (unless publishing/scanning)."}
+        card["plan_items"] = list(plan_items)
+        card["plan_summary"] = dict(plan_summary) if isinstance(plan_summary, dict) else {}
         card["publishing"] = bool(publishing)
     elif ctype == "quiz":
         norm_q = _normalize_quiz_questions(questions, fallback_content=clean_content)
