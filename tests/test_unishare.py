@@ -804,3 +804,94 @@ def test_v191_catalog_shared_group_dedup_msi_ranking_and_remote_authoritative_re
     clean_lookup = dedup.merge_remote_hashes(stale_local, {}, remote_authoritative=True)
     assert clean_lookup["by_file_hash"] == {}
     assert clean_lookup["by_text_hash"] == {}
+
+
+def test_cross_process_publish_lock_and_409_conflict_reconciliation(tmp_path: Path) -> None:
+    lock_file = tmp_path / "unishare" / "publish.lock"
+    l1 = bulk_uploader._CrossProcessPublishLock(lock_file)
+    l2 = bulk_uploader._CrossProcessPublishLock(lock_file)
+    assert l1.try_acquire() is True
+    assert bulk_uploader.is_publish_in_progress(work_dir=tmp_path) is True
+    assert l2.try_acquire() is False
+    l1.release()
+    assert bulk_uploader.is_publish_in_progress(work_dir=tmp_path) is False
+    assert l2.try_acquire() is True
+    l2.release()
+
+    # Verify HTTP 409 Conflict on insert_approved_resource reconciles cleanly as already_published (NOT failed!)
+    f1 = tmp_path / "race.pptx"
+    f1.write_bytes(_make_minimal_pptx_bytes("Algorithmique et Programmation 2 TD2"))
+    plan_path = tmp_path / "unishare" / "bulk_plan.json"
+    bulk_uploader._save_plan(
+        plan_path,
+        {
+            "folder": str(tmp_path),
+            "created_at": 1.0,
+            "counts": {"ready": 1, "needs_review": 0, "rejected": 0, "published": 0},
+            "items": [
+                {
+                    "num": 1,
+                    "local_path": str(f1),
+                    "file_name": "race.pptx",
+                    "status": "ready",
+                    "selected": True,
+                    "cycle": "deust",
+                    "specialization_id": "gmsi",
+                    "semester_id": "S3",
+                    "subject_id": "algo-prog-2",
+                    "category": "td",
+                    "title": "TD 2 Corrigé - Algorithmique & Programmation 2",
+                }
+            ],
+        },
+    )
+
+    class _Conflict409SB(_FakeSupabase):
+        def insert_approved_resource(self, **_kwargs: Any) -> dict[str, Any]:
+            class _FakeResp:
+                status_code = 409
+
+            err = RuntimeError("409 Conflict")
+            err.response = _FakeResp()  # type: ignore[attr-defined]
+            raise err
+
+    res = bulk_uploader.publish_plan(
+        supabase=_Conflict409SB(),
+        drive=_FakeDrive(),
+        work_dir=tmp_path,
+        backup_dir=tmp_path / "bkp",
+        show_card=False,
+    )
+    assert res["ok"] is True
+    assert res["failed"] == []
+    assert res["already_published_count"] == 1
+    assert bulk_uploader.get_current_plan(work_dir=tmp_path)["items"][0]["status"] == "published"
+
+
+def test_inspector_preserves_word_tail_header_on_long_page_one() -> None:
+    # Simulate a Word-exported PDF whose Module/Year/Prof header sits at the end of Page 1 (>900 chars in)
+    body = ("Exercice 1: #include <stdio.h> int main() { int T[100]; return 0; } " * 18).strip()
+    tail_header = "Professeure : Sanae KHALI ISSA Tronc Commun GEGM, GMSI Module : Algorithmique & Programmation 2 Annee Universitaire : 2025/2026 Travaux diriges n2"
+    full_page1 = f"{body} {tail_header}"
+    assert len(full_page1) > 1150
+
+    from unittest.mock import patch
+
+    class _FakePage:
+        images: list[Any] = []
+
+        def extract_text(self) -> str:
+            return full_page1
+
+    class _FakeReader:
+        is_encrypted = False
+        metadata = None
+        pages = [_FakePage()]
+
+    with patch("pypdf.PdfReader", return_value=_FakeReader()):
+        out = inspector._inspect_pdf(b"%PDF-1.4 dummy")
+    assert "Algorithmique & Programmation 2" in out["review_excerpt"]
+    assert "2025/2026" in out["review_excerpt"]
+    sig = inspector.extract_local_signals(out["review_excerpt"], file_name="TD2 Corrigé.pdf")
+    assert sig["detected_year"] == "2025-2026"
+    assert sig["category_hint"] == "td"

@@ -2674,6 +2674,8 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                         ]
                         if not selected_nums:
                             res = {"ok": False, "error": "لا توجد ملفات محدّدة للنشر."}
+                        elif _ubu.is_publish_in_progress(work_dir=WORK):
+                            res = {"ok": True, "already_running": True, "message": "⏳ عملية النشر جارية بالفعل..."}
                         else:
                             _ubu._push_plan_hud_card(
                                 plan_now,

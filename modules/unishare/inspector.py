@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 MAX_INSPECT_BYTES = 80 * 1024 * 1024  # 80 MB safety cap
 SNIPPET_LIMIT = 400
-REVIEW_EXCERPT_LIMIT = 1_500
+REVIEW_EXCERPT_LIMIT = 2_000
 MAX_PDF_SCAN_PAGES = 12
 MIN_MEANINGFUL_PAGE_CHARS = 35
 
@@ -24,6 +24,10 @@ _PRIORITY_PAGE_RE = re.compile(
     r"\b(?:sommaire|table\s+des\s+mati[eè]res|chapitre|module|cours|travaux\s+dirig[eé]s|"
     r"s[eé]rie\s+d['e]|td\s*n|examen|contr[oô]le|rattrapage|devoir|universit[eé]|fst|facult[eé]|"
     r"professeur|pr\.|prof\.|ann[eé]e\s+universitaire)\b",
+    re.IGNORECASE,
+)
+_HEADER_TEXT_RE = re.compile(
+    r"\b(?:module|mati[eè]re|fili[eè]re|semestre|ann[eé]e\s+universitaire|universit[eé]|fst|tronc\s+commun|deust|licence|master)\b",
     re.IGNORECASE,
 )
 _YEAR_RE = re.compile(r"\b(20[1-3]\d\s*[-/]\s*20[1-3]\d|20[1-3]\d)\b")
@@ -188,12 +192,20 @@ def _inspect_pdf(data: bytes) -> dict[str, Any]:
         scan_limit = min(pages, MAX_PDF_SCAN_PAGES)
         collected: list[tuple[int, str, bool]] = []
         total_chars = 0
+        page1_clean_txt = ""
+        page1_has_images = False
+        try:
+            page1_has_images = len(list(reader.pages[0].images)) > 0
+        except Exception:
+            page1_has_images = False
         for idx in range(scan_limit):
             try:
                 raw_txt = reader.pages[idx].extract_text() or ""
             except Exception:
                 continue
             clean_txt = re.sub(r"\s+", " ", raw_txt).strip()
+            if idx == 0:
+                page1_clean_txt = clean_txt
             if len(clean_txt) < MIN_MEANINGFUL_PAGE_CHARS:
                 # Keep page 1 even if short (cover title), skip blank pages 2+
                 if idx == 0 and clean_txt:
@@ -217,13 +229,26 @@ def _inspect_pdf(data: bytes) -> dict[str, Any]:
         if meta_parts:
             excerpt_blocks.append(" | ".join(meta_parts))
         for pno, ptxt, _ in ordered:
-            excerpt_blocks.append(f"[Page {pno}] {ptxt[:650]}")
+            # Word-exported PDFs frequently store Page 1 headers/footers (Module, Filière, Année, Prof)
+            # at the VERY END of the page content stream! Always keep BOTH head and tail of Page 1.
+            if pno == 1:
+                if len(ptxt) <= 1150:
+                    chunk = ptxt
+                else:
+                    chunk = f"{ptxt[:600]} ... {ptxt[-500:]}"
+            else:
+                chunk = ptxt[:650]
+            excerpt_blocks.append(f"[Page {pno}] {chunk}")
         review_excerpt = _clean_snippet(" \n ".join(excerpt_blocks), limit=REVIEW_EXCERPT_LIMIT)
         snippet = _clean_snippet(" ".join(p[1] for p in collected[:2]), limit=SNIPPET_LIMIT)
 
         flags: list[str] = []
         if not collected:
             flags.append("scanned_no_text")
+        elif page1_has_images and not _HEADER_TEXT_RE.search(page1_clean_txt):
+            # Hybrid PDF (e.g., Word export where the university/module banner is an embedded image):
+            # trigger lightweight 1-page visual attachment so Gemini reads the header image too!
+            flags.append("page1_image_header")
         return {
             "pages": pages,
             "snippet": snippet,

@@ -226,7 +226,7 @@ def _build_review_prompt(
         for s in candidate_subjects
     ]
     catalog_block = "\n".join(catalog_lines) if catalog_lines else "(catalog unavailable)"
-    excerpt = str(inspection.get("review_excerpt") or inspection.get("snippet") or "").strip()[:1500]
+    excerpt = str(inspection.get("review_excerpt") or inspection.get("snippet") or "").strip()[:2000]
     signals = inspection.get("signals") or {}
 
     return (
@@ -543,9 +543,11 @@ def review_pending(
                 att_mime = ""
                 if raw_bytes is not None:
                     det_type = str(insp.get("detected_type") or "")
-                    if det_type == "pdf" and "scanned_no_text" in (insp.get("flags") or []):
+                    insp_flags = insp.get("flags") or []
+                    if det_type == "pdf" and ("scanned_no_text" in insp_flags or "page1_image_header" in insp_flags):
                         try:
-                            sliced = slice_pdf_pages(raw_bytes, max_pages=3)
+                            pages_to_attach = 3 if "scanned_no_text" in insp_flags else 1
+                            sliced = slice_pdf_pages(raw_bytes, max_pages=pages_to_attach)
                             if len(sliced) <= MAX_SCANNED_ATTACHMENT_BYTES:
                                 att_bytes = sliced
                                 att_mime = "application/pdf"

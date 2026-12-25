@@ -61,6 +61,80 @@ BULK_CARD_ID = "unishare_bulk_plan"
 _PUBLISH_LOCK = threading.Lock()
 
 
+class _CrossProcessPublishLock:
+    """Non-blocking mutual exclusion across BOTH threads AND separate OS processes (HUD server + Voice + CLI)."""
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = lock_path
+        self._fh: Any = None
+        self._thread_acquired = False
+
+    def try_acquire(self) -> bool:
+        if not _PUBLISH_LOCK.acquire(blocking=False):
+            return False
+        self._thread_acquired = True
+        try:
+            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(self.lock_path, "a+b")
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"1")
+                fh.flush()
+            fh.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._fh = fh
+            return True
+        except OSError:
+            try:
+                fh.close()  # type: ignore[possibly-undefined]
+            except Exception:
+                pass
+            self._thread_acquired = False
+            _PUBLISH_LOCK.release()
+            return False
+
+    def release(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                self._fh.close()
+            except Exception:
+                pass
+            self._fh = None
+        if self._thread_acquired:
+            self._thread_acquired = False
+            _PUBLISH_LOCK.release()
+
+
+def is_publish_in_progress(*, work_dir: Path | None = None) -> bool:
+    """Return True if any process/thread is currently publishing the UniShare bulk plan."""
+    cfg = get_unishare_config(work_dir)
+    lock_path = Path(cfg["bulk_plan_path"]).with_name("publish.lock")
+    probe = _CrossProcessPublishLock(lock_path)
+    if probe.try_acquire():
+        probe.release()
+        return False
+    return True
+
+
 def _recompute_counts(plan: dict[str, Any]) -> dict[str, int]:
     items = plan.get("items") or []
     counts = {
@@ -337,9 +411,15 @@ def _build_local_classify_prompt(
         for s in candidate_subjects
     ]
     catalog_block = "\n".join(catalog_lines) if catalog_lines else "(catalog empty)"
-    excerpt = str(inspection.get("review_excerpt") or inspection.get("snippet") or "").strip()[:1500]
+    excerpt = str(inspection.get("review_excerpt") or inspection.get("snippet") or "").strip()[:2000]
     signals = inspection.get("signals") or {}
     pref_line = f"الشعبة المفضّلة المحددة من المستخدم: {preferred_filiere}\n" if preferred_filiere else ""
+    img_hdr_note = (
+        "ملاحظة بصرية مهمة: الصفحة الأولى مرفقة كـ PDF لأن ترويسة الملف تحتوي على صور (شعار/عنوان الموديول) — "
+        "اقرأ عنوان الموديول والرقم (مثلاً 1 أو 2) والسداسي والسنة من ترويسة الصفحة الأولى بدقة قبل التصنيف!\n"
+        if "page1_image_header" in (inspection.get("flags") or [])
+        else ""
+    )
 
     return (
         "أنت مصنّف أكاديمي لمنصة UniShare الجامعية (FST طنجة — المغرب).\n"
@@ -367,7 +447,7 @@ def _build_local_classify_prompt(
         '  "confidence": "high|medium|low",\n'
         '  "reason": "خلاصة قصيرة بالعربية في سطر واحد"\n'
         '}\n\n'
-        f"{pref_line}"
+        f"{pref_line}{img_hdr_note}"
         f"اسم الملف: {file_name}\n"
         f"المسار النسبي داخل المجلد: {rel_hint}\n"
         f"الصفحات: {inspection.get('pages')} | الصفحات المفحوصة: {inspection.get('sampled_pages')}\n"
@@ -540,9 +620,11 @@ def plan_folder(
                 att_bytes: bytes | None = None
                 att_mime = ""
                 det_type = str(insp.get("detected_type") or "")
-                if det_type == "pdf" and "scanned_no_text" in (insp.get("flags") or []):
+                insp_flags = insp.get("flags") or []
+                if det_type == "pdf" and ("scanned_no_text" in insp_flags or "page1_image_header" in insp_flags):
                     try:
-                        sliced = slice_pdf_pages(raw_bytes, max_pages=3)
+                        pages_to_attach = 3 if "scanned_no_text" in insp_flags else 1
+                        sliced = slice_pdf_pages(raw_bytes, max_pages=pages_to_attach)
                         if len(sliced) <= MAX_SCANNED_ATTACHMENT_BYTES:
                             att_bytes = sliced
                             att_mime = "application/pdf"
@@ -866,10 +948,10 @@ def publish_plan(
     cfg = get_unishare_config(work_dir)
     plan_path = Path(cfg["bulk_plan_path"])
 
-    acquired_lock = False
+    cross_lock: _CrossProcessPublishLock | None = None
     if not dry_run:
-        acquired_lock = _PUBLISH_LOCK.acquire(blocking=False)
-        if not acquired_lock:
+        cross_lock = _CrossProcessPublishLock(plan_path.with_name("publish.lock"))
+        if not cross_lock.try_acquire():
             return {
                 "ok": True,
                 "already_running": True,
@@ -878,7 +960,7 @@ def publish_plan(
                 "published": [],
                 "already_published": [],
                 "failed": [],
-                "message": "⏳ عملية نشر لهذه الخطة قيد التنفيذ بالفعل حالياً — انتظر لحظة حتى تنتهي ولا داعي لتكرار الطلب.",
+                "message": "⏳ عملية نشر لهذه الخطة قيد التنفيذ بالفعل حالياً (من البطاقة أو أمر سابق) — انتظر ثواني حتى تكتمل تلقائياً.",
             }
 
     try:
@@ -1008,18 +1090,35 @@ def publish_plan(
                     drive_res = drv.upload_public_file(folder_segments=segments, file_name=local_bkp.name, data=data)
                     view_url = drive_res["view_url"]
                     # 3. Direct approved INSERT into Supabase public.resources (with file_hash!)
-                    inserted = sb.insert_approved_resource(
-                        title=title,
-                        category=cat,
-                        specialization_id=spec,
-                        semester_id=sem,
-                        subject_id=subj,
-                        external_url=view_url,
-                        file_name=local_bkp.name,
-                        file_size=len(data),
-                        file_hash=fh,
-                        author_name=eff_author,
-                    )
+                    try:
+                        inserted = sb.insert_approved_resource(
+                            title=title,
+                            category=cat,
+                            specialization_id=spec,
+                            semester_id=sem,
+                            subject_id=subj,
+                            external_url=view_url,
+                            file_name=local_bkp.name,
+                            file_size=len(data),
+                            file_hash=fh,
+                            author_name=eff_author,
+                        )
+                    except Exception as ins_exc:
+                        # Handle 409 Conflict (unique file_hash already inserted concurrently) gracefully!
+                        resp_obj = getattr(ins_exc, "response", None)
+                        if getattr(resp_obj, "status_code", None) == 409:
+                            item["status"] = "published"
+                            item["selected"] = False
+                            already_published.append({
+                                "num": num,
+                                "id": "",
+                                "title": title,
+                                "file_name": item.get("file_name"),
+                            })
+                            _recompute_counts(plan)
+                            _save_plan(plan_path, plan)
+                            continue
+                        raise
                     rid = str(inserted.get("id") or "")
                     remote_hashes[fh] = {"source": "supabase_db", "resource_id": rid, "title": title}
 
@@ -1089,5 +1188,5 @@ def publish_plan(
             if owns_sb:
                 sb.close()
     finally:
-        if acquired_lock:
-            _PUBLISH_LOCK.release()
+        if cross_lock is not None:
+            cross_lock.release()
