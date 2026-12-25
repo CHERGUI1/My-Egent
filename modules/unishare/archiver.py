@@ -23,6 +23,13 @@ from modules.unishare.client import (
     SupabaseRestClient,
     get_unishare_config,
 )
+from modules.unishare.dedup import (
+    compute_file_hash,
+    compute_text_hash,
+    find_duplicate,
+    record_archived_hashes,
+    sync_backup_dir_index,
+)
 from modules.unishare.inspector import inspect_external_url, inspect_file_bytes
 
 _WIN_FORBIDDEN_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
@@ -108,9 +115,14 @@ def check_pending(
     limit: int = 30,
     supabase: SupabaseRestClient | None = None,
     work_dir: Path | None = None,
+    backup_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Read-only inspection of all pending UniShare uploads (Magic Bytes + local text snippet)."""
+    """Read-only inspection of all pending UniShare uploads (Magic Bytes + local dedup + snippet)."""
     cfg = get_unishare_config(work_dir)
+    backup_root = Path(backup_dir or cfg["backup_dir"]).expanduser().resolve()
+    hash_index = sync_backup_dir_index(backup_root, Path(cfg["hash_index_path"]))
+    batch_fh: dict[str, dict[str, Any]] = {}
+    batch_th: dict[str, dict[str, Any]] = {}
     owns_client = supabase is None
     sb = supabase or SupabaseRestClient(cfg["supabase_url"], cfg["service_key"], bucket=cfg["bucket"])
     try:
@@ -124,11 +136,37 @@ def check_pending(
             file_path = row.get("file_path")
             ext_url = row.get("external_url")
             fname = _safe_filename(row) if file_path else ""
+            dup_info: dict[str, Any] | None = None
+            file_hash = ""
+            text_hash = ""
 
             if file_path:
                 try:
                     raw_bytes = sb.download_storage_file(str(file_path))
                     report = inspect_file_bytes(raw_bytes, file_name=fname)
+                    file_hash = compute_file_hash(raw_bytes)
+                    text_hash = compute_text_hash(str(report.get("review_excerpt") or report.get("snippet") or ""))
+                    dup_info = find_duplicate(
+                        file_hash=file_hash,
+                        text_hash=text_hash,
+                        index=hash_index,
+                        batch_file_hashes=batch_fh,
+                        batch_text_hashes=batch_th,
+                    )
+                    if dup_info:
+                        flags = list(report.get("flags") or [])
+                        flags.append(dup_info["kind"])
+                        report["flags"] = flags
+                        if dup_info["kind"] == "exact_duplicate":
+                            report["verdict"] = "suspicious"
+                        elif report.get("verdict") == "ok":
+                            report["verdict"] = "warn"
+                    else:
+                        batch_meta = {"source": "pending_batch", "resource_id": str(row.get("id") or ""), "title": str(row.get("title") or ""), "file_name": fname}
+                        if file_hash:
+                            batch_fh[file_hash] = batch_meta
+                        if text_hash:
+                            batch_th[text_hash] = batch_meta
                 except Exception as exc:
                     report = {
                         "magic_ok": False,
@@ -152,7 +190,7 @@ def check_pending(
 
             verdict = str(report.get("verdict") or "warn")
             counts[verdict] = counts.get(verdict, 0) + 1
-            items.append({
+            item_rec: dict[str, Any] = {
                 "id": str(row.get("id") or ""),
                 "title": str(row.get("title") or ""),
                 "category": cat,
@@ -162,10 +200,14 @@ def check_pending(
                 "subject": subj,
                 "file_name": fname,
                 "file_size": row.get("file_size"),
+                "file_hash": file_hash or None,
                 "external_url": ext_url,
                 "created_at": row.get("created_at"),
                 **report,
-            })
+            }
+            if dup_info:
+                item_rec["duplicate_of"] = dup_info["match"]
+            items.append(item_rec)
 
         log_background_event(
             "unishare",
@@ -271,8 +313,19 @@ def archive_approved(
                 if not data:
                     raise ValueError("Downloaded 0 bytes from Supabase Storage.")
 
-                # Step 2: Save organized local backup on PC first
+                # Step 2: Save organized local backup on PC first & record SHA-256/text_hash in dedup index
                 local_path = save_local_backup(backup_root, segments, fname, rid, data)
+                try:
+                    rel_backup = str(local_path.relative_to(backup_root)).replace("\\", "/")
+                    record_archived_hashes(
+                        Path(cfg["hash_index_path"]),
+                        rel_path=rel_backup,
+                        file_name=local_path.name,
+                        resource_id=rid,
+                        data=data,
+                    )
+                except Exception:
+                    pass
 
                 # Step 3: Upload to Google Drive under UniShare_Archive/{cycle}/{filiere}/{semester}/{subject}/{category}/
                 # and enable Anyone with the link (Reader)

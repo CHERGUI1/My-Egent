@@ -44,6 +44,7 @@ def get_unishare_config(work_dir: Path | None = None) -> dict[str, Any]:
     client_secret_path = os.getenv("UNISHARE_DRIVE_CLIENT_SECRET_PATH", "").strip()
     token_path = os.getenv("UNISHARE_DRIVE_TOKEN_PATH", "").strip() or str(udir / "drive_token.json")
     folder_cache_path = str(udir / "folder_cache.json")
+    hash_index_path = str(udir / "hash_index.json")
     default_backup = str((Path.home() / "Documents" / "UniShare_Backup").resolve())
     backup_dir = os.getenv("UNISHARE_BACKUP_DIR", "").strip() or default_backup
     return {
@@ -53,6 +54,7 @@ def get_unishare_config(work_dir: Path | None = None) -> dict[str, Any]:
         "client_secret_path": client_secret_path,
         "token_path": token_path,
         "folder_cache_path": folder_cache_path,
+        "hash_index_path": hash_index_path,
         "backup_dir": backup_dir,
     }
 

@@ -20,6 +20,12 @@ from typing import Any, Callable
 from modules.core.background_log import log_background_event
 from modules.unishare.archiver import _safe_filename, resolve_hierarchy
 from modules.unishare.client import SupabaseRestClient, get_unishare_config
+from modules.unishare.dedup import (
+    compute_file_hash,
+    compute_text_hash,
+    find_duplicate,
+    sync_backup_dir_index,
+)
 from modules.unishare.inspector import (
     inspect_external_url,
     inspect_file_bytes,
@@ -290,9 +296,14 @@ def review_pending(
     supabase: SupabaseRestClient | None = None,
     ai_fn: Callable[..., str] | None = None,
     work_dir: Path | None = None,
+    backup_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Read-only smart review of pending UniShare resources against live `public.subjects`."""
+    """Read-only smart review of pending UniShare resources against live `public.subjects` + local dedup index."""
     cfg = get_unishare_config(work_dir)
+    backup_root = Path(backup_dir or cfg["backup_dir"]).expanduser().resolve()
+    hash_index = sync_backup_dir_index(backup_root, Path(cfg["hash_index_path"]))
+    batch_fh: dict[str, dict[str, Any]] = {}
+    batch_th: dict[str, dict[str, Any]] = {}
     owns_sb = supabase is None
     sb = supabase or SupabaseRestClient(cfg["supabase_url"], cfg["service_key"], bucket=cfg["bucket"])
     llm = ai_fn or _default_gemini_review
@@ -324,11 +335,29 @@ def review_pending(
             ext_url = row.get("external_url")
             fname = _safe_filename(row) if file_path else ""
             raw_bytes: bytes | None = None
+            dup_info: dict[str, Any] | None = None
 
             if file_path:
                 try:
                     raw_bytes = sb.download_storage_file(str(file_path))
                     insp = inspect_file_bytes(raw_bytes, file_name=fname)
+                    fh = compute_file_hash(raw_bytes)
+                    th = compute_text_hash(str(insp.get("review_excerpt") or insp.get("snippet") or ""))
+                    dup_info = find_duplicate(
+                        file_hash=fh,
+                        text_hash=th,
+                        index=hash_index,
+                        batch_file_hashes=batch_fh,
+                        batch_text_hashes=batch_th,
+                    )
+                    if dup_info:
+                        insp["flags"] = [*list(insp.get("flags") or []), dup_info["kind"]]
+                    else:
+                        bmeta = {"source": "pending_batch", "resource_id": str(row.get("id") or ""), "title": str(row.get("title") or ""), "file_name": fname}
+                        if fh:
+                            batch_fh[fh] = bmeta
+                        if th:
+                            batch_th[th] = bmeta
                 except Exception as exc:
                     insp = {
                         "magic_ok": False,
@@ -359,8 +388,26 @@ def review_pending(
                     "flags": ["no_file_or_url"],
                 }
 
-            # Immediate security block without wasting any LLM tokens on malware/corrupt files
-            if insp.get("verdict") == "suspicious":
+            # Immediate zero-token reject on exact duplicate or suspicious/corrupt file!
+            if dup_info and dup_info["kind"] == "exact_duplicate":
+                m_info = dup_info["match"]
+                existing_ref = m_info.get("rel_path") or m_info.get("file_name") or m_info.get("resource_id") or "ملف موجود"
+                review_data = {
+                    "detected_module": None,
+                    "suggested_specialization_id": spec,
+                    "suggested_semester_id": sem,
+                    "suggested_subject_id": subj,
+                    "suggested_category": cat,
+                    "detected_year": (insp.get("signals") or {}).get("detected_year"),
+                    "detected_professor": (insp.get("signals") or {}).get("detected_professor"),
+                    "suggested_title": str(row.get("title") or ""),
+                    "mismatches": ["exact_duplicate"],
+                    "duplicate_of": m_info,
+                    "recommendation": "reject",
+                    "confidence": "high",
+                    "reason": f"ملف مكرر حرفياً (نفس بصمة SHA-256) للملف الموجود مسبقاً: {existing_ref}",
+                }
+            elif insp.get("verdict") == "suspicious":
                 review_data = {
                     "detected_module": None,
                     "suggested_specialization_id": spec,
@@ -422,6 +469,13 @@ def review_pending(
                         "confidence": "low",
                         "reason": f"تعذّر التحليل الذكي ({type(ai_exc).__name__}) — يرجى المراجعة يدوياً.",
                     }
+                if dup_info and dup_info["kind"] == "possible_content_duplicate":
+                    review_data["mismatches"] = [*list(review_data.get("mismatches") or []), "possible_content_duplicate"]
+                    review_data["duplicate_of"] = dup_info["match"]
+                    if review_data.get("recommendation") == "approve":
+                        review_data["recommendation"] = "manual_review"
+                    existing_ref = dup_info["match"].get("rel_path") or dup_info["match"].get("file_name") or "ملف موجود"
+                    review_data["reason"] = f"⚠️ احتمال تكرار في المحتوى مع ({existing_ref}). {review_data.get('reason', '')}".strip()[:260]
             else:
                 review_data = _validate_and_diff_review(
                     row,

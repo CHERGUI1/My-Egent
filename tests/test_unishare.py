@@ -422,3 +422,95 @@ def test_smart_reviewer_detects_mismatches_handles_scanned_pdf_and_validates_app
     assert ok_apply["ok"] is True
     assert ok_apply["applied_updates"]["status"] == "approved"
     assert ok_apply["applied_updates"]["subject_id"] == "mecanique-du-solide"
+
+
+def test_dedup_catches_renamed_exact_duplicate_and_recompressed_text_duplicate(tmp_path: Path) -> None:
+    long_text = (
+        "Universite Abdelmalek Essaadi FST Tanger Module Mecanique des Solides "
+        "Chapitre 1 Cinematique du solide indeformable torseur cinematique vitesse et acceleration "
+        "Exercice 1 Calcul du champ des vitesses dans un repere mobile"
+    )
+    orig_pptx = _make_minimal_pptx_bytes(long_text)
+    # Different binary bytes (extra harmless XML comment inside zip) -> different SHA-256, SAME text_hash!
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("ppt/presentation.xml", "<!-- recompressed --><p:presentation xmlns:p='http://schemas.openxmlformats.org/presentationml/2006/main'/>")
+        zf.writestr(
+            "ppt/slides/slide1.xml",
+            f"<p:sld xmlns:p='http://schemas.openxmlformats.org/presentationml/2006/main' xmlns:a='http://schemas.openxmlformats.org/drawingml/2006/main'>"
+            f"<a:t>{long_text}</a:t></p:sld>",
+        )
+    recompressed_pptx = buf.getvalue()
+    assert orig_pptx != recompressed_pptx
+
+    # Seed local UniShare_Backup with the original already-archived file
+    backup_dir = tmp_path / "UniShare_Backup"
+    archived_file = backup_dir / "deust" / "ge-gm" / "S2" / "mecanique-du-solide" / "courses" / "cours_meca_original.pptx"
+    archived_file.parent.mkdir(parents=True, exist_ok=True)
+    archived_file.write_bytes(orig_pptx)
+
+    class _DedupSB(_FakeSupabase):
+        def fetch_subjects_catalog(self) -> list[dict[str, Any]]:
+            return [{"id": "mecanique-du-solide", "name": "Mécanique du Solide", "cycle_id": "deust", "specialization_id": "ge-gm", "semester_id": "S2"}]
+
+    sb = _DedupSB(
+        pending=[
+            {
+                "id": "dup-exact",
+                "title": "Renamed Copy",
+                "category": "courses",
+                "specialization_id": "ge-gm",
+                "semester_id": "S2",
+                "subject_id": "mecanique-du-solide",
+                "file_path": "pending/different_name_2026.pptx",
+                "external_url": None,
+                "file_name": "different_name_2026.pptx",
+                "status": "pending",
+            },
+            {
+                "id": "dup-recompressed",
+                "title": "Recompressed Copy",
+                "category": "courses",
+                "specialization_id": "ge-gm",
+                "semester_id": "S2",
+                "subject_id": "mecanique-du-solide",
+                "file_path": "pending/ilovepdf_compressed.pptx",
+                "external_url": None,
+                "file_name": "ilovepdf_compressed.pptx",
+                "status": "pending",
+            },
+        ],
+        files={
+            "pending/different_name_2026.pptx": orig_pptx,
+            "pending/ilovepdf_compressed.pptx": recompressed_pptx,
+        },
+    )
+
+    ai_called = 0
+
+    def fake_ai(_prompt: str, **_kw: Any) -> str:
+        nonlocal ai_called
+        ai_called += 1
+        return json.dumps({
+            "detected_module": "Mécanique du Solide",
+            "suggested_specialization_id": "ge-gm",
+            "suggested_semester_id": "S2",
+            "suggested_subject_id": "mecanique-du-solide",
+            "suggested_category": "courses",
+            "suggested_title": "Cours Mécanique du Solide",
+            "recommendation": "approve",
+            "confidence": "high",
+            "reason": "محتوى مطابق.",
+        })
+
+    rev = reviewer.review_pending(supabase=sb, ai_fn=fake_ai, work_dir=tmp_path, backup_dir=backup_dir)
+    assert rev["ok"] is True
+    # Exact duplicate rejected at ZERO LLM tokens (so AI was only called for the recompressed one!)
+    assert ai_called == 1
+    assert rev["items"][0]["review"]["recommendation"] == "reject"
+    assert "exact_duplicate" in rev["items"][0]["review"]["mismatches"]
+    assert "cours_meca_original.pptx" in rev["items"][0]["review"]["reason"]
+
+    # Recompressed duplicate caught via text_hash and downgraded to manual_review!
+    assert "possible_content_duplicate" in rev["items"][1]["review"]["mismatches"]
+    assert rev["items"][1]["review"]["recommendation"] == "manual_review"
