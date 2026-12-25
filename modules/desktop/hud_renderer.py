@@ -57,6 +57,7 @@ TEXT_SOFT = "#cbd5e1"
 TEXT_MUTED = "#8892b0"
 
 CARD_WIDTH = 392
+CARD_WIDTH_WIDE = 468
 CARD_RADIUS = 20
 CARD_GAP = 14
 TARGET_ALPHA = 0.95
@@ -72,6 +73,7 @@ _TYPE_META: dict[str, tuple[str, str, str]] = {
     "links": ("روابط", "●", ACCENT_CYAN),
     "flashcard": ("مراجعة", "●", ACCENT_AMBER),
     "quiz": ("اختبار MCQ", "●", ACCENT_AMBER),
+    "unishare_plan": ("خطة UniShare", "●", ACCENT_CYAN),
 }
 
 
@@ -361,6 +363,7 @@ class _FloatingCardWindow:
         self._min_btn: _PillButton | None = None
         self._base_title = ""
         self._last_timer_ends_at = 0.0
+        self._card_w = CARD_WIDTH
 
         self.win.bind("<Configure>", self._on_configure)
         self._fade_in(0.15)
@@ -463,6 +466,10 @@ class _FloatingCardWindow:
             qs = card.get("questions") or []
             cur = int(card.get("current_index") or 0) + 1
             return f"MCQ {cur}/{len(qs)}  ·  {title[:22]}"
+        if ctype == "unishare_plan":
+            pitems = card.get("plan_items") or []
+            sel = sum(1 for it in pitems if it.get("selected") and it.get("status") != "published")
+            return f"📦 {sel}/{len(pitems)} محدد  ·  UniShare"
         return title[:32]
 
     def _toggle_minimize(self) -> None:
@@ -584,13 +591,15 @@ class _FloatingCardWindow:
         try:
             self.win.update_idletasks()
             min_h = 58 if self._minimized else 136
-            new_h = max(min_h, min(560, self.outer.winfo_reqheight() + 30))
+            max_h = 620 if self._card_data.get("type") == "unishare_plan" else 560
+            new_h = max(min_h, min(max_h, self.outer.winfo_reqheight() + 30))
+            cw = self._card_w
             if self.manually_moved:
                 x = self.win.winfo_x()
                 old_bottom = self.win.winfo_y() + max(self.win.winfo_height(), min_h)
                 _, top, _, bottom = _primary_work_area()
                 new_y = max(top + 12, min(bottom - new_h - 12, old_bottom - new_h))
-                self.win.geometry(f"{CARD_WIDTH}x{new_h}+{x}+{new_y}")
+                self.win.geometry(f"{cw}x{new_h}+{x}+{new_y}")
                 self._bg_size = (0, 0, "")
                 self._on_configure()
             elif self.on_relayout is not None:
@@ -599,7 +608,7 @@ class _FloatingCardWindow:
             else:
                 x = self.win.winfo_x()
                 y = self.win.winfo_y()
-                self.win.geometry(f"{CARD_WIDTH}x{new_h}+{x}+{y}")
+                self.win.geometry(f"{cw}x{new_h}+{x}+{y}")
                 self._bg_size = (0, 0, "")
                 self._on_configure()
         except Exception:
@@ -627,6 +636,8 @@ class _FloatingCardWindow:
                 "rem": card.get("remaining_seconds"),
                 "start": card.get("started_at"),
                 "elap": card.get("elapsed_seconds"),
+                "plan_items": card.get("plan_items"),
+                "publishing": card.get("publishing"),
             },
             sort_keys=True,
             ensure_ascii=False,
@@ -642,6 +653,7 @@ class _FloatingCardWindow:
         self._clear_body()
 
         ctype = str(card.get("type") or "note")
+        self._card_w = CARD_WIDTH_WIDE if ctype == "unishare_plan" else CARD_WIDTH
         cid = str(card.get("id") or "")
         title = str(card.get("title") or "بطاقة جارفيس")
         badge_label, _, accent = _TYPE_META.get(ctype, ("بطاقة", "●", ACCENT_VIOLET))
@@ -660,6 +672,8 @@ class _FloatingCardWindow:
 
         if ctype in {"pomodoro", "timer", "stopwatch"}:
             self._build_clock_body(card, cid, ctype, accent)
+        elif ctype == "unishare_plan":
+            self._build_unishare_plan_body(card, cid)
         elif ctype == "quiz":
             self._build_quiz_body(card, cid)
         elif ctype == "checklist":
@@ -1258,6 +1272,319 @@ class _FloatingCardWindow:
                 radius=10,
             ).pack(fill=tk.X, pady=3)
 
+    def _build_unishare_plan_body(self, card: dict[str, Any], cid: str) -> None:
+        """Interactive, BiDi-safe UniShare bulk upload plan with per-file checkboxes & 1-click Publish."""
+        parent = self._content_parent
+        pitems: list[dict[str, Any]] = list(card.get("plan_items") or [])
+        publishing = bool(card.get("publishing", False))
+
+        n_ready = sum(1 for it in pitems if it.get("status") == "ready")
+        n_rev = sum(1 for it in pitems if it.get("status") == "needs_review")
+        n_rej = sum(1 for it in pitems if it.get("status") == "rejected")
+        n_pub = sum(1 for it in pitems if it.get("status") == "published")
+        selected_count = sum(1 for it in pitems if it.get("selected") and it.get("status") != "published")
+
+        # 1. Clean separated count pills (pure Arabic per pill — zero BiDi collision)
+        summary_bar = tk.Frame(parent, bg=BG_CARD)
+        summary_bar.pack(fill=tk.X, pady=(0, 8))
+
+        def _count_chip(txt: str, fg_c: str, bg_c: str) -> None:
+            tk.Label(
+                summary_bar,
+                text=txt,
+                font=("Segoe UI", 8, "bold"),
+                fg=fg_c,
+                bg=bg_c,
+                padx=8,
+                pady=3,
+            ).pack(side=tk.RIGHT, padx=(5, 0))
+
+        if n_ready:
+            _count_chip(f"جاهز: {n_ready}", ACCENT_EMERALD, "#122b23")
+        if n_rev:
+            _count_chip(f"مراجعة: {n_rev}", ACCENT_AMBER, "#2b2113")
+        if n_rej:
+            _count_chip(f"مرفوض: {n_rej}", ACCENT_RED, ACCENT_RED_BG)
+        if n_pub:
+            _count_chip(f"منشور: {n_pub}", ACCENT_CYAN, "#112433")
+
+        # 2. Scrollable rows container (never clips items or hides action buttons)
+        list_wrap = tk.Frame(parent, bg=BG_CARD)
+        list_wrap.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+
+        canvas_w = self._card_w - 44
+        list_canvas = tk.Canvas(
+            list_wrap,
+            width=canvas_w,
+            height=180,
+            bg=BG_CARD,
+            highlightthickness=0,
+            bd=0,
+        )
+        list_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        inner = tk.Frame(list_canvas, bg=BG_CARD)
+        win_id = list_canvas.create_window((0, 0), window=inner, anchor="nw", width=canvas_w)
+
+        def _sync_scroll(_e: tk.Event | None = None) -> None:
+            list_canvas.configure(scrollregion=list_canvas.bbox("all"))
+
+        def _sync_width(e: tk.Event) -> None:
+            if e.width > 60:
+                list_canvas.itemconfigure(win_id, width=e.width)
+
+        inner.bind("<Configure>", _sync_scroll)
+        list_canvas.bind("<Configure>", _sync_width)
+
+        def _on_wheel(e: tk.Event) -> None:
+            try:
+                delta = -1 * int(e.delta / 120) if e.delta else 0
+                if delta:
+                    list_canvas.yview_scroll(delta, "units")
+            except Exception:
+                pass
+
+        list_canvas.bind("<MouseWheel>", _on_wheel)
+        inner.bind("<MouseWheel>", _on_wheel)
+
+        status_meta = {
+            "ready": ("جاهز", ACCENT_EMERALD, BG_SURFACE, BG_SURFACE_HOVER),
+            "needs_review": ("مراجعة", ACCENT_AMBER, "#1f1b14", "#2b251a"),
+            "rejected": ("مرفوض", ACCENT_RED, "#21141c", "#21141c"),
+            "published": ("منشور", ACCENT_CYAN, "#112423", "#112423"),
+        }
+        cat_labels = {"courses": "cours", "td": "td", "exams": "exam", "youtube": "video"}
+        wrap_w = max(240, self._card_w - 116)
+
+        if not pitems:
+            tk.Label(
+                inner,
+                text="لا توجد ملفات في الخطة الحالية.",
+                font=("Segoe UI", 9),
+                fg=TEXT_MUTED,
+                bg=BG_SURFACE,
+                pady=16,
+            ).pack(fill=tk.X)
+        else:
+            for it in pitems:
+                num = int(it.get("num") or 0)
+                st = str(it.get("status") or "needs_review")
+                sel = bool(it.get("selected", st == "ready"))
+                title_txt = str(it.get("title") or it.get("file_name") or f"File #{num}").strip()
+                spec = str(it.get("specialization_id") or "").strip()
+                sem = str(it.get("semester_id") or "").strip()
+                subj = str(it.get("subject_id") or "").strip()
+                cat = str(it.get("category") or "").strip()
+                reason = str(it.get("reason") or "").strip()
+                ext_url = str(it.get("external_url") or "").strip()
+
+                st_label, st_color, row_bg, row_hover = status_meta.get(
+                    st, ("مراجعة", ACCENT_AMBER, BG_SURFACE, BG_SURFACE_HOVER)
+                )
+                has_meta = bool(spec and sem and subj)
+                can_toggle = (not publishing) and st != "published" and (sel or has_meta)
+
+                row = tk.Frame(
+                    inner,
+                    bg=row_bg,
+                    padx=9,
+                    pady=7,
+                    cursor="hand2" if can_toggle else "arrow",
+                )
+                row.pack(fill=tk.X, pady=(0, 5))
+
+                # Left checkbox / status icon
+                if st == "published":
+                    chk_txt, chk_fg, chk_bg = "✓", BG_BOTTOM, ACCENT_CYAN
+                elif st == "rejected" and not sel:
+                    chk_txt, chk_fg, chk_bg = "✕", TEXT_MAIN, ACCENT_RED
+                elif sel:
+                    chk_txt, chk_fg, chk_bg = "✓", BG_BOTTOM, ACCENT_EMERALD
+                else:
+                    chk_txt, chk_fg, chk_bg = "○", TEXT_MUTED, BG_BTN
+
+                chk_lbl = tk.Label(
+                    row,
+                    text=chk_txt,
+                    font=("Segoe UI", 10, "bold"),
+                    fg=chk_fg,
+                    bg=chk_bg,
+                    width=2,
+                    pady=2,
+                )
+                chk_lbl.pack(side=tk.LEFT, anchor="n", padx=(0, 9), pady=(1, 0))
+
+                body_col = tk.Frame(row, bg=row_bg)
+                body_col.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+                # Line 1: Pure LTR numbered title (zero RTL interference!)
+                t_lbl = tk.Label(
+                    body_col,
+                    text=f"#{num}  {title_txt}",
+                    font=("Segoe UI", 9, "bold"),
+                    fg=TEXT_MUTED if st == "rejected" else TEXT_MAIN,
+                    bg=row_bg,
+                    anchor="w",
+                    justify=tk.LEFT,
+                    wraplength=wrap_w,
+                )
+                t_lbl.pack(fill=tk.X)
+
+                # Line 2: Separated pure-ASCII path pill (left) + pure Arabic status badge (right)
+                meta_row = tk.Frame(body_col, bg=row_bg)
+                meta_row.pack(fill=tk.X, pady=(3, 0))
+
+                path_parts = [p for p in (spec, sem, subj, cat_labels.get(cat, cat)) if p]
+                path_str = " · ".join(path_parts) if path_parts else "unclassified"
+                p_lbl = tk.Label(
+                    meta_row,
+                    text=path_str[:46],
+                    font=("Cascadia Mono", 8),
+                    fg=ACCENT_CYAN if has_meta else TEXT_MUTED,
+                    bg=row_bg,
+                    anchor="w",
+                )
+                p_lbl.pack(side=tk.LEFT)
+
+                st_lbl = tk.Label(
+                    meta_row,
+                    text=st_label,
+                    font=("Segoe UI", 8, "bold"),
+                    fg=st_color,
+                    bg=row_bg,
+                    anchor="e",
+                )
+                st_lbl.pack(side=tk.RIGHT)
+
+                if st == "published" and ext_url:
+                    open_lbl = tk.Label(
+                        meta_row,
+                        text="↗ فتح",
+                        font=("Segoe UI", 8, "bold"),
+                        fg=ACCENT_CYAN,
+                        bg=row_bg,
+                        cursor="hand2",
+                        padx=6,
+                    )
+                    open_lbl.pack(side=tk.RIGHT)
+                    open_lbl.bind("<ButtonRelease-1>", lambda _e, u=ext_url: webbrowser.open(u))
+
+                # Line 3: Dedicated pure-Arabic RTL note ONLY when review/rejected
+                r_lbl: tk.Label | None = None
+                if st in {"needs_review", "rejected"} and reason:
+                    r_lbl = tk.Label(
+                        body_col,
+                        text=reason,
+                        font=("Segoe UI", 8),
+                        fg="#fcd34d" if st == "needs_review" else "#fda4af",
+                        bg=row_bg,
+                        anchor="e",
+                        justify=tk.RIGHT,
+                        wraplength=wrap_w,
+                    )
+                    r_lbl.pack(fill=tk.X, pady=(3, 0))
+
+                row_widgets = [w for w in (row, body_col, t_lbl, meta_row, p_lbl, st_lbl, r_lbl) if w is not None]
+                for w in row_widgets + [chk_lbl]:
+                    w.bind("<MouseWheel>", _on_wheel)
+
+                if can_toggle:
+                    def _bind_plan_row(
+                        widgets: list[tk.Widget],
+                        clickables: list[tk.Widget],
+                        bg_norm: str,
+                        bg_hov: str,
+                        item_num: int,
+                    ) -> None:
+                        def _ent(_e: tk.Event) -> None:
+                            for w in widgets:
+                                w.configure(bg=bg_hov)
+
+                        def _lv(_e: tk.Event) -> None:
+                            for w in widgets:
+                                w.configure(bg=bg_norm)
+
+                        def _clk(_e: tk.Event) -> None:
+                            self.on_action({"action": "unishare_toggle", "card_id": cid, "num": item_num})
+
+                        for w in clickables:
+                            w.bind("<Enter>", _ent)
+                            w.bind("<Leave>", _lv)
+                            w.bind("<ButtonRelease-1>", _clk)
+
+                    _bind_plan_row(row_widgets, row_widgets + [chk_lbl], row_bg, row_hover, num)
+
+        inner.update_idletasks()
+        desired_h = min(336, max(92, inner.winfo_reqheight() + 4))
+        list_canvas.configure(height=desired_h)
+        _sync_scroll()
+
+        if n_rev > 0 and not publishing:
+            tk.Label(
+                parent,
+                text="💡 لتعديل اسم أو مادة أي ملف قل لجارفيس: «عدّل رقم 3 إلى ...»",
+                font=("Segoe UI", 8),
+                fg=TEXT_MUTED,
+                bg=BG_CARD,
+                anchor="e",
+                justify=tk.RIGHT,
+            ).pack(fill=tk.X, pady=(0, 7))
+
+        # 3. Bottom action bar — direct Publish button (never clipped!)
+        btns = tk.Frame(parent, bg=BG_CARD)
+        btns.pack(fill=tk.X)
+
+        if publishing:
+            _PillButton(
+                btns,
+                "⏳ جاري النشر إلى Drive وUniShare...",
+                command=lambda: None,
+                fill=ACCENT_AMBER,
+                hover_fill=ACCENT_AMBER,
+                fg=BG_BOTTOM,
+                padx=14,
+            ).pack(side=tk.RIGHT)
+        elif selected_count > 0:
+            _PillButton(
+                btns,
+                f"🚀 نشر المحدّد ({selected_count})",
+                command=lambda: self.on_action({"action": "unishare_publish", "card_id": cid}),
+                fill=ACCENT_EMERALD,
+                hover_fill=ACCENT_EMERALD_HOVER,
+                fg=BG_BOTTOM,
+                padx=16,
+            ).pack(side=tk.RIGHT)
+        elif n_pub > 0 and n_ready == 0 and n_rev == 0:
+            _PillButton(
+                btns,
+                f"✓ تم نشر {n_pub} ملف بنجاح",
+                command=lambda: None,
+                fill="#122b23",
+                hover_fill="#122b23",
+                fg=ACCENT_EMERALD,
+                padx=14,
+            ).pack(side=tk.RIGHT)
+        else:
+            _PillButton(
+                btns,
+                "حدد ملفاً للنشر",
+                command=lambda: None,
+                fill=BG_BTN,
+                hover_fill=BG_BTN,
+                fg=TEXT_MUTED,
+                padx=14,
+            ).pack(side=tk.RIGHT)
+
+        _PillButton(
+            btns,
+            "✕ إغلاق",
+            command=lambda: self._dismiss_card(cid),
+            fill=ACCENT_RED_BG,
+            hover_fill=ACCENT_RED_HOVER,
+            fg=ACCENT_RED,
+            padx=12,
+        ).pack(side=tk.LEFT)
+
     def _build_note_body(self, card: dict[str, Any], cid: str) -> None:
         content = str(card.get("content") or "")
         line_count = min(11, max(3, content.count("\n") + (len(content) // 42) + 2))
@@ -1311,6 +1638,7 @@ class _FloatingCardWindow:
 
     def update_from_approval(self, approval: dict[str, Any]) -> None:
         self._is_approval = True
+        self._card_w = CARD_WIDTH
         tok = str(approval.get("token") or "")
         if self._signature == f"approval:{tok}":
             return
@@ -1549,10 +1877,12 @@ class FloatingHudManager:
                 continue
             w.win.update_idletasks()
             min_h = 58 if w._minimized else 136
-            req_h = max(min_h, min(560, w.outer.winfo_reqheight() + 30))
-            x = max(16, right - CARD_WIDTH - 20)
+            max_h = 620 if w._card_data.get("type") == "unishare_plan" else 560
+            req_h = max(min_h, min(max_h, w.outer.winfo_reqheight() + 30))
+            cw = getattr(w, "_card_w", CARD_WIDTH)
+            x = max(16, right - cw - 20)
             y = max(top + 16, cursor_y - req_h)
-            w.win.geometry(f"{CARD_WIDTH}x{req_h}+{x}+{y}")
+            w.win.geometry(f"{cw}x{req_h}+{x}+{y}")
             w._bg_size = (0, 0, "")
             w._on_configure()
             cursor_y = y - CARD_GAP

@@ -164,23 +164,68 @@ def format_plan_card_text(plan: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _push_plan_hud_card(plan: dict[str, Any], *, work_dir: Path | None = None) -> None:
+def _push_plan_hud_card(
+    plan: dict[str, Any],
+    *,
+    publishing: bool = False,
+    status_note: str = "",
+    work_dir: Path | None = None,
+) -> None:
     try:
         from modules.desktop import hud_cards
 
         items = plan.get("items") or []
         title = f"خطة رفع UniShare ({len(items)} ملفات)"
-        body = format_plan_card_text(plan)
+        compact_items = [
+            {
+                "num": int(it.get("num") or 0),
+                "title": str(it.get("title") or it.get("file_name") or "")[:90],
+                "file_name": str(it.get("file_name") or "")[:70],
+                "status": str(it.get("status") or "needs_review"),
+                "selected": bool(it.get("selected", it.get("status") == "ready")),
+                "specialization_id": str(it.get("specialization_id") or ""),
+                "semester_id": str(it.get("semester_id") or ""),
+                "subject_id": str(it.get("subject_id") or ""),
+                "category": str(it.get("category") or ""),
+                "reason": str(it.get("reason") or "")[:110],
+                "external_url": str(it.get("external_url") or ""),
+            }
+            for it in items[:20]
+        ]
         hud_cards.push_card(
             title,
-            body,
-            card_type="summary",
+            status_note or format_plan_card_text(plan),
+            card_type="unishare_plan",
+            plan_items=compact_items,
+            publishing=publishing,
             card_id=BULK_CARD_ID,
             source="unishare",
             work_dir=work_dir,
         )
     except Exception:
         pass
+
+
+def toggle_plan_item_selection(item_number: int, *, work_dir: Path | None = None) -> dict[str, Any]:
+    """Toggle checkbox selection of item #N inside the saved bulk plan and refresh the HUD card."""
+    cfg = get_unishare_config(work_dir)
+    plan_path = Path(cfg["bulk_plan_path"])
+    plan = _load_plan(plan_path)
+    if not plan:
+        return {"ok": False, "error": "لا توجد خطة رفع محفوظة."}
+    target = next((it for it in plan["items"] if int(it.get("num") or 0) == int(item_number)), None)
+    if target is None:
+        return {"ok": False, "error": f"العنصر #{item_number} غير موجود."}
+    if target.get("status") == "published":
+        return {"ok": False, "error": f"العنصر #{item_number} منشور بالفعل."}
+    cur = bool(target.get("selected", target.get("status") == "ready"))
+    # Allow selecting only if required metadata exists (or unselecting anything)
+    if not cur and not (target.get("specialization_id") and target.get("semester_id") and target.get("subject_id")):
+        return {"ok": False, "error": f"العنصر #{item_number} يحتاج تحديد الشعبة/السداسي/المادة أولاً قبل تحديده للنشر."}
+    target["selected"] = not cur
+    _save_plan(plan_path, plan)
+    _push_plan_hud_card(plan, work_dir=work_dir)
+    return {"ok": True, "num": item_number, "selected": target["selected"]}
 
 
 def _build_local_classify_prompt(
@@ -579,12 +624,16 @@ def edit_plan_item(
         st = str(status).strip().lower()
         if st in {"approve", "approved", "ready"}:
             target["status"] = "ready"
+            target["selected"] = True
         elif st in {"reject", "rejected", "skip"}:
             target["status"] = "rejected"
+            target["selected"] = False
         elif st == "needs_review":
             target["status"] = "needs_review"
+            target["selected"] = False
     elif target.get("status") == "needs_review" and target.get("specialization_id") and target.get("semester_id") and target.get("subject_id"):
         target["status"] = "ready"
+        target["selected"] = True
 
     # Recompute counts
     plan["counts"] = {
@@ -735,6 +784,7 @@ def publish_plan(
                     pass
 
                 item["status"] = "published"
+                item["selected"] = False
                 item["resource_id"] = rid
                 item["drive_file_id"] = drive_res["file_id"]
                 item["external_url"] = view_url

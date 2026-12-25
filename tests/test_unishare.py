@@ -643,10 +643,21 @@ def test_bulk_folder_plan_usb_safe_supabase_dedup_edit_and_direct_publish(tmp_pa
     assert ai_calls == 2
     assert plan_res["counts"] == {"ready": 1, "needs_review": 1, "rejected": 2}
 
-    # Verify ONE consolidated Desktop HUD Card was created!
+    # Verify ONE consolidated interactive Desktop HUD Card was created!
     cards = hud_cards.list_cards(work_dir=tmp_path)
     assert len(cards) == 1 and cards[0]["id"] == bulk_uploader.BULK_CARD_ID
+    assert cards[0]["type"] == "unishare_plan"
+    assert len(cards[0]["plan_items"]) == 4
+    assert cards[0]["plan_items"][0]["selected"] is True
     assert "#1" in cards[0]["content"] and "#2" in cards[0]["content"] and "#3" in cards[0]["content"]
+
+    # Toggle checkbox selection on ready item #1 (unselect then re-select), and block incomplete rejected item #4
+    t_off = bulk_uploader.toggle_plan_item_selection(1, work_dir=tmp_path)
+    assert t_off["ok"] is True and t_off["selected"] is False
+    t_on = bulk_uploader.toggle_plan_item_selection(1, work_dir=tmp_path)
+    assert t_on["ok"] is True and t_on["selected"] is True
+    t_bad = bulk_uploader.toggle_plan_item_selection(4, work_dir=tmp_path)
+    assert t_bad["ok"] is False
 
     # Edit item #2 -> fixes title and promotes from needs_review to ready!
     ed = bulk_uploader.edit_plan_item(

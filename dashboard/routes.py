@@ -2652,6 +2652,44 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     res = _hud.answer_quiz_card(cid, q_act, option_index=opt_idx, work_dir=WORK)
                 elif act == "save_learning":
                     res = _hud.save_card_to_learning(cid, work_dir=WORK)
+                elif act == "unishare_toggle":
+                    from modules.unishare import bulk_uploader as _ubu
+                    try:
+                        inum = int(body.get("num", 0))
+                    except (TypeError, ValueError):
+                        inum = 0
+                    res = _ubu.toggle_plan_item_selection(inum, work_dir=WORK)
+                elif act == "unishare_publish":
+                    import threading as _th
+                    from modules.unishare import bulk_uploader as _ubu
+                    plan_now = _ubu.get_current_plan(work_dir=WORK)
+                    if not plan_now.get("ok"):
+                        res = plan_now
+                    else:
+                        selected_nums = [
+                            int(it["num"])
+                            for it in (plan_now.get("items") or [])
+                            if it.get("status") != "published"
+                            and bool(it.get("selected", it.get("status") == "ready"))
+                        ]
+                        if not selected_nums:
+                            res = {"ok": False, "error": "لا توجد ملفات محدّدة للنشر."}
+                        else:
+                            _ubu._push_plan_hud_card(
+                                plan_now,
+                                publishing=True,
+                                status_note=f"⏳ جاري رفع ونشر {len(selected_nums)} ملفات إلى Google Drive وUniShare...",
+                                work_dir=WORK,
+                            )
+
+                            def _bg_pub(nums: list[int]) -> None:
+                                try:
+                                    _ubu.publish_plan(item_numbers=nums, work_dir=WORK, show_card=True)
+                                except Exception as _pub_exc:
+                                    log_background_event("unishare", "publish_bg_error", ok=False, detail=str(_pub_exc), work_dir=WORK)
+
+                            _th.Thread(target=_bg_pub, args=(selected_nums,), daemon=True, name="UniSharePublish").start()
+                            res = {"ok": True, "started": True, "count": len(selected_nums), "message": f"بدأ نشر {len(selected_nums)} ملفات..."}
                 else:
                     res = {"ok": False, "error": f"Unknown HUD action: {act}"}
                 self._respond(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)

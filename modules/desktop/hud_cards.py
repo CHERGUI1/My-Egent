@@ -28,7 +28,7 @@ MAX_ACTIVE_CARDS = 5
 MAX_ARCHIVED_CARDS = 25
 VALID_CARD_TYPES = {
     "note", "summary", "checklist", "pomodoro", "timer",
-    "stopwatch", "code", "links", "flashcard", "quiz",
+    "stopwatch", "code", "links", "flashcard", "quiz", "unishare_plan",
 }
 _PINNED_TYPES = {"pomodoro", "timer", "stopwatch"}
 
@@ -323,6 +323,8 @@ def push_card(
     items: list[Any] | None = None,
     links: list[Any] | None = None,
     questions: list[Any] | None = None,
+    plan_items: list[dict[str, Any]] | None = None,
+    publishing: bool = False,
     answer: str = "",
     language: str = "",
     duration_minutes: float | None = None,
@@ -367,7 +369,12 @@ def push_card(
         "auto_close_at": (ts + float(auto_close_seconds)) if float(auto_close_seconds or 0) > 0 else 0.0,
     }
 
-    if ctype == "quiz":
+    if ctype == "unishare_plan":
+        if not isinstance(plan_items, list) or not plan_items:
+            return {"ok": False, "error": "unishare_plan card requires non-empty plan_items."}
+        card["plan_items"] = plan_items[:30]
+        card["publishing"] = bool(publishing)
+    elif ctype == "quiz":
         norm_q = _normalize_quiz_questions(questions, fallback_content=clean_content)
         if not norm_q:
             return {"ok": False, "error": "Quiz/MCQ card requires a 'questions' list with question, options (2+), and correct_index."}
