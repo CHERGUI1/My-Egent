@@ -893,10 +893,11 @@ TOOL_DECLARATIONS = [
 
                 "description": (
                     "Manage Sir's UniShare university platform (unishare.page) local automation: "
-                    "'check_pending' runs read-only Magic Bytes & local content validation on pending Supabase uploads; "
-                    "'archive_approved' backs up approved staged files locally, uploads them to Google Drive (drive.file), "
-                    "atomically updates Supabase (external_url + file_path=NULL), and cleans up Supabase staging; "
-                    "'status' checks Supabase/Drive/backup readiness."
+                    "'review_pending' runs smart read-only AI moderation against live Supabase public.subjects (Magic Bytes + smart non-empty PDF page scan + scanned PDF vision) to verify module, category, semester, year, professor, and suggest title/path fixes; "
+                    "'apply_review' applies Sir's EXPLICIT approve/reject decision and optional corrected title/category/specialization_id/semester_id/subject_id (NEVER call apply_review without Sir's explicit confirmation!); "
+                    "'check_pending' runs zero-token Magic Bytes & local excerpt inspection only; "
+                    "'archive_approved' backs up approved staged files locally, uploads them to Google Drive (drive.file), atomically updates Supabase, and cleans up staging; "
+                    "'status' checks readiness."
                 ),
 
                 "parameters": {
@@ -907,8 +908,28 @@ TOOL_DECLARATIONS = [
 
                         "action": {
                             "type": "STRING",
-                            "description": "One of: 'check_pending' | 'archive_approved' | 'status'.",
+                            "description": "One of: 'review_pending' | 'apply_review' | 'check_pending' | 'archive_approved' | 'status'.",
                         },
+
+                        "resource_id": {
+                            "type": "STRING",
+                            "description": "For apply_review: exact Supabase resource UUID.",
+                        },
+
+                        "decision": {
+                            "type": "STRING",
+                            "description": "For apply_review: 'approve' or 'reject'.",
+                        },
+
+                        "title": {"type": "STRING", "description": "For apply_review: optional corrected title."},
+
+                        "category": {"type": "STRING", "description": "For apply_review: optional corrected category (courses|td|exams|youtube)."},
+
+                        "specialization_id": {"type": "STRING", "description": "For apply_review: optional corrected filiere slug from public.filieres."},
+
+                        "semester_id": {"type": "STRING", "description": "For apply_review: optional corrected semester (S1..S6)."},
+
+                        "subject_id": {"type": "STRING", "description": "For apply_review: optional corrected module slug from public.subjects."},
 
                         "min_files": {
                             "type": "INTEGER",
@@ -927,7 +948,7 @@ TOOL_DECLARATIONS = [
 
                         "limit": {
                             "type": "INTEGER",
-                            "description": "Optional max rows to inspect/archive in one run.",
+                            "description": "Optional max rows to inspect/review/archive in one run.",
                         },
 
                     },
@@ -4387,19 +4408,30 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             add_minutes=arguments.get("add_minutes"),
         ),
 
-        "unishare_manager": lambda: (lambda act, mod: (
-            mod.get_unishare_status() if act == "status"
-            else mod.check_pending(limit=int(arguments.get("limit") or 30)) if act in {"check_pending", "check-pending", "pending"}
-            else mod.archive_approved(
+        "unishare_manager": lambda: (lambda act, arch, rev: (
+            arch.get_unishare_status() if act == "status"
+            else arch.check_pending(limit=int(arguments.get("limit") or 30)) if act in {"check_pending", "check-pending", "pending"}
+            else rev.review_pending(limit=int(arguments.get("limit") or 20)) if act in {"review_pending", "review-pending", "review"}
+            else rev.apply_review_decision(
+                str(arguments.get("resource_id") or ""),
+                str(arguments.get("decision") or ""),
+                title=arguments.get("title"),
+                category=arguments.get("category"),
+                specialization_id=arguments.get("specialization_id"),
+                semester_id=arguments.get("semester_id"),
+                subject_id=arguments.get("subject_id"),
+            ) if act in {"apply_review", "apply-review"}
+            else arch.archive_approved(
                 min_files=int(arguments.get("min_files") or 50),
                 force=bool(arguments.get("force", False)),
                 dry_run=bool(arguments.get("dry_run", False)),
                 limit=int(arguments.get("limit") or 200),
             ) if act in {"archive_approved", "archive-approved", "archive"}
-            else {"ok": False, "error": f"Unknown unishare action: {act}. Use 'check_pending', 'archive_approved', or 'status'."}
+            else {"ok": False, "error": f"Unknown unishare action: {act}. Use 'review_pending', 'apply_review', 'check_pending', 'archive_approved', or 'status'."}
         ))(
             str(arguments.get("action") or "status").strip().lower(),
             __import__("modules.unishare.archiver", fromlist=["check_pending", "archive_approved", "get_unishare_status"]),
+            __import__("modules.unishare.reviewer", fromlist=["review_pending", "apply_review_decision"]),
         ),
 
         "send_telegram_file": lambda: __import__(

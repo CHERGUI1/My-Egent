@@ -17,6 +17,7 @@ except Exception:
 
 from modules.unishare.archiver import archive_approved, check_pending, get_unishare_status
 from modules.unishare.client import GoogleDriveArchiveClient, get_unishare_config
+from modules.unishare.reviewer import apply_review_decision, review_pending
 
 
 def _emit(payload: dict[str, Any], as_json: bool) -> None:
@@ -42,6 +43,21 @@ def main(argv: list[str] | None = None) -> int:
     p_chk = sub.add_parser("check-pending", help="Read-only Magic Bytes & snippet inspection of pending uploads.")
     p_chk.add_argument("--limit", type=int, default=30, help="Max pending rows to inspect (default 30).")
     p_chk.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    p_rev = sub.add_parser("review-pending", help="Smart catalog-grounded AI review of pending uploads (read-only).")
+    p_rev.add_argument("--limit", type=int, default=20, help="Max pending rows to review (default 20).")
+    p_rev.add_argument("--no-ai", action="store_true", help="Skip Gemini call and use local signals only.")
+    p_rev.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    p_app = sub.add_parser("apply-review", help="Apply explicit approve/reject decision and optional metadata fixes.")
+    p_app.add_argument("--id", required=True, dest="resource_id", help="Supabase resource UUID.")
+    p_app.add_argument("--decision", required=True, choices=["approve", "reject"], help="Decision to apply.")
+    p_app.add_argument("--title", default=None, help="Optional corrected title.")
+    p_app.add_argument("--category", default=None, help="Optional corrected category (courses|td|exams|youtube).")
+    p_app.add_argument("--filiere", dest="specialization_id", default=None, help="Optional corrected specialization_id slug.")
+    p_app.add_argument("--semester", dest="semester_id", default=None, help="Optional corrected semester_id (S1..S6).")
+    p_app.add_argument("--subject", dest="subject_id", default=None, help="Optional corrected subject_id slug.")
+    p_app.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
 
     p_arc = sub.add_parser("archive-approved", help="Backup + archive approved staged resources to Google Drive.")
     p_arc.add_argument("--min-files", type=int, default=50, help="Minimum approved files required unless --force (default 50).")
@@ -73,6 +89,18 @@ def main(argv: list[str] | None = None) -> int:
             }
         elif args.command == "check-pending":
             res = check_pending(limit=args.limit)
+        elif args.command == "review-pending":
+            res = review_pending(limit=args.limit, use_ai=not bool(args.no_ai))
+        elif args.command == "apply-review":
+            res = apply_review_decision(
+                args.resource_id,
+                args.decision,
+                title=args.title,
+                category=args.category,
+                specialization_id=args.specialization_id,
+                semester_id=args.semester_id,
+                subject_id=args.subject_id,
+            )
         elif args.command == "archive-approved":
             res = archive_approved(
                 min_files=args.min_files,

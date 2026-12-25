@@ -10,7 +10,7 @@ from PIL import Image
 from pypdf import PdfWriter
 
 from modules.core import tool_router
-from modules.unishare import archiver, cli, inspector
+from modules.unishare import archiver, cli, inspector, reviewer
 import tools
 
 
@@ -267,3 +267,158 @@ def test_cli_status_json_and_jarvis_tool_router(capsys: Any) -> None:
     c_old = SupabaseRestClient("https://example.supabase.co", "eyJ.legacy.jwt")
     assert c_old._headers() == {"apikey": "eyJ.legacy.jwt", "Authorization": "Bearer eyJ.legacy.jwt"}
     c_old.close()
+
+
+def test_local_signals_and_scanned_pdf_slicer() -> None:
+    sig = inspector.extract_local_signals(
+        "Université Abdelmalek Essaadi - FST Tanger\nModule: Mécanique des Solides S3\nPr. Benali\nExamen Session Normale 2020/2021",
+        file_name="exam_meca.pdf",
+    )
+    assert sig["detected_year"] == "2020-2021"
+    assert sig["detected_semester"] == "S3"
+    assert sig["detected_professor"] == "Benali"
+    assert sig["category_hint"] == "exams"
+
+    # Build a 6-page blank (scanned) PDF and verify slicer cuts it to 3 pages
+    w = PdfWriter()
+    for _ in range(6):
+        w.add_blank_page(width=200, height=200)
+    buf = io.BytesIO()
+    w.write(buf)
+    sliced = inspector.slice_pdf_pages(buf.getvalue(), max_pages=3)
+    from pypdf import PdfReader
+    assert len(PdfReader(io.BytesIO(sliced)).pages) == 3
+
+
+def test_smart_reviewer_detects_mismatches_handles_scanned_pdf_and_validates_apply(tmp_path: Path) -> None:
+    pptx_meca = _make_minimal_pptx_bytes("Mécanique des Solides — Examen 2020-2021 Pr. Alami S2")
+    scanned_pdf = _make_minimal_pdf_bytes()
+
+    class _ReviewSupabase(_FakeSupabase):
+        def fetch_subjects_catalog(self) -> list[dict[str, Any]]:
+            return [
+                {"id": "analyse-1", "name": "Analyse 1", "cycle_id": "deust", "specialization_id": "mip", "semester_id": "S1"},
+                {"id": "mecanique-du-solide", "name": "Mécanique du Solide", "cycle_id": "deust", "specialization_id": "ge-gm", "semester_id": "S2"},
+            ]
+
+        def update_resource_review(self, resource_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+            self.events.append(("review_patch", resource_id, updates))
+            return {"id": resource_id, **updates}
+
+    sb = _ReviewSupabase(
+        pending=[
+            {
+                "id": "r-mismatch",
+                "title": "cc 2025",
+                "category": "courses",
+                "specialization_id": "mip",
+                "semester_id": "S1",
+                "subject_id": "analyse-1",
+                "file_path": "pending/meca.pptx",
+                "external_url": None,
+                "file_name": "meca.pptx",
+                "status": "pending",
+            },
+            {
+                "id": "r-scanned",
+                "title": "Examen Analyse",
+                "category": "exams",
+                "specialization_id": "mip",
+                "semester_id": "S1",
+                "subject_id": "analyse-1",
+                "file_path": "pending/scan.pdf",
+                "external_url": None,
+                "file_name": "scan.pdf",
+                "status": "pending",
+            },
+            {
+                "id": "r-malware",
+                "title": "Cours",
+                "category": "courses",
+                "specialization_id": "mip",
+                "semester_id": "S1",
+                "subject_id": "analyse-1",
+                "file_path": "pending/evil.pdf",
+                "external_url": None,
+                "file_name": "evil.pdf",
+                "status": "pending",
+            },
+        ],
+        files={
+            "pending/meca.pptx": pptx_meca,
+            "pending/scan.pdf": scanned_pdf,
+            "pending/evil.pdf": b"MZ\x90\x00MALWARE",
+        },
+    )
+
+    ai_calls: list[dict[str, Any]] = []
+
+    def fake_ai(prompt: str, *, attachment_bytes: bytes | None = None, attachment_mime: str = "") -> str:
+        ai_calls.append({"has_attachment": attachment_bytes is not None, "mime": attachment_mime})
+        if attachment_mime == "application/pdf":
+            return json.dumps({
+                "detected_module": "Analyse 1",
+                "suggested_specialization_id": "mip",
+                "suggested_semester_id": "S1",
+                "suggested_subject_id": "analyse-1",
+                "suggested_category": "exams",
+                "detected_year": "2024-2025",
+                "detected_professor": None,
+                "suggested_title": "Examen Analyse 1 (2024-2025)",
+                "recommendation": "approve",
+                "confidence": "high",
+                "reason": "امتحان تحليل 1 واضح ومطابق.",
+            })
+        return json.dumps({
+            "detected_module": "Mécanique du Solide",
+            "suggested_specialization_id": "ge-gm",
+            "suggested_semester_id": "S2",
+            "suggested_subject_id": "mecanique-du-solide",
+            "suggested_category": "exams",
+            "detected_year": "2020-2021",
+            "detected_professor": "Alami",
+            "suggested_title": "Examen Mécanique du Solide (2020-2021)",
+            "recommendation": "fix_and_approve",
+            "confidence": "high",
+            "reason": "مرفوع خطأً في Analyse 1 وهو امتحان Mécanique du Solide لسنة 2020-2021.",
+        })
+
+    res = reviewer.review_pending(supabase=sb, ai_fn=fake_ai, work_dir=tmp_path)
+    assert res["ok"] is True
+    assert res["pending_count"] == 3
+    # Malware file skipped AI completely (only 2 LLM calls for 3 items!)
+    assert len(ai_calls) == 2
+    # Scanned PDF automatically sent native application/pdf attachment!
+    assert ai_calls[1]["has_attachment"] is True and ai_calls[1]["mime"] == "application/pdf"
+
+    r_mis = res["items"][0]["review"]
+    assert r_mis["recommendation"] == "fix_and_approve"
+    assert r_mis["suggested_subject_id"] == "mecanique-du-solide"
+    assert any("wrong_subject" in m for m in r_mis["mismatches"])
+    assert any("wrong_year" in m for m in r_mis["mismatches"])
+    assert any("wrong_category" in m for m in r_mis["mismatches"])
+
+    assert res["items"][2]["review"]["recommendation"] == "reject"
+
+    # apply_review_decision rejects hallucinated slug before touching DB!
+    bad_apply = reviewer.apply_review_decision(
+        "r-mismatch", "approve", subject_id="nonexistent-slug", supabase=sb, work_dir=tmp_path
+    )
+    assert bad_apply["ok"] is False
+    assert not any(ev[0] == "review_patch" for ev in sb.events)
+
+    # apply_review_decision succeeds with validated catalog slugs!
+    ok_apply = reviewer.apply_review_decision(
+        "r-mismatch",
+        "approve",
+        title="Examen Mécanique du Solide (2020-2021)",
+        category="exams",
+        specialization_id="ge-gm",
+        semester_id="S2",
+        subject_id="mecanique-du-solide",
+        supabase=sb,
+        work_dir=tmp_path,
+    )
+    assert ok_apply["ok"] is True
+    assert ok_apply["applied_updates"]["status"] == "approved"
+    assert ok_apply["applied_updates"]["subject_id"] == "mecanique-du-solide"

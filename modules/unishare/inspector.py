@@ -16,6 +16,22 @@ from urllib.parse import urlparse
 
 MAX_INSPECT_BYTES = 80 * 1024 * 1024  # 80 MB safety cap
 SNIPPET_LIMIT = 400
+REVIEW_EXCERPT_LIMIT = 1_500
+MAX_PDF_SCAN_PAGES = 12
+MIN_MEANINGFUL_PAGE_CHARS = 35
+
+_PRIORITY_PAGE_RE = re.compile(
+    r"\b(?:sommaire|table\s+des\s+mati[eè]res|chapitre|module|cours|travaux\s+dirig[eé]s|"
+    r"s[eé]rie\s+d['e]|td\s*n|examen|contr[oô]le|rattrapage|devoir|universit[eé]|fst|facult[eé]|"
+    r"professeur|pr\.|prof\.|ann[eé]e\s+universitaire)\b",
+    re.IGNORECASE,
+)
+_YEAR_RE = re.compile(r"\b(20[1-3]\d\s*[-/]\s*20[1-3]\d|20[1-3]\d)\b")
+_SEMESTER_RE = re.compile(r"\b(S[1-6]|semestre\s*[1-6])\b", re.IGNORECASE)
+_PROF_RE = re.compile(
+    r"(?:Pr\.?|Prof\.?|Professeur|Enseignant|Par[ \t]+Pr\.?)[ \t]+([A-ZÀ-ÿ][A-Za-zÀ-ÿ'\-\.]+(?:[ \t]+[A-ZÀ-ÿ][A-Za-zÀ-ÿ'\-\.]+){0,2})",
+    re.IGNORECASE,
+)
 
 # Dangerous executable/script headers we ALWAYS flag as suspicious
 _DANGEROUS_SIGNATURES: tuple[tuple[bytes, str], ...] = (
@@ -98,6 +114,52 @@ def _clean_snippet(text: str, limit: int = SNIPPET_LIMIT) -> str:
     return cleaned[: limit - 1].rstrip() + "…"
 
 
+def extract_local_signals(text: str, file_name: str = "") -> dict[str, Any]:
+    """Extract deterministic zero-token hints (year, semester S1-S6, professor, category hint)."""
+    combined = f"{file_name}\n{text}"
+    year_match = _YEAR_RE.search(combined)
+    detected_year = re.sub(r"\s+", "", year_match.group(1)).replace("/", "-") if year_match else None
+
+    sem_match = _SEMESTER_RE.search(combined)
+    detected_semester = None
+    if sem_match:
+        digits = re.search(r"[1-6]", sem_match.group(1))
+        if digits:
+            detected_semester = f"S{digits.group(0)}"
+
+    prof_match = _PROF_RE.search(text)
+    detected_professor = prof_match.group(1).strip(" .,:;") if prof_match else None
+
+    low = combined.lower()
+    cat_hint = None
+    if any(k in low for k in ("examen", "contrôle", "controle", "rattrapage", "ds ", "cc ", "cc-", "devoir surveillé", "session normale")):
+        cat_hint = "exams"
+    elif any(k in low for k in ("travaux dirigés", "travaux diriges", "série de td", "serie de td", "td n", "td1", "td2", "td3", "exercice 1")):
+        cat_hint = "td"
+    elif any(k in low for k in ("chapitre", "sommaire", "table des matières", "polycopié", "cours de", "introduction")):
+        cat_hint = "courses"
+
+    return {
+        "detected_year": detected_year,
+        "detected_semester": detected_semester,
+        "detected_professor": detected_professor,
+        "category_hint": cat_hint,
+    }
+
+
+def slice_pdf_pages(data: bytes, *, max_pages: int = 3) -> bytes:
+    """Slice up to the first `max_pages` of a scanned PDF into a lightweight PDF for native Gemini Vision."""
+    from pypdf import PdfReader, PdfWriter
+
+    reader = PdfReader(io.BytesIO(data))
+    writer = PdfWriter()
+    for idx in range(min(len(reader.pages), max(1, max_pages))):
+        writer.add_page(reader.pages[idx])
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
 def _inspect_pdf(data: bytes) -> dict[str, Any]:
     from pypdf import PdfReader
 
@@ -107,25 +169,70 @@ def _inspect_pdf(data: bytes) -> dict[str, Any]:
             try:
                 reader.decrypt("")
             except Exception:
-                return {"pages": 0, "snippet": "", "flags": ["encrypted_pdf"]}
+                return {"pages": 0, "snippet": "", "review_excerpt": "", "sampled_pages": [], "flags": ["encrypted_pdf"]}
         pages = len(reader.pages)
         if pages == 0:
-            return {"pages": 0, "snippet": "", "flags": ["empty_pdf"]}
-        chunks: list[str] = []
-        for idx in range(min(pages, 2)):
+            return {"pages": 0, "snippet": "", "review_excerpt": "", "sampled_pages": [], "flags": ["empty_pdf"]}
+
+        meta_parts: list[str] = []
+        meta = reader.metadata
+        if meta:
+            for key, label in (("/Title", "PDF Title"), ("/Subject", "PDF Subject"), ("/Author", "PDF Author")):
+                val = str(meta.get(key) or "").strip()
+                if val and len(val) <= 140:
+                    meta_parts.append(f"{label}: {val}")
+
+        # Smart Non-Empty Sampling:
+        # Scans up to 12 pages, skips blank/cover-only gaps, stops early once enough
+        # rich text + structural signals (module/TOC/year/category) are gathered.
+        scan_limit = min(pages, MAX_PDF_SCAN_PAGES)
+        collected: list[tuple[int, str, bool]] = []
+        total_chars = 0
+        for idx in range(scan_limit):
             try:
-                txt = reader.pages[idx].extract_text() or ""
-                if txt.strip():
-                    chunks.append(txt.strip())
+                raw_txt = reader.pages[idx].extract_text() or ""
             except Exception:
                 continue
-        snippet = _clean_snippet("\n".join(chunks))
+            clean_txt = re.sub(r"\s+", " ", raw_txt).strip()
+            if len(clean_txt) < MIN_MEANINGFUL_PAGE_CHARS:
+                # Keep page 1 even if short (cover title), skip blank pages 2+
+                if idx == 0 and clean_txt:
+                    collected.append((1, clean_txt, bool(_PRIORITY_PAGE_RE.search(clean_txt))))
+                    total_chars += len(clean_txt)
+                continue
+            is_priority = bool(_PRIORITY_PAGE_RE.search(clean_txt))
+            collected.append((idx + 1, clean_txt, is_priority))
+            total_chars += len(clean_txt)
+
+            # Stop early if page 1-2 already gave rich text + strong signals
+            if len(collected) >= 2 and total_chars >= 700 and any(p[2] for p in collected):
+                break
+            if len(collected) >= 4 or total_chars >= REVIEW_EXCERPT_LIMIT:
+                break
+
+        # Prioritize pages with TOC/module/exam keywords if we collected several
+        sampled_pages = [p[0] for p in collected]
+        ordered = sorted(collected, key=lambda p: (not p[2], p[0]))
+        excerpt_blocks: list[str] = []
+        if meta_parts:
+            excerpt_blocks.append(" | ".join(meta_parts))
+        for pno, ptxt, _ in ordered:
+            excerpt_blocks.append(f"[Page {pno}] {ptxt[:650]}")
+        review_excerpt = _clean_snippet(" \n ".join(excerpt_blocks), limit=REVIEW_EXCERPT_LIMIT)
+        snippet = _clean_snippet(" ".join(p[1] for p in collected[:2]), limit=SNIPPET_LIMIT)
+
         flags: list[str] = []
-        if not snippet:
+        if not collected:
             flags.append("scanned_no_text")
-        return {"pages": pages, "snippet": snippet, "flags": flags}
+        return {
+            "pages": pages,
+            "snippet": snippet,
+            "review_excerpt": review_excerpt,
+            "sampled_pages": sampled_pages,
+            "flags": flags,
+        }
     except Exception as exc:
-        return {"pages": 0, "snippet": "", "flags": [f"corrupt_pdf:{type(exc).__name__}"]}
+        return {"pages": 0, "snippet": "", "review_excerpt": "", "sampled_pages": [], "flags": [f"corrupt_pdf:{type(exc).__name__}"]}
 
 
 def _inspect_docx(data: bytes) -> dict[str, Any]:
@@ -237,11 +344,17 @@ def inspect_file_bytes(data: bytes, file_name: str = "") -> dict[str, Any]:
     else:
         verdict = "ok"
 
+    excerpt_text = str(detail.get("review_excerpt") or detail.get("snippet") or "")
+    signals = extract_local_signals(excerpt_text, file_name=file_name)
+
     out: dict[str, Any] = {
         "magic_ok": bool(magic_ok and not any(f.startswith("corrupt_") for f in flags)),
         "detected_type": detected,
         "pages": detail.get("pages"),
         "snippet": str(detail.get("snippet") or ""),
+        "review_excerpt": excerpt_text,
+        "sampled_pages": detail.get("sampled_pages") or [],
+        "signals": signals,
         "verdict": verdict,
         "flags": flags,
     }

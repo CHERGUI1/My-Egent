@@ -107,6 +107,36 @@ class SupabaseRestClient:
         rows = resp.json()
         return {str(r["id"]): r for r in rows if isinstance(r, dict) and r.get("id")}
 
+    def fetch_subjects_catalog(self) -> list[dict[str, Any]]:
+        """Return all official UniShare modules from `public.subjects`."""
+        resp = self._client.get(
+            f"{self.url}/rest/v1/subjects",
+            params={"select": "id,name,cycle_id,specialization_id,semester_id", "limit": "1000"},
+            headers=self._headers(),
+        )
+        resp.raise_for_status()
+        rows = resp.json()
+        return [r for r in rows if isinstance(r, dict) and r.get("id")]
+
+    def update_resource_review(self, resource_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+        """Apply owner-approved metadata corrections and/or status (`approved` / `rejected`)."""
+        allowed_fields = {"title", "category", "specialization_id", "semester_id", "subject_id", "status"}
+        payload = {k: v for k, v in updates.items() if k in allowed_fields and v not in (None, "")}
+        if not payload:
+            raise ValueError("No valid review fields provided to update.")
+        resp = self._client.patch(
+            f"{self.url}/rest/v1/resources",
+            params={"id": f"eq.{resource_id}"},
+            headers=self._headers({
+                "Content-Type": "application/json",
+                "Prefer": "return=representation",
+            }),
+            json=payload,
+        )
+        resp.raise_for_status()
+        rows = resp.json()
+        return rows[0] if isinstance(rows, list) and rows else {"id": resource_id, **payload}
+
     def fetch_pending_resources(self, *, limit: int = 50) -> list[dict[str, Any]]:
         """Fetch rows with `status = 'pending'` ordered oldest-first."""
         resp = self._client.get(
