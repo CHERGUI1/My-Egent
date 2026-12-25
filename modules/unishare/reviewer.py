@@ -46,7 +46,49 @@ def _norm_tokens(text: str) -> set[str]:
     low = re.sub(r"[ôö]", "o", low)
     low = re.sub(r"[ùûü]", "u", low)
     low = re.sub(r"[ç]", "c", low)
-    return {t for t in re.findall(r"[a-z0-9\u0621-\u064a]{3,}", low)}
+    toks = {t for t in re.findall(r"[a-z0-9\u0621-\u064a]{2,}", low)}
+    # Expand common FST academic abbreviations to help rank official modules
+    expansions = {
+        "msi": {"mecanique", "solides", "solide"},
+        "an1": {"analyse", "1"},
+        "an2": {"analyse", "2"},
+        "an3": {"analyse", "3"},
+        "alg": {"algebre"},
+        "algo": {"algorithmique", "programmation"},
+        "em": {"electromagnetisme"},
+        "proba": {"probabilites", "statistiques"},
+        "stat": {"statistiques", "probabilites"},
+        "thermo": {"thermodynamique"},
+        "elec": {"electricite", "electronique"},
+    }
+    extra: set[str] = set()
+    for abbr, words in expansions.items():
+        if abbr in toks:
+            extra.update(words)
+    return toks | extra
+
+
+def format_catalog_line(subj: dict[str, Any], *, siblings: list[str] | None = None) -> str:
+    """Format one compact catalog row with optional `shared_group` sibling filieres."""
+    base = f"- {subj.get('specialization_id')} | {subj.get('semester_id')} | {subj.get('id')} | {subj.get('name')}"
+    sg = str(subj.get("shared_group") or "").strip()
+    if sg:
+        sibs = [s for s in (siblings or []) if s]
+        if sibs:
+            return f"{base} [shared:{sg} -> {','.join(sibs)}]"
+        return f"{base} [shared:{sg}]"
+    return base
+
+
+def build_shared_group_map(subjects: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """Return `{shared_group: sorted_unique_specialization_ids}` from live `public.subjects`."""
+    groups: dict[str, set[str]] = {}
+    for s in subjects:
+        sg = str(s.get("shared_group") or "").strip()
+        sp = str(s.get("specialization_id") or "").strip()
+        if sg and sp:
+            groups.setdefault(sg, set()).add(sp)
+    return {k: sorted(v) for k, v in groups.items()}
 
 
 def select_relevant_subjects(
@@ -54,25 +96,51 @@ def select_relevant_subjects(
     *,
     submitted_spec: str,
     query_text: str,
-    max_items: int = 85,
+    max_items: int = 95,
 ) -> list[dict[str, Any]]:
-    """Select the student's specialization subjects + top cross-filiere matches to keep prompt compact."""
-    if len(subjects) <= max_items:
-        return subjects
+    """Select relevant modules across large catalogs (240+ rows) while deduplicating shared_groups."""
+    if not subjects:
+        return []
 
     q_toks = _norm_tokens(query_text)
+    sg_map = build_shared_group_map(subjects)
+
     scored: list[tuple[int, dict[str, Any]]] = []
     for subj in subjects:
         score = 0
-        if str(subj.get("specialization_id") or "") == submitted_spec:
-            score += 6
-        s_toks = _norm_tokens(f"{subj.get('id', '')} {subj.get('name', '')} {subj.get('specialization_id', '')}")
+        sp = str(subj.get("specialization_id") or "")
+        sem = str(subj.get("semester_id") or "").lower()
+        if submitted_spec and sp == submitted_spec:
+            score += 18
+        if sp and sp.lower() in q_toks:
+            score += 14
+        if sem and sem in q_toks:
+            score += 5
+        s_toks = _norm_tokens(f"{subj.get('id', '')} {subj.get('name', '')} {subj.get('shared_group', '')}")
         overlap = len(q_toks & s_toks)
-        score += overlap * 5
+        score += overlap * 6
+        if str(subj.get("cycle_id") or "") == "deust":
+            score += 1
         scored.append((score, subj))
 
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [s for _, s in scored[:max_items]]
+    scored.sort(key=lambda x: (x[0], str(x[1].get("specialization_id") or ""), str(x[1].get("id") or "")), reverse=True)
+
+    deduped: list[dict[str, Any]] = []
+    seen_groups: set[str] = set()
+    for _, subj in scored:
+        sg = str(subj.get("shared_group") or "").strip()
+        if sg:
+            if sg in seen_groups:
+                continue
+            seen_groups.add(sg)
+            row_copy = dict(subj)
+            row_copy["_shared_siblings"] = sg_map.get(sg, [])
+            deduped.append(row_copy)
+        else:
+            deduped.append(subj)
+        if len(deduped) >= max_items:
+            break
+    return deduped
 
 
 def _extract_json_object(raw: str) -> dict[str, Any]:
@@ -154,8 +222,7 @@ def _build_review_prompt(
     candidate_subjects: list[dict[str, Any]],
 ) -> str:
     catalog_lines = [
-        f"- {s.get('specialization_id')} | {s.get('semester_id')} | {s.get('id')} | {s.get('name')}"
-        + (f" [shared:{s['shared_group']}]" if s.get("shared_group") else "")
+        format_catalog_line(s, siblings=s.get("_shared_siblings"))
         for s in candidate_subjects
     ]
     catalog_block = "\n".join(catalog_lines) if catalog_lines else "(catalog unavailable)"
@@ -163,13 +230,18 @@ def _build_review_prompt(
     signals = inspection.get("signals") or {}
 
     return (
-        "أنت مراجع أكاديمي دقيق لمنصة UniShare الجامعية (المغرب - FST).\n"
-        "مهمتك: فحص هذا المورد المرفوع واكتشاف أي خطأ في المادة (الموديول)، الشعبة، السداسي (S1-S6)، التصنيف (courses|td|exams|youtube)، السنة المكتوبة فعلياً في الورقة، أو ضعف العنوان.\n"
+        "أنت مراجع أكاديمي دقيق لمنصة UniShare الجامعية (FST طنجة — المغرب).\n"
+        "مهمتك: فحص هذا المورد المرفوع واكتشاف أي خطأ في المادة (الموديول)، الشعبة، السداسي (S1-S6)، التصنيف (courses|td|exams|youtube)، السنة المكتوبة فعلياً في الورقة، أو ضعف/خطأ العنوان.\n"
         "قواعد صارمة:\n"
-        "1. عند اقتراح `suggested_subject_id` أو `suggested_specialization_id` اختر حصراً من قائمة الموديولات الرسمية أدناه (أو null إن لم يطابق أي موديول).\n"
-        "2. إن كان الملف مصوراً أو النص غير كافٍ لتحديد المادة بيقين، اجعل `confidence` = `low` و`recommendation` = `manual_review`.\n"
-        "3. إذا كانت السنة المكتوبة في الملف تخالف السنة التي كتبها الطالب في العنوان (مثلاً كتب 2025 بينما الورقة 2020-2021)، نبّه على ذلك واقترح عنواناً نظيفاً ودقيقاً.\n"
-        "4. أرجع JSON صالحاً فقط (بدون شرح خارج JSON) بهذا الشكل:\n"
+        "1. عند اقتراح `suggested_subject_id` و`suggested_specialization_id` و`suggested_semester_id` اختر حصراً ثلاثية مطابقة تماماً من قائمة الموديولات الرسمية أدناه (أو null إن لم يطابق أي موديول).\n"
+        "2. قاعدة المشاركة (`shared_group`): إذا حمل الموديول `[shared:...]` فالموقع يشاركه تلقائياً بين كل الشعب المذكورة بعد `->`؛ لذا إن كانت الشعبة المرسلة ضمن نفس مجموعة `shared_group` فلا تعتبره خطأ شعبة.\n"
+        "3. قواعد التسمية النظيفة لـ `suggested_title`:\n"
+        "   - الصيغة الأكاديمية الموحّدة: `<النوع> [الرقم] - <اسم الموديول الرسمي> [— الفصل/المحور] [(السنة إن وُجدت فعلياً في الورقة)]`.\n"
+        "   - ممنوع منعاً باتاً وضع أسماء الطلبة أو أصحاب الملخصات/التصحيحات أو الرموز العشوائية أو امتداد الملف (`.pdf`) أو سنة مختلَقة غير مكتوبة في الملف.\n"
+        "   - لا تضع اسماً في `detected_professor` إلا إذا كان مسبوقاً صراحةً بـ `Pr.` أو `Prof.` أو `Enseignant` في ترويسة رسمية.\n"
+        "4. إن كان الملف مصوراً أو النص غير كافٍ لتحديد المادة بيقين، اجعل `confidence` = `low` و`recommendation` = `manual_review`.\n"
+        "5. إذا كانت السنة المكتوبة في الملف تخالف السنة التي كتبها الطالب في العنوان، نبّه على ذلك واقترح عنواناً نظيفاً ودقيقاً.\n"
+        "6. أرجع JSON صالحاً فقط (بدون شرح خارج JSON) بهذا الشكل:\n"
         '{\n'
         '  "detected_module": "اسم المادة كما يظهر في الملف أو null",\n'
         '  "suggested_specialization_id": "slug من القائمة أو null",\n'
@@ -204,6 +276,7 @@ def _validate_and_diff_review(
     ai_raw: dict[str, Any],
     *,
     subjects_by_key: dict[tuple[str, str], dict[str, Any]],
+    subjects_by_triple: dict[tuple[str, str, str], dict[str, Any]] | None = None,
     subjects_by_id: dict[str, list[dict[str, Any]]],
     valid_specs: set[str],
     local_signals: dict[str, Any],
@@ -213,6 +286,7 @@ def _validate_and_diff_review(
     sub_subj = str(row.get("subject_id") or "")
     sub_cat = str(row.get("category") or "")
     sub_title = str(row.get("title") or "").strip()
+    triples = subjects_by_triple or {}
 
     sug_spec = str(ai_raw.get("suggested_specialization_id") or "").strip() or None
     if sug_spec and valid_specs and sug_spec not in valid_specs:
@@ -224,16 +298,20 @@ def _validate_and_diff_review(
 
     sug_subj = str(ai_raw.get("suggested_subject_id") or "").strip() or None
     if sug_subj and subjects_by_id:
-        # Verify the subject slug actually exists in Supabase public.subjects!
-        if sug_spec and (sug_spec, sug_subj) in subjects_by_key:
+        if sug_spec and sug_sem and (sug_spec, sug_sem, sug_subj) in triples:
+            pass
+        elif sug_spec and (sug_spec, sug_subj) in subjects_by_key:
             matched_row = subjects_by_key[(sug_spec, sug_subj)]
-            if not sug_sem and matched_row.get("semester_id") in VALID_SEMESTERS:
+            if matched_row.get("semester_id") in VALID_SEMESTERS:
                 sug_sem = str(matched_row["semester_id"])
         elif sug_subj in subjects_by_id:
             matches = subjects_by_id[sug_subj]
-            best = next((m for m in matches if m.get("specialization_id") == (sug_spec or sub_spec)), matches[0])
+            best = next(
+                (m for m in matches if m.get("specialization_id") == (sug_spec or sub_spec) and (not sug_sem or m.get("semester_id") == sug_sem)),
+                next((m for m in matches if m.get("specialization_id") == (sug_spec or sub_spec)), matches[0]),
+            )
             sug_spec = str(best.get("specialization_id") or sug_spec or sub_spec)
-            if not sug_sem and best.get("semester_id") in VALID_SEMESTERS:
+            if best.get("semester_id") in VALID_SEMESTERS:
                 sug_sem = str(best["semester_id"])
         else:
             sug_subj = None
@@ -247,17 +325,21 @@ def _validate_and_diff_review(
     det_module = str(ai_raw.get("detected_module") or "").strip() or None
     sug_title = " ".join(str(ai_raw.get("suggested_title") or "").split())[:140] or sub_title
 
-    # Tronc Commun shared_group awareness (UniShare v1.9.0):
-    # If submitted (spec, subj) and suggested (spec, subj) share the same `shared_group`,
+    # Tronc Commun shared_group awareness (UniShare v1.9.0+):
+    # If submitted (spec, sem, subj) and suggested (spec, sem, subj) share the same `shared_group`,
     # the upload already appears in both filieres automatically -> NOT a mismatch!
-    sub_row = subjects_by_key.get((sub_spec, sub_subj)) or {}
-    sug_row = subjects_by_key.get((sug_spec or sub_spec, sug_subj or sub_subj)) or {}
+    sub_row = triples.get((sub_spec, sub_sem, sub_subj)) or subjects_by_key.get((sub_spec, sub_subj)) or {}
+    eff_spec = sug_spec or sub_spec
+    eff_sem = sug_sem or sub_sem
+    eff_subj = sug_subj or sub_subj
+    sug_row = triples.get((eff_spec, eff_sem, eff_subj)) or subjects_by_key.get((eff_spec, eff_subj)) or {}
     same_shared_group = bool(
         sub_row.get("shared_group")
         and sub_row.get("shared_group") == sug_row.get("shared_group")
     )
     if same_shared_group:
         sug_spec = sub_spec
+        sug_sem = sub_sem
         sug_subj = sub_subj
 
     mismatches: list[str] = []
@@ -325,23 +407,32 @@ def review_pending(
 
     try:
         filieres = sb.fetch_filieres_map()
+        remote_ok = False
         try:
-            remote_hashes = sb.fetch_active_file_hashes() if hasattr(sb, "fetch_active_file_hashes") else {}
+            if hasattr(sb, "fetch_active_file_hashes"):
+                remote_hashes = sb.fetch_active_file_hashes()
+                remote_ok = True
+            else:
+                remote_hashes = {}
         except Exception:
             remote_hashes = {}
-        hash_index = merge_remote_hashes(hash_index, remote_hashes)
+        hash_index = merge_remote_hashes(hash_index, remote_hashes, remote_authoritative=remote_ok)
         try:
             subjects = sb.fetch_subjects_catalog()
         except Exception:
             subjects = []
         valid_specs = set(filieres.keys()) | {str(s.get("specialization_id") or "") for s in subjects if s.get("specialization_id")}
         subjects_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        subjects_by_triple: dict[tuple[str, str, str], dict[str, Any]] = {}
         subjects_by_id: dict[str, list[dict[str, Any]]] = {}
         for s in subjects:
             sp = str(s.get("specialization_id") or "")
+            sm = str(s.get("semester_id") or "").upper()
             sid = str(s.get("id") or "")
             if sp and sid:
                 subjects_by_key[(sp, sid)] = s
+                if sm:
+                    subjects_by_triple[(sp, sm, sid)] = s
             if sid:
                 subjects_by_id.setdefault(sid, []).append(s)
 
@@ -471,6 +562,7 @@ def review_pending(
                         row,
                         parsed,
                         subjects_by_key=subjects_by_key,
+                        subjects_by_triple=subjects_by_triple,
                         subjects_by_id=subjects_by_id,
                         valid_specs=valid_specs,
                         local_signals=insp.get("signals") or {},
@@ -502,6 +594,7 @@ def review_pending(
                     row,
                     {},
                     subjects_by_key=subjects_by_key,
+                    subjects_by_triple=subjects_by_triple,
                     subjects_by_id=subjects_by_id,
                     valid_specs=valid_specs,
                     local_signals=insp.get("signals") or {},

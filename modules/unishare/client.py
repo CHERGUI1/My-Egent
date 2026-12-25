@@ -48,7 +48,7 @@ def get_unishare_config(work_dir: Path | None = None) -> dict[str, Any]:
     bulk_plan_path = str(udir / "bulk_plan.json")
     default_backup = str((Path.home() / "Documents" / "UniShare_Backup").resolve())
     backup_dir = os.getenv("UNISHARE_BACKUP_DIR", "").strip() or default_backup
-    author_name = os.getenv("UNISHARE_AUTHOR_NAME", "UniShare Admin").strip() or "UniShare Admin"
+    author_name = os.getenv("UNISHARE_AUTHOR_NAME", "UniShare").strip() or "UniShare"
     return {
         "supabase_url": supabase_url,
         "service_key": service_key,
@@ -173,7 +173,7 @@ class SupabaseRestClient:
         file_name: str,
         file_size: int,
         file_hash: str,
-        author_name: str = "UniShare Admin",
+        author_name: str = "UniShare",
     ) -> dict[str, Any]:
         """Insert a directly-approved Drive-backed resource row into `public.resources` (respects XOR + file_hash)."""
         import datetime as dt
@@ -207,10 +207,14 @@ class SupabaseRestClient:
 
     def update_resource_review(self, resource_id: str, updates: dict[str, Any]) -> dict[str, Any]:
         """Apply owner-approved metadata corrections and/or status (`approved` / `rejected`)."""
+        import datetime as dt
+
         allowed_fields = {"title", "category", "specialization_id", "semester_id", "subject_id", "status"}
         payload = {k: v for k, v in updates.items() if k in allowed_fields and v not in (None, "")}
         if not payload:
             raise ValueError("No valid review fields provided to update.")
+        if payload.get("status") in {"approved", "rejected"}:
+            payload["reviewed_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
         resp = self._client.patch(
             f"{self.url}/rest/v1/resources",
             params={"id": f"eq.{resource_id}"},

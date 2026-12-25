@@ -1436,9 +1436,11 @@ class _FloatingCardWindow:
 
                 path_parts = [p for p in (spec, sem, subj, cat_labels.get(cat, cat)) if p]
                 path_str = " · ".join(path_parts) if path_parts else "unclassified"
+                if it.get("shared_group"):
+                    path_str = f"{path_str} 🔗"
                 p_lbl = tk.Label(
                     meta_row,
-                    text=path_str[:46],
+                    text=path_str[:48],
                     font=("Cascadia Mono", 8),
                     fg=ACCENT_CYAN if has_meta else TEXT_MUTED,
                     bg=row_bg,

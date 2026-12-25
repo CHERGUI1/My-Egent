@@ -16,7 +16,7 @@ except Exception:
     pass
 
 from modules.unishare.archiver import archive_approved, check_pending, get_unishare_status
-from modules.unishare.bulk_uploader import edit_plan_item, get_current_plan, plan_folder, publish_plan
+from modules.unishare.bulk_uploader import edit_plan_item, get_current_plan, list_catalog, plan_folder, publish_plan
 from modules.unishare.client import GoogleDriveArchiveClient, get_unishare_config
 from modules.unishare.reviewer import apply_review_decision, review_pending
 
@@ -37,6 +37,13 @@ def main(argv: list[str] | None = None) -> int:
 
     p_status = sub.add_parser("status", help="Check UniShare config, Drive OAuth, and backup readiness.")
     p_status.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    p_cat = sub.add_parser("list-catalog", help="List live UniShare filieres & subjects (with shared_group) from Supabase.")
+    p_cat.add_argument("--cycle", dest="cycle_id", default=None, help="Filter by cycle (deust|licence|master).")
+    p_cat.add_argument("--filiere", dest="specialization_id", default=None, help="Filter by specialization_id slug.")
+    p_cat.add_argument("--semester", dest="semester_id", default=None, help="Filter by semester (S1..S6).")
+    p_cat.add_argument("--query", default=None, help="Search substring across module IDs/names.")
+    p_cat.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
 
     p_auth = sub.add_parser("auth-drive", help="Run one-time Google Drive OAuth login and create UniShare_Archive root.")
     p_auth.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
@@ -62,6 +69,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_plan = sub.add_parser("plan-folder", help="Scan & classify a local folder of files into a numbered upload plan (read-only).")
     p_plan.add_argument("folder", help="Path to local folder containing PDFs/Office/images.")
+    p_plan.add_argument("--filiere", dest="preferred_filiere", default=None, help="Optional preferred filiere slug for shared_group modules.")
     p_plan.add_argument("--limit", type=int, default=60, help="Max files to inspect (default 60).")
     p_plan.add_argument("--no-ai", action="store_true", help="Skip Gemini classification and use local signals only.")
     p_plan.add_argument("--no-card", action="store_true", help="Do not display the Desktop HUD summary card.")
@@ -100,6 +108,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "status":
             res = get_unishare_status()
+        elif args.command == "list-catalog":
+            res = list_catalog(
+                cycle_id=args.cycle_id,
+                specialization_id=args.specialization_id,
+                semester_id=args.semester_id,
+                query=args.query,
+            )
         elif args.command == "auth-drive":
             cfg = get_unishare_config()
             drv = GoogleDriveArchiveClient(
@@ -132,6 +147,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "plan-folder":
             res = plan_folder(
                 args.folder,
+                preferred_filiere=args.preferred_filiere,
                 max_files=args.limit,
                 use_ai=not bool(args.no_ai),
                 show_card=not bool(args.no_card),

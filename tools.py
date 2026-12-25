@@ -892,10 +892,14 @@ TOOL_DECLARATIONS = [
                 "name": "unishare_manager",
 
                 "description": (
-                    "Manage Sir's UniShare university platform (unishare.page) local automation: "
-                    "'plan_folder' scans a local folder (Magic Bytes + Supabase/local SHA-256 & text_hash dedup + catalog classification), saves a numbered plan (#1..#N), and displays ONE summary card on desktop (read-only); "
+                    "Manage Sir's UniShare university platform (unishare.page — FST Tangier v1.9.1) local automation. "
+                    "IMPORTANT: Never guess or hardcode old filiere/subject slugs (like mip/ge-gm/mipc) — always inspect live slugs via 'list_catalog' first when editing or unsure. "
+                    "Modules with `shared_group` auto-appear in all sibling filieres on UniShare — upload ONCE under one primary filiere, never duplicate. "
+                    "Keep titles clean and academic (never include student/note-taker names or raw filenames). Actions: "
+                    "'list_catalog' reads live public.filieres & public.subjects (filter by cycle_id, specialization_id, semester_id, query); "
+                    "'plan_folder' scans a local folder (Magic Bytes + live Supabase SHA-256 & text_hash dedup + catalog classification), saves a numbered plan (#1..#N), and displays ONE interactive card on desktop (read-only); "
                     "'show_plan' reads the saved bulk upload plan; "
-                    "'edit_plan_item' edits item #N (title, subject_id, specialization_id, semester_id, category, status) and updates the desktop card; "
+                    "'edit_plan_item' edits item #N (title, subject_id, specialization_id, semester_id, category, status) validating exact (specialization_id, semester_id, subject_id) triple and updates the desktop card; "
                     "'publish_plan' publishes approved plan items directly to Local Backup + Google Drive + Supabase (ONLY on Sir's explicit confirmation!); "
                     "'review_pending' runs smart read-only AI moderation on pending Supabase uploads; "
                     "'apply_review' applies Sir's explicit approve/reject decision on a pending Supabase resource; "
@@ -912,7 +916,22 @@ TOOL_DECLARATIONS = [
 
                         "action": {
                             "type": "STRING",
-                            "description": "One of: 'plan_folder' | 'show_plan' | 'edit_plan_item' | 'publish_plan' | 'review_pending' | 'apply_review' | 'check_pending' | 'archive_approved' | 'status'.",
+                            "description": "One of: 'list_catalog' | 'plan_folder' | 'show_plan' | 'edit_plan_item' | 'publish_plan' | 'review_pending' | 'apply_review' | 'check_pending' | 'archive_approved' | 'status'.",
+                        },
+
+                        "cycle_id": {
+                            "type": "STRING",
+                            "description": "For list_catalog: optional cycle filter ('deust' | 'licence' | 'master').",
+                        },
+
+                        "query": {
+                            "type": "STRING",
+                            "description": "For list_catalog: optional search keyword across module IDs/names (e.g. 'solides', 'analyse', 'algo').",
+                        },
+
+                        "author_name": {
+                            "type": "STRING",
+                            "description": "For publish_plan: optional author_name override (defaults to 'UniShare').",
                         },
 
                         "folder_path": {
@@ -4446,7 +4465,17 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
 
         "unishare_manager": lambda: (lambda act, arch, rev, bulk: (
             arch.get_unishare_status() if act == "status"
-            else bulk.plan_folder(str(arguments.get("folder_path") or ""), max_files=int(arguments.get("limit") or 60)) if act in {"plan_folder", "plan-folder", "scan_folder"}
+            else bulk.list_catalog(
+                cycle_id=arguments.get("cycle_id"),
+                specialization_id=arguments.get("specialization_id"),
+                semester_id=arguments.get("semester_id"),
+                query=arguments.get("query"),
+            ) if act in {"list_catalog", "list-catalog", "catalog"}
+            else bulk.plan_folder(
+                str(arguments.get("folder_path") or ""),
+                preferred_filiere=arguments.get("specialization_id"),
+                max_files=int(arguments.get("limit") or 60),
+            ) if act in {"plan_folder", "plan-folder", "scan_folder"}
             else bulk.get_current_plan() if act in {"show_plan", "show-plan", "get_plan"}
             else bulk.edit_plan_item(
                 int(arguments.get("item_number") or 0),
@@ -4461,6 +4490,7 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
                 mode=str(arguments.get("mode") or "ready"),
                 item_numbers=[int(x) for x in arguments.get("item_numbers", [])] if isinstance(arguments.get("item_numbers"), list) else None,
                 exclude_numbers=[int(x) for x in arguments.get("exclude_numbers", [])] if isinstance(arguments.get("exclude_numbers"), list) else None,
+                author_name=arguments.get("author_name"),
                 dry_run=bool(arguments.get("dry_run", False)),
             ) if act in {"publish_plan", "publish-plan", "publish"}
             else arch.check_pending(limit=int(arguments.get("limit") or 30)) if act in {"check_pending", "check-pending", "pending"}
@@ -4485,7 +4515,7 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             str(arguments.get("action") or "status").strip().lower(),
             __import__("modules.unishare.archiver", fromlist=["check_pending", "archive_approved", "get_unishare_status"]),
             __import__("modules.unishare.reviewer", fromlist=["review_pending", "apply_review_decision"]),
-            __import__("modules.unishare.bulk_uploader", fromlist=["plan_folder", "get_current_plan", "edit_plan_item", "publish_plan"]),
+            __import__("modules.unishare.bulk_uploader", fromlist=["list_catalog", "plan_folder", "get_current_plan", "edit_plan_item", "publish_plan"]),
         ),
 
         "send_telegram_file": lambda: __import__(

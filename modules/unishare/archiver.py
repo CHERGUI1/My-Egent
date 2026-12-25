@@ -128,11 +128,16 @@ def check_pending(
     sb = supabase or SupabaseRestClient(cfg["supabase_url"], cfg["service_key"], bucket=cfg["bucket"])
     try:
         filieres = sb.fetch_filieres_map()
+        remote_ok = False
         try:
-            remote_hashes = sb.fetch_active_file_hashes() if hasattr(sb, "fetch_active_file_hashes") else {}
+            if hasattr(sb, "fetch_active_file_hashes"):
+                remote_hashes = sb.fetch_active_file_hashes()
+                remote_ok = True
+            else:
+                remote_hashes = {}
         except Exception:
             remote_hashes = {}
-        hash_index = merge_remote_hashes(hash_index, remote_hashes)
+        hash_index = merge_remote_hashes(hash_index, remote_hashes, remote_authoritative=remote_ok)
         rows = sb.fetch_pending_resources(limit=limit)
         items: list[dict[str, Any]] = []
         counts = {"ok": 0, "warn": 0, "suspicious": 0}

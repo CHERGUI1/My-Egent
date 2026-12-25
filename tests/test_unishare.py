@@ -754,3 +754,53 @@ def test_publish_plan_lock_prevents_concurrent_race_and_reconciles_existing(tmp_
     assert reloaded["items"][0]["status"] == "published"
     assert reloaded["items"][0]["resource_id"] == "existing-77"
     assert threading.active_count() >= 1
+
+
+def test_v191_catalog_shared_group_dedup_msi_ranking_and_remote_authoritative_reset(tmp_path: Path) -> None:
+    subjects = [
+        {"cycle_id": "deust", "specialization_id": "ginfo", "semester_id": "S3", "id": "analyse-3", "name": "Analyse 3", "shared_group": "s3-analyse-3"},
+        {"cycle_id": "deust", "specialization_id": "gmsi", "semester_id": "S3", "id": "analyse-3", "name": "Analyse 3", "shared_group": "s3-analyse-3"},
+        {"cycle_id": "deust", "specialization_id": "gphys", "semester_id": "S3", "id": "analyse-3", "name": "Analyse 3", "shared_group": "s3-analyse-3"},
+        {"cycle_id": "deust", "specialization_id": "gmsi", "semester_id": "S3", "id": "mecanique-solides", "name": "Mécanique des Solides", "shared_group": "s3-mecanique-solides"},
+        {"cycle_id": "deust", "specialization_id": "gphys", "semester_id": "S3", "id": "mecanique-solides", "name": "Mécanique des Solides", "shared_group": "s3-mecanique-solides"},
+        {"cycle_id": "deust", "specialization_id": "gmsi", "semester_id": "S1", "id": "langues-etrangeres", "name": "Langues Étrangères", "shared_group": "s1-langues-etrangeres"},
+        {"cycle_id": "deust", "specialization_id": "gmsi", "semester_id": "S3", "id": "langues-etrangeres", "name": "Langues Étrangères (Anglais)", "shared_group": "s3-langues-etrangeres"},
+    ]
+
+    class _V191SB(_FakeSupabase):
+        def fetch_filieres_map(self) -> dict[str, dict[str, Any]]:
+            return {
+                "ginfo": {"id": "ginfo", "cycle_id": "deust", "name": "Génie Informatique"},
+                "gmsi": {"id": "gmsi", "cycle_id": "deust", "name": "Génie Mécanique & Systèmes Industriels"},
+                "gphys": {"id": "gphys", "cycle_id": "deust", "name": "Génie Physique"},
+            }
+
+        def fetch_subjects_catalog(self) -> list[dict[str, Any]]:
+            return subjects
+
+    sb = _V191SB()
+
+    # 1. list_catalog returns dynamic filieres + shared_with siblings
+    cat = bulk_uploader.list_catalog(specialization_id="gmsi", query="solides", supabase=sb, work_dir=tmp_path)
+    assert cat["ok"] is True
+    assert cat["total_filieres"] == 3 and cat["total_subjects"] == 7
+    assert len(cat["subjects"]) == 1
+    assert cat["subjects"][0]["id"] == "mecanique-solides"
+    assert cat["subjects"][0]["shared_with"] == ["gmsi", "gphys"]
+
+    # 2. select_relevant_subjects collapses repeated shared_groups and ranks MSI -> mecanique-solides #1!
+    cands = reviewer.select_relevant_subjects(subjects, submitted_spec="gmsi", query_text="TD 4 MSI S3")
+    an3_rows = [c for c in cands if c["id"] == "analyse-3"]
+    assert len(an3_rows) == 1 and an3_rows[0]["specialization_id"] == "gmsi"
+    assert an3_rows[0]["_shared_siblings"] == ["ginfo", "gmsi", "gphys"]
+    assert cands[0]["id"] == "mecanique-solides"
+
+    # 3. remote_authoritative=True ignores stale local hash_index entries after Supabase resources reset!
+    stale_local = {
+        "files": {},
+        "by_file_hash": {"abc123": {"source": "archive_backup", "resource_id": "deleted-old-1"}},
+        "by_text_hash": {"txt999": {"source": "archive_backup", "resource_id": "deleted-old-1"}},
+    }
+    clean_lookup = dedup.merge_remote_hashes(stale_local, {}, remote_authoritative=True)
+    assert clean_lookup["by_file_hash"] == {}
+    assert clean_lookup["by_text_hash"] == {}

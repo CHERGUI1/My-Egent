@@ -140,11 +140,51 @@ def record_archived_hashes(
     return {"file_hash": fh, "text_hash": th}
 
 
-def merge_remote_hashes(index: dict[str, Any], remote_hashes: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Merge live Supabase `file_hash` records into a lookup copy (works even if local backups moved to USB)."""
+def merge_remote_hashes(
+    index: dict[str, Any],
+    remote_hashes: dict[str, dict[str, Any]],
+    *,
+    remote_authoritative: bool = False,
+) -> dict[str, Any]:
+    """Build lookup index combining live Supabase `file_hash` records and local `text_hash` index.
+
+    When `remote_authoritative=True` (Supabase query succeeded):
+    - Exact `file_hash` truth is strictly `remote_hashes` from live `public.resources`
+      (so deleting/resetting test rows in Supabase immediately allows clean re-uploads,
+      while keeping USB-safe protection forever because `file_hash` lives in Supabase!).
+    - `by_text_hash` retains entries whose backing file still exists in `remote_hashes`
+      (catching re-compressed PDFs without stale ghost blocks).
+    """
+    norm_remote = {str(fh).strip().lower(): meta for fh, meta in (remote_hashes or {}).items() if fh}
+    if remote_authoritative:
+        active_rids = {
+            str(m.get("resource_id") or "")
+            for m in norm_remote.values()
+            if isinstance(m, dict) and m.get("resource_id")
+        }
+        # Map local file_hash -> text_hash so we only keep text_hashes for still-live resources
+        live_text_hashes: dict[str, Any] = {}
+        local_files = index.get("files") or {}
+        live_th_from_files = {
+            str(entry.get("text_hash") or "")
+            for entry in local_files.values()
+            if isinstance(entry, dict)
+            and str(entry.get("file_hash") or "").strip().lower() in norm_remote
+            and entry.get("text_hash")
+        }
+        for th, meta in (index.get("by_text_hash") or {}).items():
+            rid = str(meta.get("resource_id") or "") if isinstance(meta, dict) else ""
+            if (rid and rid in active_rids) or (th in live_th_from_files):
+                live_text_hashes[th] = meta
+        return {
+            "files": local_files,
+            "by_file_hash": norm_remote,
+            "by_text_hash": live_text_hashes,
+        }
+
     merged_fh = dict(index.get("by_file_hash") or {})
-    for fh, meta in (remote_hashes or {}).items():
-        merged_fh.setdefault(str(fh).lower(), meta)
+    for fh, meta in norm_remote.items():
+        merged_fh.setdefault(fh, meta)
     return {
         "files": index.get("files") or {},
         "by_file_hash": merged_fh,
