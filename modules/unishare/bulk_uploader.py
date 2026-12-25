@@ -58,12 +58,54 @@ BULK_CARD_ID = "unishare_bulk_plan"
 
 
 def _resolve_folder_path(raw_path: str) -> Path:
-    p = Path(str(raw_path or "").strip().strip('"')).expanduser()
+    """Resolve local folder paths robustly across Windows OneDrive Desktop/Documents redirection."""
+    from modules.desktop.paths import get_desktop_path
+
+    raw = str(raw_path or "").strip().strip('"').strip("'")
+    if not raw:
+        return Path("")
+
+    p = Path(os.path.expandvars(raw)).expanduser()
     if p.is_dir():
         return p.resolve()
-    # Friendly fallback: check Desktop/<name> and Documents/<name>
-    for base in (Path.home() / "Desktop", Path.home() / "Documents"):
-        cand = base / str(raw_path or "").strip().strip('"')
+
+    real_desktop = get_desktop_path()
+    home = Path.home()
+    norm_slash = raw.replace("\\", "/").lstrip("/")
+
+    # Handle prefixed shorthands like "Desktop/FST", "سطح المكتب/FST", "Documents/..."
+    candidates: list[Path] = []
+    lower_norm = norm_slash.lower()
+    for prefix, bases in (
+        ("desktop/", (real_desktop, home / "Desktop")),
+        ("سطح المكتب/", (real_desktop, home / "Desktop")),
+        ("bureau/", (real_desktop, home / "Desktop")),
+        ("documents/", (home / "OneDrive" / "Documents", home / "Documents")),
+        ("downloads/", (home / "Downloads",)),
+    ):
+        if lower_norm.startswith(prefix):
+            sub = norm_slash[len(prefix):].strip("/")
+            for b in bases:
+                candidates.append(b / sub if sub else b)
+
+    # If user/model passed `C:\Users\<me>\Desktop\FST` while real Desktop is OneDrive\Desktop
+    try:
+        rel_home_desk = p.resolve().relative_to((home / "Desktop").resolve())
+        candidates.append(real_desktop / rel_home_desk)
+    except Exception:
+        pass
+
+    # Bare folder name like "FST" -> check real Desktop first, then standard user folders
+    candidates.extend([
+        real_desktop / norm_slash,
+        home / norm_slash,
+        home / "Desktop" / norm_slash,
+        home / "OneDrive" / "Documents" / norm_slash,
+        home / "Documents" / norm_slash,
+        home / "Downloads" / norm_slash,
+    ])
+
+    for cand in candidates:
         if cand.is_dir():
             return cand.resolve()
     return p

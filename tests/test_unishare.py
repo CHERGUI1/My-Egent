@@ -674,3 +674,16 @@ def test_bulk_folder_plan_usb_safe_supabase_dedup_edit_and_direct_publish(tmp_pa
     assert sb.inserted[0]["file_hash"] == dedup.compute_file_hash(good_pptx)
     assert sb.inserted[1]["title"] == "TD1 Analyse 1 - FST"
     assert (empty_backup / "deust" / "mip" / "S1" / "analyse-1" / "courses" / "01_cours_an1.pptx").is_file()
+
+
+def test_resolve_folder_path_handles_onedrive_desktop_and_prefixes(tmp_path: Path, monkeypatch: Any) -> None:
+    fake_onedrive_desk = tmp_path / "OneDrive" / "Desktop"
+    fst_dir = fake_onedrive_desk / "fst"
+    fst_dir.mkdir(parents=True)
+
+    import modules.desktop.paths as dpaths
+    monkeypatch.setattr(dpaths, "get_desktop_path", lambda: fake_onedrive_desk)
+
+    assert bulk_uploader._resolve_folder_path("Desktop/FST") == fst_dir.resolve()
+    assert bulk_uploader._resolve_folder_path("FST") == fst_dir.resolve()
+    assert bulk_uploader._resolve_folder_path("سطح المكتب/fst") == fst_dir.resolve()
