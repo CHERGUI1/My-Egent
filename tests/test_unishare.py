@@ -10,7 +10,7 @@ from PIL import Image
 from pypdf import PdfWriter
 
 from modules.core import tool_router
-from modules.unishare import archiver, cli, inspector, reviewer
+from modules.unishare import archiver, bulk_uploader, cli, dedup, inspector, reviewer
 import tools
 
 
@@ -562,3 +562,115 @@ def test_shared_group_tronc_commun_does_not_flag_false_filiere_mismatch(tmp_path
     assert r0["mismatches"] == []
     assert r0["recommendation"] == "approve"
     assert r0["suggested_specialization_id"] == "ge-gm"
+
+
+def test_bulk_folder_plan_usb_safe_supabase_dedup_edit_and_direct_publish(tmp_path: Path) -> None:
+    from modules.desktop import hud_cards
+
+    inbox = tmp_path / "UniShare_Inbox"
+    inbox.mkdir()
+    good_pptx = _make_minimal_pptx_bytes("Cours Analyse 1 Chapitre 1 Topologie FST 2025")
+    ambig_pptx = _make_minimal_pptx_bytes("TD exercices rapides sans details")
+    already_in_db_pptx = _make_minimal_pptx_bytes("Ancien fichier deja publie et deplace sur USB")
+
+    (inbox / "01_cours_an1.pptx").write_bytes(good_pptx)
+    (inbox / "02_td_ambig.pptx").write_bytes(ambig_pptx)
+    (inbox / "03_already_published_usb.pptx").write_bytes(already_in_db_pptx)
+    (inbox / "04_corrupt.pdf").write_bytes(b"MZ\x90\x00MALWARE")
+
+    already_hash = dedup.compute_file_hash(already_in_db_pptx)
+
+    class _BulkSB(_FakeSupabase):
+        def __init__(self) -> None:
+            super().__init__()
+            self.inserted: list[dict[str, Any]] = []
+
+        def fetch_subjects_catalog(self) -> list[dict[str, Any]]:
+            return [
+                {"id": "analyse-1", "name": "Analyse 1", "cycle_id": "deust", "specialization_id": "mip", "semester_id": "S1", "shared_group": "deust-analyse-1"},
+            ]
+
+        def fetch_active_file_hashes(self) -> dict[str, dict[str, Any]]:
+            # File #3 exists in Supabase even though local UniShare_Backup is 100% EMPTY (moved to USB!)
+            return {already_hash: {"source": "supabase_db", "resource_id": "old-99", "title": "Old Published", "file_name": "old.pptx"}}
+
+        def insert_approved_resource(self, **kwargs: Any) -> dict[str, Any]:
+            rec = {"id": f"new-{len(self.inserted) + 1}", **kwargs}
+            self.inserted.append(rec)
+            return rec
+
+    sb = _BulkSB()
+    drv = _FakeDrive()
+    ai_calls = 0
+
+    def fake_ai(prompt: str, **_kw: Any) -> str:
+        nonlocal ai_calls
+        ai_calls += 1
+        if "02_td_ambig" in prompt:
+            return json.dumps({
+                "specialization_id": "mip",
+                "semester_id": "S1",
+                "subject_id": "analyse-1",
+                "category": "td",
+                "title": "TD Analyse 1",
+                "is_academic": True,
+                "confidence": "medium",
+                "reason": "العنوان غير محدد ويحتاج تأكيداً.",
+            })
+        return json.dumps({
+            "specialization_id": "mip",
+            "semester_id": "S1",
+            "subject_id": "analyse-1",
+            "category": "courses",
+            "title": "Cours Analyse 1 - Chapitre 1 (2025)",
+            "is_academic": True,
+            "confidence": "high",
+            "reason": "درس واضح ومطابق.",
+        })
+
+    # Local backup dir is intentionally EMPTY (simulating moved to USB)!
+    empty_backup = tmp_path / "Empty_Backup_Moved_To_USB"
+    plan_res = bulk_uploader.plan_folder(
+        str(inbox),
+        supabase=sb,
+        ai_fn=fake_ai,
+        work_dir=tmp_path,
+        backup_dir=empty_backup,
+        show_card=True,
+    )
+    assert plan_res["ok"] is True
+    # Only 2 AI calls (files #3 duplicate-in-Supabase & #4 malware skipped at 0 tokens!)
+    assert ai_calls == 2
+    assert plan_res["counts"] == {"ready": 1, "needs_review": 1, "rejected": 2}
+
+    # Verify ONE consolidated Desktop HUD Card was created!
+    cards = hud_cards.list_cards(work_dir=tmp_path)
+    assert len(cards) == 1 and cards[0]["id"] == bulk_uploader.BULK_CARD_ID
+    assert "#1" in cards[0]["content"] and "#2" in cards[0]["content"] and "#3" in cards[0]["content"]
+
+    # Edit item #2 -> fixes title and promotes from needs_review to ready!
+    ed = bulk_uploader.edit_plan_item(
+        2,
+        title="TD1 Analyse 1 - FST",
+        supabase=sb,
+        work_dir=tmp_path,
+        show_card=True,
+    )
+    assert ed["ok"] is True and ed["item"]["status"] == "ready"
+    assert ed["counts"]["ready"] == 2
+
+    # Publish all ready items (#1 & #2) directly to Local Backup + Drive + Supabase (approved)!
+    pub = bulk_uploader.publish_plan(
+        mode="ready",
+        supabase=sb,
+        drive=drv,
+        work_dir=tmp_path,
+        backup_dir=empty_backup,
+        show_card=True,
+    )
+    assert pub["ok"] is True and pub["published_count"] == 2 and pub["failed"] == []
+    assert len(drv.uploads) == 2
+    assert len(sb.inserted) == 2
+    assert sb.inserted[0]["file_hash"] == dedup.compute_file_hash(good_pptx)
+    assert sb.inserted[1]["title"] == "TD1 Analyse 1 - FST"
+    assert (empty_backup / "deust" / "mip" / "S1" / "analyse-1" / "courses" / "01_cours_an1.pptx").is_file()

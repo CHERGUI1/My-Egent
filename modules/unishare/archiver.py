@@ -27,6 +27,7 @@ from modules.unishare.dedup import (
     compute_file_hash,
     compute_text_hash,
     find_duplicate,
+    merge_remote_hashes,
     record_archived_hashes,
     sync_backup_dir_index,
 )
@@ -127,6 +128,11 @@ def check_pending(
     sb = supabase or SupabaseRestClient(cfg["supabase_url"], cfg["service_key"], bucket=cfg["bucket"])
     try:
         filieres = sb.fetch_filieres_map()
+        try:
+            remote_hashes = sb.fetch_active_file_hashes() if hasattr(sb, "fetch_active_file_hashes") else {}
+        except Exception:
+            remote_hashes = {}
+        hash_index = merge_remote_hashes(hash_index, remote_hashes)
         rows = sb.fetch_pending_resources(limit=limit)
         items: list[dict[str, Any]] = []
         counts = {"ok": 0, "warn": 0, "suspicious": 0}
@@ -152,6 +158,7 @@ def check_pending(
                         index=hash_index,
                         batch_file_hashes=batch_fh,
                         batch_text_hashes=batch_th,
+                        exclude_resource_id=str(row.get("id") or ""),
                     )
                     if dup_info:
                         flags = list(report.get("flags") or [])

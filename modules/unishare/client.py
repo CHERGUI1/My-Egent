@@ -45,8 +45,10 @@ def get_unishare_config(work_dir: Path | None = None) -> dict[str, Any]:
     token_path = os.getenv("UNISHARE_DRIVE_TOKEN_PATH", "").strip() or str(udir / "drive_token.json")
     folder_cache_path = str(udir / "folder_cache.json")
     hash_index_path = str(udir / "hash_index.json")
+    bulk_plan_path = str(udir / "bulk_plan.json")
     default_backup = str((Path.home() / "Documents" / "UniShare_Backup").resolve())
     backup_dir = os.getenv("UNISHARE_BACKUP_DIR", "").strip() or default_backup
+    author_name = os.getenv("UNISHARE_AUTHOR_NAME", "UniShare Admin").strip() or "UniShare Admin"
     return {
         "supabase_url": supabase_url,
         "service_key": service_key,
@@ -55,7 +57,9 @@ def get_unishare_config(work_dir: Path | None = None) -> dict[str, Any]:
         "token_path": token_path,
         "folder_cache_path": folder_cache_path,
         "hash_index_path": hash_index_path,
+        "bulk_plan_path": bulk_plan_path,
         "backup_dir": backup_dir,
+        "author_name": author_name,
     }
 
 
@@ -119,6 +123,87 @@ class SupabaseRestClient:
         resp.raise_for_status()
         rows = resp.json()
         return [r for r in rows if isinstance(r, dict) and r.get("id")]
+
+    def fetch_active_file_hashes(self) -> dict[str, dict[str, Any]]:
+        """Fetch all active (non-rejected) `file_hash` entries directly from Supabase as permanent Source of Truth."""
+        out: dict[str, dict[str, Any]] = {}
+        offset = 0
+        page_size = 1000
+        while True:
+            resp = self._client.get(
+                f"{self.url}/rest/v1/resources",
+                params={
+                    "select": "id,title,file_name,file_hash,specialization_id,semester_id,subject_id,status",
+                    "file_hash": "not.is.null",
+                    "status": "neq.rejected",
+                    "limit": str(page_size),
+                    "offset": str(offset),
+                },
+                headers=self._headers(),
+            )
+            resp.raise_for_status()
+            rows = resp.json()
+            if not isinstance(rows, list) or not rows:
+                break
+            for r in rows:
+                fh = str(r.get("file_hash") or "").strip().lower()
+                if fh:
+                    out[fh] = {
+                        "source": "supabase_db",
+                        "resource_id": str(r.get("id") or ""),
+                        "title": str(r.get("title") or ""),
+                        "file_name": str(r.get("file_name") or ""),
+                        "status": str(r.get("status") or ""),
+                        "rel_path": f"{r.get('specialization_id', '')}/{r.get('semester_id', '')}/{r.get('subject_id', '')}/{r.get('file_name') or r.get('title') or ''}",
+                    }
+            if len(rows) < page_size:
+                break
+            offset += page_size
+        return out
+
+    def insert_approved_resource(
+        self,
+        *,
+        title: str,
+        category: str,
+        specialization_id: str,
+        semester_id: str,
+        subject_id: str,
+        external_url: str,
+        file_name: str,
+        file_size: int,
+        file_hash: str,
+        author_name: str = "UniShare Admin",
+    ) -> dict[str, Any]:
+        """Insert a directly-approved Drive-backed resource row into `public.resources` (respects XOR + file_hash)."""
+        import datetime as dt
+
+        payload: dict[str, Any] = {
+            "title": title,
+            "category": category,
+            "specialization_id": specialization_id,
+            "semester_id": semester_id,
+            "subject_id": subject_id,
+            "external_url": external_url,
+            "file_path": None,
+            "file_name": file_name,
+            "file_size": int(file_size),
+            "file_hash": file_hash,
+            "author_name": author_name,
+            "status": "approved",
+            "reviewed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        }
+        resp = self._client.post(
+            f"{self.url}/rest/v1/resources",
+            headers=self._headers({
+                "Content-Type": "application/json",
+                "Prefer": "return=representation",
+            }),
+            json=payload,
+        )
+        resp.raise_for_status()
+        rows = resp.json()
+        return rows[0] if isinstance(rows, list) and rows else payload
 
     def update_resource_review(self, resource_id: str, updates: dict[str, Any]) -> dict[str, Any]:
         """Apply owner-approved metadata corrections and/or status (`approved` / `rejected`)."""

@@ -140,6 +140,18 @@ def record_archived_hashes(
     return {"file_hash": fh, "text_hash": th}
 
 
+def merge_remote_hashes(index: dict[str, Any], remote_hashes: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Merge live Supabase `file_hash` records into a lookup copy (works even if local backups moved to USB)."""
+    merged_fh = dict(index.get("by_file_hash") or {})
+    for fh, meta in (remote_hashes or {}).items():
+        merged_fh.setdefault(str(fh).lower(), meta)
+    return {
+        "files": index.get("files") or {},
+        "by_file_hash": merged_fh,
+        "by_text_hash": dict(index.get("by_text_hash") or {}),
+    }
+
+
 def find_duplicate(
     *,
     file_hash: str,
@@ -147,16 +159,22 @@ def find_duplicate(
     index: dict[str, Any],
     batch_file_hashes: dict[str, dict[str, Any]],
     batch_text_hashes: dict[str, dict[str, Any]],
+    exclude_resource_id: str = "",
 ) -> dict[str, Any] | None:
-    """Check exact SHA-256 first, then normalized text_hash against archive & current pending batch."""
-    if file_hash:
-        if file_hash in index.get("by_file_hash", {}):
-            return {"kind": "exact_duplicate", "match": index["by_file_hash"][file_hash]}
-        if file_hash in batch_file_hashes:
-            return {"kind": "exact_duplicate", "match": batch_file_hashes[file_hash]}
+    """Check exact SHA-256 first (Supabase + Append-Only local archive + batch), then normalized text_hash."""
+    fh_low = str(file_hash or "").strip().lower()
+    if fh_low:
+        m_idx = (index.get("by_file_hash") or {}).get(fh_low)
+        if m_idx and (not exclude_resource_id or str(m_idx.get("resource_id") or "") != exclude_resource_id):
+            return {"kind": "exact_duplicate", "match": m_idx}
+        m_batch = batch_file_hashes.get(fh_low)
+        if m_batch and (not exclude_resource_id or str(m_batch.get("resource_id") or "") != exclude_resource_id):
+            return {"kind": "exact_duplicate", "match": m_batch}
     if text_hash:
-        if text_hash in index.get("by_text_hash", {}):
-            return {"kind": "possible_content_duplicate", "match": index["by_text_hash"][text_hash]}
-        if text_hash in batch_text_hashes:
-            return {"kind": "possible_content_duplicate", "match": batch_text_hashes[text_hash]}
+        t_idx = (index.get("by_text_hash") or {}).get(text_hash)
+        if t_idx and (not exclude_resource_id or str(t_idx.get("resource_id") or "") != exclude_resource_id):
+            return {"kind": "possible_content_duplicate", "match": t_idx}
+        t_batch = batch_text_hashes.get(text_hash)
+        if t_batch and (not exclude_resource_id or str(t_batch.get("resource_id") or "") != exclude_resource_id):
+            return {"kind": "possible_content_duplicate", "match": t_batch}
     return None

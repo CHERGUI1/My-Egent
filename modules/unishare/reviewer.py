@@ -24,6 +24,7 @@ from modules.unishare.dedup import (
     compute_file_hash,
     compute_text_hash,
     find_duplicate,
+    merge_remote_hashes,
     sync_backup_dir_index,
 )
 from modules.unishare.inspector import (
@@ -325,6 +326,11 @@ def review_pending(
     try:
         filieres = sb.fetch_filieres_map()
         try:
+            remote_hashes = sb.fetch_active_file_hashes() if hasattr(sb, "fetch_active_file_hashes") else {}
+        except Exception:
+            remote_hashes = {}
+        hash_index = merge_remote_hashes(hash_index, remote_hashes)
+        try:
             subjects = sb.fetch_subjects_catalog()
         except Exception:
             subjects = []
@@ -363,6 +369,7 @@ def review_pending(
                         index=hash_index,
                         batch_file_hashes=batch_fh,
                         batch_text_hashes=batch_th,
+                        exclude_resource_id=str(row.get("id") or ""),
                     )
                     if dup_info:
                         insp["flags"] = [*list(insp.get("flags") or []), dup_info["kind"]]

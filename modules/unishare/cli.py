@@ -16,6 +16,7 @@ except Exception:
     pass
 
 from modules.unishare.archiver import archive_approved, check_pending, get_unishare_status
+from modules.unishare.bulk_uploader import edit_plan_item, get_current_plan, plan_folder, publish_plan
 from modules.unishare.client import GoogleDriveArchiveClient, get_unishare_config
 from modules.unishare.reviewer import apply_review_decision, review_pending
 
@@ -59,6 +60,33 @@ def main(argv: list[str] | None = None) -> int:
     p_app.add_argument("--subject", dest="subject_id", default=None, help="Optional corrected subject_id slug.")
     p_app.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
 
+    p_plan = sub.add_parser("plan-folder", help="Scan & classify a local folder of files into a numbered upload plan (read-only).")
+    p_plan.add_argument("folder", help="Path to local folder containing PDFs/Office/images.")
+    p_plan.add_argument("--limit", type=int, default=60, help="Max files to inspect (default 60).")
+    p_plan.add_argument("--no-ai", action="store_true", help="Skip Gemini classification and use local signals only.")
+    p_plan.add_argument("--no-card", action="store_true", help="Do not display the Desktop HUD summary card.")
+    p_plan.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    p_show = sub.add_parser("show-plan", help="Show the currently saved bulk folder upload plan.")
+    p_show.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    p_edit = sub.add_parser("edit-plan", help="Edit one numbered item (#N) inside the saved bulk upload plan.")
+    p_edit.add_argument("--num", required=True, type=int, help="1-based item number in the plan.")
+    p_edit.add_argument("--status", default=None, choices=["ready", "needs_review", "rejected"], help="Optional new status.")
+    p_edit.add_argument("--title", default=None, help="Optional corrected title.")
+    p_edit.add_argument("--category", default=None, help="Optional corrected category (courses|td|exams).")
+    p_edit.add_argument("--filiere", dest="specialization_id", default=None, help="Optional corrected specialization_id slug.")
+    p_edit.add_argument("--semester", dest="semester_id", default=None, help="Optional corrected semester (S1..S6).")
+    p_edit.add_argument("--subject", dest="subject_id", default=None, help="Optional corrected subject_id slug.")
+    p_edit.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    p_pub = sub.add_parser("publish-plan", help="Publish approved plan items directly to Local Backup + Drive + Supabase.")
+    p_pub.add_argument("--mode", default="ready", choices=["ready", "all_non_rejected"], help="Which bucket to publish (default ready).")
+    p_pub.add_argument("--ids", default="", help="Comma-separated item numbers to publish (e.g. 1,2,3,6).")
+    p_pub.add_argument("--exclude", default="", help="Comma-separated item numbers to exclude (e.g. 7).")
+    p_pub.add_argument("--dry-run", action="store_true", help="Preview publish targets without uploading or inserting.")
+    p_pub.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
     p_arc = sub.add_parser("archive-approved", help="Backup + archive approved staged resources to Google Drive.")
     p_arc.add_argument("--min-files", type=int, default=50, help="Minimum approved files required unless --force (default 50).")
     p_arc.add_argument("--force", action="store_true", help="Archive immediately even if below --min-files.")
@@ -100,6 +128,34 @@ def main(argv: list[str] | None = None) -> int:
                 specialization_id=args.specialization_id,
                 semester_id=args.semester_id,
                 subject_id=args.subject_id,
+            )
+        elif args.command == "plan-folder":
+            res = plan_folder(
+                args.folder,
+                max_files=args.limit,
+                use_ai=not bool(args.no_ai),
+                show_card=not bool(args.no_card),
+            )
+        elif args.command == "show-plan":
+            res = get_current_plan()
+        elif args.command == "edit-plan":
+            res = edit_plan_item(
+                args.num,
+                status=args.status,
+                title=args.title,
+                category=args.category,
+                specialization_id=args.specialization_id,
+                semester_id=args.semester_id,
+                subject_id=args.subject_id,
+            )
+        elif args.command == "publish-plan":
+            inc = [int(x.strip()) for x in args.ids.split(",") if x.strip().isdigit()] or None
+            exc = [int(x.strip()) for x in args.exclude.split(",") if x.strip().isdigit()] or None
+            res = publish_plan(
+                mode=args.mode,
+                item_numbers=inc,
+                exclude_numbers=exc,
+                dry_run=bool(args.dry_run),
             )
         elif args.command == "archive-approved":
             res = archive_approved(

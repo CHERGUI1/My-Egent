@@ -893,10 +893,14 @@ TOOL_DECLARATIONS = [
 
                 "description": (
                     "Manage Sir's UniShare university platform (unishare.page) local automation: "
-                    "'review_pending' runs smart read-only AI moderation against live Supabase public.subjects (Magic Bytes + smart non-empty PDF page scan + scanned PDF vision) to verify module, category, semester, year, professor, and suggest title/path fixes; "
-                    "'apply_review' applies Sir's EXPLICIT approve/reject decision and optional corrected title/category/specialization_id/semester_id/subject_id (NEVER call apply_review without Sir's explicit confirmation!); "
-                    "'check_pending' runs zero-token Magic Bytes & local excerpt inspection only; "
-                    "'archive_approved' backs up approved staged files locally, uploads them to Google Drive (drive.file), atomically updates Supabase, and cleans up staging; "
+                    "'plan_folder' scans a local folder (Magic Bytes + Supabase/local SHA-256 & text_hash dedup + catalog classification), saves a numbered plan (#1..#N), and displays ONE summary card on desktop (read-only); "
+                    "'show_plan' reads the saved bulk upload plan; "
+                    "'edit_plan_item' edits item #N (title, subject_id, specialization_id, semester_id, category, status) and updates the desktop card; "
+                    "'publish_plan' publishes approved plan items directly to Local Backup + Google Drive + Supabase (ONLY on Sir's explicit confirmation!); "
+                    "'review_pending' runs smart read-only AI moderation on pending Supabase uploads; "
+                    "'apply_review' applies Sir's explicit approve/reject decision on a pending Supabase resource; "
+                    "'check_pending' runs zero-token local inspection; "
+                    "'archive_approved' backs up and archives approved staged Supabase files to Drive; "
                     "'status' checks readiness."
                 ),
 
@@ -908,7 +912,39 @@ TOOL_DECLARATIONS = [
 
                         "action": {
                             "type": "STRING",
-                            "description": "One of: 'review_pending' | 'apply_review' | 'check_pending' | 'archive_approved' | 'status'.",
+                            "description": "One of: 'plan_folder' | 'show_plan' | 'edit_plan_item' | 'publish_plan' | 'review_pending' | 'apply_review' | 'check_pending' | 'archive_approved' | 'status'.",
+                        },
+
+                        "folder_path": {
+                            "type": "STRING",
+                            "description": "For plan_folder: local folder path (or folder name on Desktop/Documents).",
+                        },
+
+                        "item_number": {
+                            "type": "INTEGER",
+                            "description": "For edit_plan_item: 1-based item number (#N) from the plan.",
+                        },
+
+                        "item_numbers": {
+                            "type": "ARRAY",
+                            "items": {"type": "INTEGER"},
+                            "description": "For publish_plan: optional explicit list of item numbers to publish (e.g. [1,2,3,6]).",
+                        },
+
+                        "exclude_numbers": {
+                            "type": "ARRAY",
+                            "items": {"type": "INTEGER"},
+                            "description": "For publish_plan: optional item numbers to skip (e.g. [7]).",
+                        },
+
+                        "mode": {
+                            "type": "STRING",
+                            "description": "For publish_plan: 'ready' (default) or 'all_non_rejected'.",
+                        },
+
+                        "plan_status": {
+                            "type": "STRING",
+                            "description": "For edit_plan_item: optional new status ('ready' | 'needs_review' | 'rejected').",
                         },
 
                         "resource_id": {
@@ -921,15 +957,15 @@ TOOL_DECLARATIONS = [
                             "description": "For apply_review: 'approve' or 'reject'.",
                         },
 
-                        "title": {"type": "STRING", "description": "For apply_review: optional corrected title."},
+                        "title": {"type": "STRING", "description": "Optional corrected title (apply_review or edit_plan_item)."},
 
-                        "category": {"type": "STRING", "description": "For apply_review: optional corrected category (courses|td|exams|youtube)."},
+                        "category": {"type": "STRING", "description": "Optional corrected category: courses | td | exams | youtube."},
 
-                        "specialization_id": {"type": "STRING", "description": "For apply_review: optional corrected filiere slug from public.filieres."},
+                        "specialization_id": {"type": "STRING", "description": "Optional corrected filiere slug from public.filieres."},
 
-                        "semester_id": {"type": "STRING", "description": "For apply_review: optional corrected semester (S1..S6)."},
+                        "semester_id": {"type": "STRING", "description": "Optional corrected semester (S1..S6)."},
 
-                        "subject_id": {"type": "STRING", "description": "For apply_review: optional corrected module slug from public.subjects."},
+                        "subject_id": {"type": "STRING", "description": "Optional corrected module slug from public.subjects."},
 
                         "min_files": {
                             "type": "INTEGER",
@@ -943,12 +979,12 @@ TOOL_DECLARATIONS = [
 
                         "dry_run": {
                             "type": "BOOLEAN",
-                            "description": "For archive_approved: preview eligible files and Drive folders without modifying anything.",
+                            "description": "Preview archive_approved or publish_plan without modifying Drive or Supabase.",
                         },
 
                         "limit": {
                             "type": "INTEGER",
-                            "description": "Optional max rows to inspect/review/archive in one run.",
+                            "description": "Optional max rows/files to process in one run.",
                         },
 
                     },
@@ -4408,8 +4444,25 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             add_minutes=arguments.get("add_minutes"),
         ),
 
-        "unishare_manager": lambda: (lambda act, arch, rev: (
+        "unishare_manager": lambda: (lambda act, arch, rev, bulk: (
             arch.get_unishare_status() if act == "status"
+            else bulk.plan_folder(str(arguments.get("folder_path") or ""), max_files=int(arguments.get("limit") or 60)) if act in {"plan_folder", "plan-folder", "scan_folder"}
+            else bulk.get_current_plan() if act in {"show_plan", "show-plan", "get_plan"}
+            else bulk.edit_plan_item(
+                int(arguments.get("item_number") or 0),
+                status=arguments.get("plan_status") or arguments.get("decision"),
+                title=arguments.get("title"),
+                category=arguments.get("category"),
+                specialization_id=arguments.get("specialization_id"),
+                semester_id=arguments.get("semester_id"),
+                subject_id=arguments.get("subject_id"),
+            ) if act in {"edit_plan_item", "edit-plan", "edit_plan"}
+            else bulk.publish_plan(
+                mode=str(arguments.get("mode") or "ready"),
+                item_numbers=[int(x) for x in arguments.get("item_numbers", [])] if isinstance(arguments.get("item_numbers"), list) else None,
+                exclude_numbers=[int(x) for x in arguments.get("exclude_numbers", [])] if isinstance(arguments.get("exclude_numbers"), list) else None,
+                dry_run=bool(arguments.get("dry_run", False)),
+            ) if act in {"publish_plan", "publish-plan", "publish"}
             else arch.check_pending(limit=int(arguments.get("limit") or 30)) if act in {"check_pending", "check-pending", "pending"}
             else rev.review_pending(limit=int(arguments.get("limit") or 20)) if act in {"review_pending", "review-pending", "review"}
             else rev.apply_review_decision(
@@ -4427,11 +4480,12 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
                 dry_run=bool(arguments.get("dry_run", False)),
                 limit=int(arguments.get("limit") or 200),
             ) if act in {"archive_approved", "archive-approved", "archive"}
-            else {"ok": False, "error": f"Unknown unishare action: {act}. Use 'review_pending', 'apply_review', 'check_pending', 'archive_approved', or 'status'."}
+            else {"ok": False, "error": f"Unknown unishare action: {act}."}
         ))(
             str(arguments.get("action") or "status").strip().lower(),
             __import__("modules.unishare.archiver", fromlist=["check_pending", "archive_approved", "get_unishare_status"]),
             __import__("modules.unishare.reviewer", fromlist=["review_pending", "apply_review_decision"]),
+            __import__("modules.unishare.bulk_uploader", fromlist=["plan_folder", "get_current_plan", "edit_plan_item", "publish_plan"]),
         ),
 
         "send_telegram_file": lambda: __import__(
