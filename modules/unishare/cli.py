@@ -73,6 +73,7 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--limit", type=int, default=60, help="Max files to inspect (default 60).")
     p_plan.add_argument("--no-ai", action="store_true", help="Skip Gemini classification and use local signals only.")
     p_plan.add_argument("--no-card", action="store_true", help="Do not display the Desktop HUD summary card.")
+    p_plan.add_argument("--no-quarantine", action="store_true", help="Do not move missing-catalog (S2/S4) files into _UniShare_En_Attente.")
     p_plan.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
 
     p_show = sub.add_parser("show-plan", help="Show the currently saved bulk folder upload plan.")
@@ -151,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_files=args.limit,
                 use_ai=not bool(args.no_ai),
                 show_card=not bool(args.no_card),
+                auto_quarantine_missing=not bool(args.no_quarantine),
             )
         elif args.command == "show-plan":
             res = get_current_plan()

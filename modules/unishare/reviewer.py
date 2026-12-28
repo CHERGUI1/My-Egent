@@ -28,6 +28,7 @@ from modules.unishare.dedup import (
     sync_backup_dir_index,
 )
 from modules.unishare.inspector import (
+    extract_scanned_pdf_vision_payload,
     inspect_external_url,
     inspect_file_bytes,
     slice_pdf_pages,
@@ -226,7 +227,7 @@ def _build_review_prompt(
         for s in candidate_subjects
     ]
     catalog_block = "\n".join(catalog_lines) if catalog_lines else "(catalog unavailable)"
-    excerpt = str(inspection.get("review_excerpt") or inspection.get("snippet") or "").strip()[:2000]
+    excerpt = str(inspection.get("review_excerpt") or inspection.get("snippet") or "").strip()[:4500]
     signals = inspection.get("signals") or {}
 
     return (
@@ -545,14 +546,12 @@ def review_pending(
                     det_type = str(insp.get("detected_type") or "")
                     insp_flags = insp.get("flags") or []
                     if det_type == "pdf" and ("scanned_no_text" in insp_flags or "page1_image_header" in insp_flags):
-                        try:
-                            pages_to_attach = 3 if "scanned_no_text" in insp_flags else 1
-                            sliced = slice_pdf_pages(raw_bytes, max_pages=pages_to_attach)
-                            if len(sliced) <= MAX_SCANNED_ATTACHMENT_BYTES:
-                                att_bytes = sliced
-                                att_mime = "application/pdf"
-                        except Exception:
-                            pass
+                        pages_to_attach = 3 if "scanned_no_text" in insp_flags else 1
+                        att_bytes, att_mime = extract_scanned_pdf_vision_payload(
+                            raw_bytes,
+                            max_pages=pages_to_attach,
+                            max_bytes=MAX_SCANNED_ATTACHMENT_BYTES,
+                        )
                     elif det_type in {"png", "jpeg", "webp"} and len(raw_bytes) <= MAX_SCANNED_ATTACHMENT_BYTES:
                         att_bytes = raw_bytes
                         att_mime = f"image/{det_type}"

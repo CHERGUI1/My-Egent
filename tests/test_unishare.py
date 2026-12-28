@@ -1013,3 +1013,164 @@ def test_single_source_of_truth_pagination_and_honest_partial_failure_declaratio
     assert final_card["plan_summary"]["counts"]["published"] == 1
     assert final_card["plan_summary"]["counts"]["failed"] == 1
     assert final_card["plan_items"][1]["last_error"]
+
+
+def test_short_pdf_reads_all_pages_pillow_vision_fallback_and_anti_force_fit_s4_quarantine(tmp_path: Path) -> None:
+    from unittest.mock import patch
+    from PIL import Image
+
+    # 1. Short PDF (8 pages <= 10) reads ALL 8 pages (catches content on page 7!)
+    class _ShortPage:
+        def __init__(self, idx: int) -> None:
+            self._idx = idx
+            self.images: list[Any] = []
+
+        def extract_text(self) -> str:
+            if self._idx == 6:
+                return "Page 7 Footer: FST Tanger - Module Analyse 3 - Exercice final 2024-2025 " + ("x " * 30)
+            return f"Page {self._idx + 1} contenu d exercice de mathematiques universitaires " + ("y " * 25)
+
+    class _ShortReader:
+        is_encrypted = False
+        metadata = None
+        pages = [_ShortPage(i) for i in range(8)]
+
+    with patch("pypdf.PdfReader", return_value=_ShortReader()):
+        short_out = inspector._inspect_pdf(b"%PDF-1.4 short8")
+    assert short_out["sampled_pages"] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert "Page 7 Footer" in short_out["review_excerpt"]
+
+    # 2. Large scanned PDF (> max_bytes) falls back to Pillow compressed JPEG instead of blind None!
+    img = Image.new("RGB", (2000, 1500), color=(240, 240, 240))
+    img_buf = io.BytesIO()
+    img.save(img_buf, format="PNG")
+    big_png = img_buf.getvalue()
+
+    class _FakeImgObj:
+        data = big_png
+
+    class _HugeScanPage:
+        images = [_FakeImgObj()]
+
+    class _HugeScanReader:
+        pages = [_HugeScanPage()]
+
+    with patch("modules.unishare.inspector.slice_pdf_pages", return_value=b"X" * 5_000_000), patch(
+        "pypdf.PdfReader", return_value=_HugeScanReader()
+    ):
+        payload, mime = inspector.extract_scanned_pdf_vision_payload(b"%PDF-1.4 huge", max_pages=3, max_bytes=4_000_000)
+    assert payload is not None and mime == "image/jpeg" and len(payload) < 500_000
+
+    # 3. Anti-Force-Fit Guard + TP prefix guard + S4 Waiting-Folder Quarantine + Foreign doc rejection!
+    inbox = tmp_path / "Old_FST_Archive"
+    inbox.mkdir()
+    s4_elec = inbox / "Chapitre 1 Reseau Monophase S4.pdf"
+    tp_file = inbox / "permitivity tp.pptx"
+    junk_file = inbox / "facture_maroc_telecom.pptx"
+    s4_elec.write_bytes(_make_minimal_pptx_bytes("DEUST GMSI S4 Module Electrotechnique Reseau Monophase"))
+    # Rename extension to pptx so magic matches cleanly in unit test
+    s4_pptx = inbox / "Chapitre 1 Reseau Monophase S4.pptx"
+    s4_elec.rename(s4_pptx)
+    tp_file.write_bytes(_make_minimal_pptx_bytes("TP Electromagnetisme Mesure de permittivite S3"))
+    junk_file.write_bytes(_make_minimal_pptx_bytes("Facture Telecom 250 DH Client Mohamed"))
+
+    class _PrecisionSB(_FakeSupabase):
+        def fetch_filieres_map(self) -> dict[str, dict[str, Any]]:
+            return {
+                "gphys": {"id": "gphys", "cycle_id": "deust", "name": "Génie Physique"},
+                "lst-gel": {"id": "lst-gel", "cycle_id": "licence", "name": "LST Génie Électrique"},
+            }
+
+        def fetch_subjects_catalog(self) -> list[dict[str, Any]]:
+            return [
+                {"cycle_id": "deust", "specialization_id": "gphys", "semester_id": "S3", "id": "electromagnetisme", "name": "Électromagnétisme", "shared_group": "s3-electromagnetisme"},
+                {"cycle_id": "licence", "specialization_id": "lst-gel", "semester_id": "S5", "id": "machines-electriques", "name": "Machines Électriques", "shared_group": None},
+            ]
+
+    def deceptive_ai(prompt: str, **_kw: Any) -> str:
+        if "Reseau Monophase" in prompt:
+            # Simulate LLM trying to FORCE-FIT an S4 Electrotechnique file into LST S5 Machines Electriques with HIGH confidence!
+            return json.dumps({
+                "detected_module": "Électrotechnique",
+                "detected_cycle": "deust",
+                "exact_catalog_match": True,
+                "specialization_id": "lst-gel",
+                "semester_id": "S4",
+                "subject_id": "machines-electriques",
+                "category": "courses",
+                "title": "Cours - Électrotechnique : Réseau Monophasé",
+                "is_academic": True,
+                "confidence": "high",
+                "reason": "قريب من الآلات الكهربائية.",
+            })
+        if "permitivity" in prompt:
+            return json.dumps({
+                "detected_module": "Électromagnétisme",
+                "detected_cycle": "deust",
+                "exact_catalog_match": True,
+                "specialization_id": "gphys",
+                "semester_id": "S3",
+                "subject_id": "electromagnetisme",
+                "category": "td",
+                "title": "Cours - Électromagnétisme : Permittivité",
+                "is_academic": True,
+                "confidence": "high",
+                "reason": "عمل تطبيقي في الكهرومغناطيسية.",
+            })
+        return json.dumps({
+            "detected_module": None,
+            "exact_catalog_match": False,
+            "specialization_id": None,
+            "semester_id": None,
+            "subject_id": None,
+            "category": "courses",
+            "title": "Facture",
+            "is_academic": False,
+            "confidence": "high",
+            "reason": "فاتورة ليست مادة جامعية.",
+        })
+
+    res = bulk_uploader.plan_folder(
+        str(inbox),
+        supabase=_PrecisionSB(),
+        ai_fn=deceptive_ai,
+        work_dir=tmp_path,
+        backup_dir=tmp_path / "empty_bkp",
+        show_card=False,
+        auto_quarantine_missing=True,
+    )
+    assert res["ok"] is True
+    by_name = {it["file_name"]: it for it in res["items"]}
+
+    # Force-fit S4 Electrotechnique MUST be blocked from ready, moved to _UniShare_En_Attente/S4, and suggested!
+    it_s4 = by_name["Chapitre 1 Reseau Monophase S4.pptx"]
+    assert it_s4["status"] == "needs_review"
+    assert it_s4["selected"] is False
+    assert "missing_catalog_module" in it_s4["flags"]
+    assert not s4_pptx.exists()
+    waiting_dest = inbox / bulk_uploader.WAITING_DIR_NAME / "S4" / s4_pptx.name
+    assert waiting_dest.is_file()
+    assert res["quarantined_count"] == 1
+    assert any(s["semester"] == "S4" and s["module"] == "Électrotechnique" for s in res["missing_catalog_suggestions"])
+
+    # TP file gets automatic "TP - " prefix (never "Cours - ") and stays ready!
+    it_tp = by_name["permitivity tp.pptx"]
+    assert it_tp["status"] == "ready"
+    assert it_tp["title"].startswith("TP - ")
+
+    # Foreign invoice is rejected (NOT quarantined into S2/S4 waiting folder!)
+    it_junk = by_name["facture_maroc_telecom.pptx"]
+    assert it_junk["status"] == "rejected"
+    assert junk_file.is_file()
+
+    # Re-scanning inbox automatically ignores `_UniShare_En_Attente`!
+    res2 = bulk_uploader.plan_folder(
+        str(inbox),
+        supabase=_PrecisionSB(),
+        ai_fn=deceptive_ai,
+        work_dir=tmp_path,
+        backup_dir=tmp_path / "empty_bkp",
+        show_card=False,
+    )
+    assert len(res2["items"]) == 2
+    assert all(bulk_uploader.WAITING_DIR_NAME not in it["rel_path"] for it in res2["items"])

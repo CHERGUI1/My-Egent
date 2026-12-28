@@ -23,6 +23,7 @@ import concurrent.futures
 import json
 import os
 import re
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -43,7 +44,7 @@ from modules.unishare.dedup import (
     record_archived_hashes,
     sync_backup_dir_index,
 )
-from modules.unishare.inspector import inspect_file_bytes, slice_pdf_pages
+from modules.unishare.inspector import extract_scanned_pdf_vision_payload, inspect_file_bytes, slice_pdf_pages
 from modules.unishare.reviewer import (
     MAX_SCANNED_ATTACHMENT_BYTES,
     VALID_CATEGORIES,
@@ -60,7 +61,89 @@ SUPPORTED_LOCAL_EXTENSIONS = {
 }
 BULK_CARD_ID = "unishare_bulk_plan"
 DEFAULT_PAGE_SIZE = 15
+WAITING_DIR_NAME = "_UniShare_En_Attente"
 _PUBLISH_LOCK = threading.Lock()
+
+_MODULE_STOPWORDS = {
+    "module", "cours", "td", "tp", "examen", "controle", "continu", "chapitre", "partie",
+    "introduction", "general", "generale", "generaux", "bases", "base", "fondamental",
+    "fondamentale", "de", "du", "des", "la", "le", "les", "et", "en", "pour", "par",
+    "avec", "sur", "dans", "aux", "au", "un", "une", "deust", "licence", "lst", "master",
+    "mst", "fst", "tronc", "commun", "semestre", "filiere", "niveau", "systeme", "systemes",
+}
+
+
+def _norm_module_tokens(text: str) -> tuple[set[str], set[str]]:
+    """Return (domain_tokens, explicit_level_numbers) normalized without French accents."""
+    low = str(text or "").lower()
+    for src, dst in (("[éèêë]", "e"), ("[àâä]", "a"), ("[îï]", "i"), ("[ôö]", "o"), ("[ùûü]", "u"), ("[ç]", "c")):
+        low = re.sub(src, dst, low)
+    nums = {m.group(1) for m in re.finditer(r"(?<![a-z0-9])([1-6])(?![a-z0-9])", low)}
+    raw_toks = re.findall(r"[a-z]{3,}", low)
+    toks = {t for t in raw_toks if t not in _MODULE_STOPWORDS}
+    expansions = {
+        "msi": {"mecanique", "solides", "solide"},
+        "emag": {"electromagnetisme"},
+        "algo": {"algorithmique", "programmation"},
+        "proba": {"probabilites", "statistiques"},
+        "stat": {"statistiques", "probabilites"},
+        "thermo": {"thermodynamique"},
+        "solide": {"solides"},
+        "solides": {"solide"},
+    }
+    extra: set[str] = set()
+    for k, v in expansions.items():
+        if k in toks:
+            extra.update(v)
+    return toks | extra, nums
+
+
+def _module_matches_catalog(detected_module: str, catalog_row: dict[str, Any]) -> bool:
+    """Anti-Force-Fit guard: verify the detected document module genuinely matches the catalog row."""
+    det = str(detected_module or "").strip()
+    if not det or not catalog_row:
+        return True
+    det_toks, det_nums = _norm_module_tokens(det)
+    if not det_toks:
+        return True
+    cat_str = f"{catalog_row.get('id', '')} {catalog_row.get('name', '')} {catalog_row.get('shared_group', '')}"
+    cat_toks, cat_nums = _norm_module_tokens(cat_str)
+    if not cat_toks:
+        return True
+    # 1. Explicit module level mismatch (e.g., Analyse 2 vs Analyse 1, Algo 2 vs Algo 1)
+    if det_nums and cat_nums and not (det_nums & cat_nums):
+        return False
+    # 2. Direct token overlap (or shared 5-char stem, excluding overly generic "electr" prefix!)
+    if det_toks & cat_toks:
+        return True
+    for dt in det_toks:
+        for ct in cat_toks:
+            if len(dt) >= 6 and len(ct) >= 6 and dt[:6] == ct[:6] and not dt.startswith("electr"):
+                return True
+    return False
+
+
+def _move_to_waiting_folder(fpath: Path, root_dir: Path, semester_hint: str | None) -> Path | None:
+    """Safely move a missing-catalog academic file into `<root_dir>/_UniShare_En_Attente/<S2|S4|Autre_Manquant>/`."""
+    try:
+        if not fpath.is_file():
+            return None
+        bucket = semester_hint if semester_hint in VALID_SEMESTERS else "Autre_Manquant"
+        dest_dir = root_dir / WAITING_DIR_NAME / bucket
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / fpath.name
+        if dest.resolve() == fpath.resolve():
+            return dest
+        if dest.exists():
+            stem, suf = dest.stem, dest.suffix
+            idx = 2
+            while dest.exists():
+                dest = dest_dir / f"{stem}_{idx}{suf}"
+                idx += 1
+        shutil.move(str(fpath), str(dest))
+        return dest
+    except Exception:
+        return None
 
 
 class _CrossProcessPublishLock:
@@ -481,36 +564,42 @@ def _build_local_classify_prompt(
         for s in candidate_subjects
     ]
     catalog_block = "\n".join(catalog_lines) if catalog_lines else "(catalog empty)"
-    excerpt = str(inspection.get("review_excerpt") or inspection.get("snippet") or "").strip()[:2000]
+    excerpt = str(inspection.get("review_excerpt") or inspection.get("snippet") or "").strip()[:4500]
     signals = inspection.get("signals") or {}
     pref_line = f"الشعبة المفضّلة المحددة من المستخدم: {preferred_filiere}\n" if preferred_filiere else ""
     img_hdr_note = (
-        "ملاحظة بصرية مهمة: الصفحة الأولى مرفقة كـ PDF لأن ترويسة الملف تحتوي على صور (شعار/عنوان الموديول) — "
+        "ملاحظة بصرية مهمة: الصفحة الأولى مرفقة بصرياً لأن ترويسة الملف تحتوي على صور (شعار/عنوان الموديول) — "
         "اقرأ عنوان الموديول والرقم (مثلاً 1 أو 2) والسداسي والسنة من ترويسة الصفحة الأولى بدقة قبل التصنيف!\n"
         if "page1_image_header" in (inspection.get("flags") or [])
         else ""
     )
 
     return (
-        "أنت مصنّف أكاديمي لمنصة UniShare الجامعية (FST طنجة — المغرب).\n"
-        "مهمتك: تحديد الثلاثية الرسمية المطابقة تماماً `(specialization_id, semester_id, subject_id)` والتصنيف (`courses|td|exams`) وعنوان أكاديمي نظيف لهذا الملف.\n"
-        "قواعد صارمة:\n"
-        "1. اختر ثلاثية `(specialization_id, semester_id, subject_id)` مطابقة حرفياً لأحد سطور القائمة الرسمية أدناه (أو null إن لم يطابق أي موديول؛ لا تخترع IDs غير موجودة).\n"
-        "2. قاعدة المشاركة الذهبية (`shared_group`): الموديلات الموسومة بـ `[shared:... -> ...]` يشاركها الموقع تلقائياً لكل الشعب المذكورة! اختر لها شعبة واحدة فقط (فضّل الشعبة المحددة من المستخدم إن كانت ضمن المجموعة، وإلا الشعبة الأنسب) ولا تقلق من باقي الشعب.\n"
-        "3. قواعد التسمية النظيفة لـ `title` (مهم جداً):\n"
-        "   - الصيغة المعتمدة بدون أي أقواس مربعة: النوع والرقم - اسم الموديول الرسمي : الفصل أو المحور (السنة إن وُجدت فعلياً في الورقة).\n"
-        "   - أمثلة ممتازة: `TD 4 - Mécanique des Solides`، `Contrôle Continu - Analyse 3 (2024-2025)`، `Cours - Analyse 3 : Fonctions de Plusieurs Variables`، `TD 2 Corrigé - Algorithmique et Programmation 1`.\n"
-        "   - ممنوع منعاً باتاً إدراج أسماء الطلبة أو أصحاب الملخصات/الحلول (مثل أسماء أشخاص مكتوبة في اسم الملف أو الهامش)، وممنوع الأقواس المربعة `[]` أو الرموز العشوائية أو امتداد الملف (`.pdf`)، وممنوع اختلاق سنة غير موجودة فعلياً في الملف.\n"
-        "   - لا تملأ `detected_professor` إلا إذا وُجد اسم أستاذ مسبوق صراحةً بـ `Pr.` أو `Prof.` أو `Enseignant` في ترويسة رسمية (اسم الطالب كاتب الملخص ليس أستاذاً!).\n"
-        "4. انتبه لاختصارات FST الشائعة في أسماء الملفات (مثل `MSI` = Mécanique des Solides، `AN1/AN3` = Analyse 1/3، `CC` = Contrôle Continu، `TD` = Travaux Dirigés) وطابقها مع الموديول الرسمي في القائمة.\n"
-        "5. إذا كان الملف واضحاً ويطابق موديولاً رسمياً من القائمة اجعل `confidence` = `high`؛ وإن كان غير واضح أو غير أكاديمي اجعل `confidence` = `low`.\n"
+        "أنت مصنّف أكاديمي صارم لمنصة UniShare الجامعية (FST طنجة — المغرب).\n"
+        "مهمتك: قراءة الملف بدقة وتحديد هل هو فعلاً مادة جامعية مطابقة تماماً لأحد موديولات القائمة الحية أم موديول ناقص (مثل S2 أو S4 أو Électrotechnique) أم ملف دخيل غير جامعي.\n"
+        "قواعد صارمة (لا تساوم عليها أبداً):\n"
+        "1. **ممنوع التسكين القسري (NO Force-Fit):** اختر ثلاثية `(specialization_id, semester_id, subject_id)` من القائمة الرسمية **فقط** إذا كان الملف يطابق ذلك الموديول فعلاً (نفس المادة ونفس الرقم ونفس الطور/السداسي).\n"
+        "   - إذا كان الملف مادة جامعية حقيقية (مثل `Électrotechnique` أو أي مادة من `S2` أو `S4` غير موجودة في القائمة الحية)، **لا تختر أبداً موديولاً قريباً/مشابهاً** (مثلاً لا تضع Électrotechnique DEUST S4 في Machines Électriques LST S5 أو Électricité S1)!\n"
+        "   - في هذه الحالة اجعل `is_academic: true` و`exact_catalog_match: false` و`subject_id: null` و`specialization_id: null`، واكتب الاسم الحقيقي للمادة في `detected_module` والسداسي الحقيقي في `semester_id` (مثلاً `S2` أو `S4`).\n"
+        "2. **الملفات الدخيلة غير الجامعية:** إذا كان الملف لا علاقة له بالدراسة الجامعية/FST (فاتورة، سيرة ذاتية، عرض تجاري عشوائي، صورة شخصية) اجعل `is_academic: false` و`exact_catalog_match: false`.\n"
+        "3. **قاعدة المشاركة (`shared_group`):** الموديلات الموسومة بـ `[shared:... -> ...]` يشاركها الموقع تلقائياً لكل الشعب المذكورة؛ اختر لها شعبة واحدة فقط.\n"
+        "4. **تسمية مختصرة وأمينة (`title`):**\n"
+        "   - للـ TD / TP / CC / Examen: اجعل العنوان **مختصراً وواضحاً** بدون حشو أو سرد محتوى التمارين! أمثلة: `TD 3 - Électromagnétisme`، `TP - Permittivité`، `CC - Électromagnétisme (2024-2025)`، `TD 2 Corrigé - Algorithmique & Programmation 2`.\n"
+        "   - للـ Cours: `Cours - <اسم الموديول> : <عنوان الفصل الحقيقي إن وُجد>`.\n"
+        "   - إذا كان الملف **TP** (أعمال تطبيقية / Travaux Pratiques) استخدم `TP` في العنوان، **لا تسمّه أبداً `Cours`**.\n"
+        "   - ممنوع إدراج أسماء الطلبة/كاتبي الحلول، وممنوع الأقواس المربعة `[]` أو `.pdf` أو سنة غير مكتوبة فعلياً في الورقة.\n"
+        "   - لا تملأ `detected_professor` إلا إذا وُجد اسم أستاذ مسبوق بـ `Pr.` أو `Prof.` أو `Professeure` أو `Enseignant`.\n"
+        "5. انتبه لاختصارات FST (`MSI` = Mécanique des Solides، `AN1/AN3` = Analyse 1/3، `CC` = Contrôle Continu، `TD`، `TP`).\n"
         "6. أرجع JSON صالحاً فقط:\n"
         '{\n'
-        '  "specialization_id": "slug من القائمة أو null",\n'
-        '  "semester_id": "S1..S6 من نفس السطر أو null",\n'
-        '  "subject_id": "slug من نفس السطر أو null",\n'
+        '  "detected_module": "الاسم الحقيقي للمادة كما يظهر في الملف (مثل Électrotechnique أو Analyse 3)",\n'
+        '  "detected_cycle": "deust|licence|master أو null",\n'
+        '  "exact_catalog_match": true,\n'
+        '  "specialization_id": "slug من القائمة فقط عند المطابقة التامة وإلا null",\n'
+        '  "semester_id": "S1..S6 (السداسي الحقيقي للملف حتى لو غير موجود في القائمة) أو null",\n'
+        '  "subject_id": "slug من القائمة فقط عند المطابقة التامة وإلا null",\n'
         '  "category": "courses|td|exams",\n'
-        '  "title": "عنوان أكاديمي نظيف ومنسّق بدون أسماء طلبة أو امتدادات",\n'
+        '  "title": "عنوان مختصر ونظيف بدون تضخيم أو أسماء طلبة",\n'
         '  "detected_year": "مثل 2024-2025 أو null",\n'
         '  "detected_professor": "اسم الأستاذ الرسمي فقط أو null",\n'
         '  "is_academic": true,\n'
@@ -536,19 +625,24 @@ def plan_folder(
     max_files: int = 60,
     use_ai: bool = True,
     show_card: bool = True,
+    auto_quarantine_missing: bool = True,
     supabase: SupabaseRestClient | None = None,
     ai_fn: Callable[..., str] | None = None,
     work_dir: Path | None = None,
     backup_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Scan a local folder, dedup against Supabase + Append-Only archive, classify, and save a numbered plan."""
+    """Scan a local folder, dedup against Supabase + Append-Only archive, classify with strict precision guards, and quarantine missing-catalog (e.g. S2/S4) academic files."""
     root_dir = _resolve_folder_path(folder_path)
     if not root_dir.is_dir():
         return {"ok": False, "error": f"المجلد غير موجود: {folder_path}"}
 
+    scanning_waiting_dir = root_dir.name == WAITING_DIR_NAME or WAITING_DIR_NAME in root_dir.parts
     all_discovered = sorted(
         p for p in root_dir.rglob("*")
-        if p.is_file() and p.suffix.lower() in SUPPORTED_LOCAL_EXTENSIONS and not p.name.startswith("~$")
+        if p.is_file()
+        and p.suffix.lower() in SUPPORTED_LOCAL_EXTENSIONS
+        and not p.name.startswith("~$")
+        and (scanning_waiting_dir or WAITING_DIR_NAME not in p.relative_to(root_dir).parts)
     )
     total_in_folder = len(all_discovered)
     batch_cap = max(1, min(int(max_files), 150))
@@ -722,22 +816,25 @@ def plan_folder(
                 det_type = str(insp.get("detected_type") or "")
                 insp_flags = insp.get("flags") or []
                 if det_type == "pdf" and ("scanned_no_text" in insp_flags or "page1_image_header" in insp_flags):
-                    try:
-                        pages_to_attach = 3 if "scanned_no_text" in insp_flags else 1
-                        sliced = slice_pdf_pages(raw_bytes, max_pages=pages_to_attach)
-                        if len(sliced) <= MAX_SCANNED_ATTACHMENT_BYTES:
-                            att_bytes = sliced
-                            att_mime = "application/pdf"
-                    except Exception:
-                        pass
+                    pages_to_attach = 3 if "scanned_no_text" in insp_flags else 1
+                    att_bytes, att_mime = extract_scanned_pdf_vision_payload(
+                        raw_bytes,
+                        max_pages=pages_to_attach,
+                        max_bytes=MAX_SCANNED_ATTACHMENT_BYTES,
+                    )
                 elif det_type in {"png", "jpeg", "webp"} and fsize <= MAX_SCANNED_ATTACHMENT_BYTES:
                     att_bytes = raw_bytes
                     att_mime = f"image/{det_type}"
+                vision_missing = bool("scanned_no_text" in insp_flags and not att_bytes)
                 try:
                     raw_llm = llm(prompt, attachment_bytes=att_bytes, attachment_mime=att_mime)
                     ai_obj = _extract_json_object(raw_llm)
+                    if vision_missing:
+                        ai_obj["_vision_unavailable"] = True
                 except Exception as ai_exc:
                     ai_obj = {"confidence": "low", "reason": f"تعذّر التصنيف التلقائي ({type(ai_exc).__name__})"}
+                    if vision_missing:
+                        ai_obj["_vision_unavailable"] = True
             return int(job["num"]), ai_obj
 
         ai_results: dict[int, dict[str, Any]] = {}
@@ -754,6 +851,9 @@ def plan_folder(
                     jnum, aobj = _classify_one(job)
                     ai_results[jnum] = aobj
 
+        quarantined_count = 0
+        missing_groups: dict[tuple[str, str], list[str]] = {}
+
         for job in pending_ai_jobs:
             num = int(job["num"])
             fpath = job["fpath"]
@@ -763,22 +863,29 @@ def plan_folder(
             signals = insp.get("signals") or {}
             ai_obj = ai_results.get(num) or {}
 
+            detected_module = str(ai_obj.get("detected_module") or "").strip() or None
+            detected_cycle = str(ai_obj.get("detected_cycle") or signals.get("detected_cycle") or "").strip().lower() or None
+            if detected_cycle not in {"deust", "licence", "master"}:
+                detected_cycle = None
+            doc_sem_raw = str(ai_obj.get("semester_id") or signals.get("detected_semester") or "").strip().upper() or None
+            doc_sem = doc_sem_raw if doc_sem_raw in VALID_SEMESTERS else None
+            exact_match_flag = ai_obj.get("exact_catalog_match", True) is not False
+            vision_unavailable = bool(ai_obj.get("_vision_unavailable", False))
+
             # Validate exact (specialization_id, semester_id, subject_id) triple strictly against live Supabase catalog
             spec = str(ai_obj.get("specialization_id") or "").strip() or None
             if spec and valid_specs and spec not in valid_specs:
                 spec = None
-            sem = str(ai_obj.get("semester_id") or signals.get("detected_semester") or "").strip().upper() or None
-            if sem not in VALID_SEMESTERS:
-                sem = None
+            sem = doc_sem
             subj = str(ai_obj.get("subject_id") or "").strip() or None
             matched_row: dict[str, Any] | None = None
-            if subj and subjects_by_id:
+            if exact_match_flag and subj and subjects_by_id:
                 if spec and sem and (spec, sem, subj) in subjects_by_triple:
                     matched_row = subjects_by_triple[(spec, sem, subj)]
                 elif spec and (spec, subj) in subjects_by_key:
                     key_matches = subjects_by_key[(spec, subj)]
                     matched_row = next((m for m in key_matches if m.get("semester_id") == sem), key_matches[0])
-                    if matched_row.get("semester_id") in VALID_SEMESTERS:
+                    if not sem and matched_row.get("semester_id") in VALID_SEMESTERS:
                         sem = str(matched_row["semester_id"])
                 elif subj in subjects_by_id:
                     matches = subjects_by_id[subj]
@@ -790,10 +897,13 @@ def plan_folder(
                         ),
                     )
                     spec = str(matched_row.get("specialization_id") or spec or "") or None
-                    if matched_row.get("semester_id") in VALID_SEMESTERS:
+                    if not sem and matched_row.get("semester_id") in VALID_SEMESTERS:
                         sem = str(matched_row["semester_id"])
                 else:
                     subj = None
+            elif not exact_match_flag:
+                spec = None
+                subj = None
 
             shared_grp = str((matched_row or {}).get("shared_group") or "").strip() or None
             shared_with = sg_map.get(shared_grp, []) if shared_grp else []
@@ -815,6 +925,10 @@ def plan_folder(
             raw_title = str(ai_obj.get("title") or fpath.stem)
             raw_title = re.sub(r"\[[—\-–\s]*([^\]]+)\]", r": \1", raw_title)
             title = " ".join(raw_title.split())[:140] or fpath.stem[:120]
+            # Never label a TP file as "Cours - ..."
+            if signals.get("is_tp") and re.match(r"^cours\s*[-:]", title, re.IGNORECASE):
+                title = re.sub(r"^cours\s*[-:]\s*", "TP - ", title, count=1, flags=re.IGNORECASE)
+
             conf = str(ai_obj.get("confidence") or "low").strip().lower()
             if conf not in {"high", "medium", "low"}:
                 conf = "low"
@@ -822,31 +936,103 @@ def plan_folder(
             reason = str(ai_obj.get("reason") or "").strip()[:220]
 
             flags = list(base_item["flags"])
+            if vision_unavailable:
+                flags.append("vision_unavailable")
+                reason = f"⚠️ تعذّر إرسال صورة الـ PDF المصوّر للنموذج — يحتاج مراجعة يدوية. {reason}".strip()[:220]
             if dup_info and dup_info["kind"] == "possible_content_duplicate":
                 flags.append("possible_content_duplicate")
                 existing_ref = dup_info["match"].get("rel_path") or dup_info["match"].get("file_name") or "ملف موجود"
                 reason = f"⚠️ احتمال تكرار في المحتوى مع ({existing_ref}). {reason}".strip()[:220]
 
+            # STRICT PRECISION GATE (Code-enforced Anti-Force-Fit checks!)
+            missing_catalog = False
+            if is_academic and subjects:
+                # Guard A: Model explicitly said not an exact catalog match, or no subject found
+                if not exact_match_flag or not matched_row or not (spec and sem and subj):
+                    missing_catalog = True
+                # Guard B: Explicit document semester contradicts chosen catalog row's semester (e.g. S4 doc forced into S1/S5!)
+                elif doc_sem and str(matched_row.get("semester_id") or "").upper() != doc_sem:
+                    missing_catalog = True
+                    reason = (
+                        f"⚠️ الملف يخص السداسي {doc_sem} ({detected_module or 'موديول غير مضاف'}) "
+                        f"وليس {matched_row.get('semester_id')} — تم منع التسكين القسري."
+                    )
+                    spec = None
+                    subj = None
+                    matched_row = None
+                    shared_grp = None
+                    shared_with = []
+                    sem = doc_sem
+                # Guard C: Explicit document cycle contradicts chosen catalog row's cycle (e.g. DEUST doc forced into Licence S5!)
+                elif detected_cycle and str(matched_row.get("cycle_id") or "").lower() != detected_cycle:
+                    missing_catalog = True
+                    reason = (
+                        f"⚠️ الملف يخص طور {detected_cycle.upper()} ({detected_module or 'موديول غير مضاف'}) "
+                        f"وليس {str(matched_row.get('cycle_id') or '').upper()} — تم منع التسكين القسري."
+                    )
+                    spec = None
+                    subj = None
+                    matched_row = None
+                    shared_grp = None
+                    shared_with = []
+                # Guard D: Detected module name contradicts chosen catalog row (e.g. Électrotechnique forced into Machines Électriques!)
+                elif detected_module and not _module_matches_catalog(detected_module, matched_row):
+                    missing_catalog = True
+                    flags.append("possible_force_fit")
+                    reason = (
+                        f"⚠️ الملف يخص «{detected_module}» ولا يطابق تماماً «{matched_row.get('name')}» — "
+                        "تم منع التسكين القسري بانتظار إضافته للكتالوج أو تأكيدك."
+                    )
+                    spec = None
+                    subj = None
+                    matched_row = None
+                    shared_grp = None
+                    shared_with = []
+
+            if missing_catalog and "missing_catalog_module" not in flags:
+                flags.append("missing_catalog_module")
+
+            quarantined_to: str | None = None
             if not is_academic:
                 status = "rejected"
-                reason = reason or "الملف لا يبدو مادة دراسية جامعية."
+                reason = reason or "الملف لا يبدو مادة دراسية جامعية خاصة بـ FST."
             elif (
                 conf == "high"
+                and exact_match_flag
+                and not missing_catalog
                 and spec
                 and sem
                 and subj
                 and "possible_content_duplicate" not in flags
+                and "vision_unavailable" not in flags
             ):
                 status = "ready"
             else:
                 status = "needs_review"
-                if not (spec and sem and subj):
+                if missing_catalog:
+                    mod_label = detected_module or "موديول غير مضاف في الكتالوج"
+                    sem_label = sem or "غير محدد"
+                    missing_groups.setdefault((sem_label, mod_label), []).append(job["fname"])
+                    if auto_quarantine_missing and use_ai and subjects and not scanning_waiting_dir:
+                        moved = _move_to_waiting_folder(fpath, root_dir, sem)
+                        if moved is not None:
+                            quarantined_to = str(moved)
+                            base_item["local_path"] = quarantined_to
+                            quarantined_count += 1
+                            reason = (
+                                f"📦 نُقل لملف الانتظار ({WAITING_DIR_NAME}/{sem or 'Autre_Manquant'}) — "
+                                f"مادة «{mod_label}» ({sem_label}) غير مضافة بعد في UniShare."
+                            )
+                    if not quarantined_to and not reason:
+                        reason = f"مادة «{mod_label}» ({sem_label}) غير موجودة بعد في الكتالوج الحالي — يحتاج مراجعة أو إضافة."
+                elif not (spec and sem and subj):
                     reason = (reason + " — يحتاج تأكيد الشعبة/السداسي/المادة.").strip(" —")
 
             cycle = sanitize_segment((filieres.get(spec or "") or {}).get("cycle_id"), "other") if spec else "other"
             item = {
                 **base_item,
                 "status": status,
+                "selected": status == "ready",
                 "flags": flags,
                 "cycle": cycle,
                 "specialization_id": spec,
@@ -854,6 +1040,8 @@ def plan_folder(
                 "subject_id": subj,
                 "shared_group": shared_grp,
                 "shared_with": shared_with,
+                "detected_module": detected_module,
+                "detected_cycle": detected_cycle,
                 "category": cat,
                 "title": title,
                 "detected_year": ai_obj.get("detected_year") or signals.get("detected_year"),
@@ -861,12 +1049,24 @@ def plan_folder(
                 "confidence": conf,
                 "reason": reason,
             }
+            if quarantined_to:
+                item["quarantined_to"] = quarantined_to
             if dup_info:
                 item["duplicate_of"] = dup_info["match"]
             counts[status] += 1
             resolved_items[num] = item
 
         plan_items = [resolved_items[n] for n in sorted(resolved_items.keys())]
+        missing_suggestions = [
+            {
+                "semester": k[0],
+                "module": k[1],
+                "count": len(v),
+                "files": v[:12],
+                "waiting_folder": str(root_dir / WAITING_DIR_NAME / (k[0] if k[0] in VALID_SEMESTERS else "Autre_Manquant")),
+            }
+            for k, v in sorted(missing_groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+        ]
 
         plan = {
             "folder": str(root_dir),
@@ -875,6 +1075,8 @@ def plan_folder(
             "remaining_in_folder": remaining_in_folder,
             "ui_page": 1,
             "counts": counts,
+            "quarantined_count": quarantined_count,
+            "missing_catalog_suggestions": missing_suggestions,
             "items": plan_items,
         }
         _save_plan(plan_path, plan)
@@ -885,7 +1087,7 @@ def plan_folder(
             "unishare",
             "plan_folder",
             ok=True,
-            detail=f"total={len(plan_items)}/{total_in_folder} ready={counts['ready']} review={counts['needs_review']} rejected={counts['rejected']}",
+            detail=f"total={len(plan_items)}/{total_in_folder} ready={counts['ready']} review={counts['needs_review']} rejected={counts['rejected']} quarantined={quarantined_count}",
             work_dir=work_dir,
         )
         batch_prefix = (
@@ -900,6 +1102,12 @@ def plan_folder(
             f"{counts['needs_review']} يحتاج مراجعة/تأكيد، "
             f"{counts['rejected']} مرفوض/مكرر."
         )
+        if missing_suggestions:
+            sug_txt = "، ".join(f"{s['semester']} — {s['module']} ({s['count']} ملف)" for s in missing_suggestions[:6])
+            if quarantined_count > 0:
+                msg += f" 📦 تم نقل {quarantined_count} ملف غير موجود في الكتالوج الحالي إلى مجلد الانتظار ({WAITING_DIR_NAME}) ويُقترح إضافتها لـ UniShare: {sug_txt}."
+            else:
+                msg += f" 💡 مواد يُقترح إضافتها لكتالوج UniShare: {sug_txt}."
         return {
             "ok": True,
             "plan_path": str(plan_path),
@@ -907,6 +1115,8 @@ def plan_folder(
             "total_in_folder": total_in_folder,
             "remaining_in_folder": remaining_in_folder,
             "counts": counts,
+            "quarantined_count": quarantined_count,
+            "missing_catalog_suggestions": missing_suggestions,
             "items": plan_items,
             "card_summary": format_plan_card_text(plan),
             "message": msg,

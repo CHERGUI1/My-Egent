@@ -16,7 +16,9 @@ from urllib.parse import urlparse
 
 MAX_INSPECT_BYTES = 80 * 1024 * 1024  # 80 MB safety cap
 SNIPPET_LIMIT = 400
-REVIEW_EXCERPT_LIMIT = 2_000
+REVIEW_EXCERPT_LIMIT = 2_400
+REVIEW_EXCERPT_LIMIT_SHORT = 4_500
+SHORT_PDF_FULL_READ_PAGES = 10
 MAX_PDF_SCAN_PAGES = 12
 MIN_MEANINGFUL_PAGE_CHARS = 35
 
@@ -32,6 +34,8 @@ _HEADER_TEXT_RE = re.compile(
 )
 _YEAR_RE = re.compile(r"\b(20[1-3]\d\s*[-/]\s*20[1-3]\d|20[1-3]\d)\b")
 _SEMESTER_RE = re.compile(r"\b(S[1-6]|semestre\s*[1-6])\b", re.IGNORECASE)
+_TP_RE = re.compile(r"\b(?:tp\s*\d*|travaux\s+pratiques|compte\s+rendu\s+tp|manipulation\s+n)\b", re.IGNORECASE)
+_CYCLE_RE = re.compile(r"\b(deust|tronc\s+commun|licence|lst|master|mst)\b", re.IGNORECASE)
 _PROF_RE = re.compile(
     r"(?:Pr\.?|Prof\.?|Professeur|Enseignant|Par[ \t]+Pr\.?)[ \t]+([A-ZÀ-ÿ][A-Za-zÀ-ÿ'\-\.]+(?:[ \t]+[A-ZÀ-ÿ][A-Za-zÀ-ÿ'\-\.]+){0,2})",
     re.IGNORECASE,
@@ -135,10 +139,22 @@ def extract_local_signals(text: str, file_name: str = "") -> dict[str, Any]:
     detected_professor = prof_match.group(1).strip(" .,:;") if prof_match else None
 
     low = combined.lower()
+    is_tp = bool(_TP_RE.search(combined))
+    detected_cycle = None
+    cyc_match = _CYCLE_RE.search(combined)
+    if cyc_match:
+        c_tok = cyc_match.group(1).lower()
+        if c_tok in {"deust", "tronc commun"} or c_tok.startswith("tronc"):
+            detected_cycle = "deust"
+        elif c_tok in {"licence", "lst"}:
+            detected_cycle = "licence"
+        elif c_tok in {"master", "mst"}:
+            detected_cycle = "master"
+
     cat_hint = None
     if any(k in low for k in ("examen", "contrôle", "controle", "rattrapage", "ds ", "cc ", "cc-", "devoir surveillé", "session normale")):
         cat_hint = "exams"
-    elif any(k in low for k in ("travaux dirigés", "travaux diriges", "série de td", "serie de td", "td n", "td1", "td2", "td3", "exercice 1")):
+    elif is_tp or any(k in low for k in ("travaux dirigés", "travaux diriges", "série de td", "serie de td", "td n", "td1", "td2", "td3", "exercice 1")):
         cat_hint = "td"
     elif any(k in low for k in ("chapitre", "sommaire", "table des matières", "polycopié", "cours de", "introduction")):
         cat_hint = "courses"
@@ -146,8 +162,10 @@ def extract_local_signals(text: str, file_name: str = "") -> dict[str, Any]:
     return {
         "detected_year": detected_year,
         "detected_semester": detected_semester,
+        "detected_cycle": detected_cycle,
         "detected_professor": detected_professor,
         "category_hint": cat_hint,
+        "is_tp": is_tp,
     }
 
 
@@ -162,6 +180,64 @@ def slice_pdf_pages(data: bytes, *, max_pages: int = 3) -> bytes:
     buf = io.BytesIO()
     writer.write(buf)
     return buf.getvalue()
+
+
+def extract_scanned_pdf_vision_payload(
+    data: bytes,
+    *,
+    max_pages: int = 3,
+    max_bytes: int = 4 * 1024 * 1024,
+) -> tuple[bytes | None, str]:
+    """Guarantee a compact visual attachment (`application/pdf` or compressed `image/jpeg`) for scanned/hybrid PDFs.
+
+    1. Try slicing up to `max_pages` (falling back to 2, then 1 page) if within `max_bytes`.
+    2. If even a 1-page PDF exceeds `max_bytes` (e.g. high-res phone scan), extract the largest
+       embedded page image via pypdf and compress/resize it cleanly via Pillow to JPEG (~150 KB).
+    """
+    candidates: list[int] = []
+    for k in (max(1, int(max_pages)), 2, 1):
+        if k <= max(1, int(max_pages)) and k not in candidates:
+            candidates.append(k)
+
+    for k in candidates:
+        try:
+            sliced = slice_pdf_pages(data, max_pages=k)
+            if sliced and len(sliced) <= max_bytes:
+                return sliced, "application/pdf"
+        except Exception:
+            break
+
+    # Fallback for huge single-page photo PDFs: extract embedded image from Page 1 & compress with Pillow
+    try:
+        from PIL import Image
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(data))
+        if not reader.pages:
+            return None, ""
+        best_img_bytes = b""
+        for p_idx in range(min(len(reader.pages), 2)):
+            for img_obj in getattr(reader.pages[p_idx], "images", []):
+                raw_img = getattr(img_obj, "data", b"") or b""
+                if len(raw_img) > len(best_img_bytes):
+                    best_img_bytes = raw_img
+            if best_img_bytes:
+                break
+        if best_img_bytes:
+            im = Image.open(io.BytesIO(best_img_bytes))
+            if im.mode not in ("RGB", "L"):
+                im = im.convert("RGB")
+            elif im.mode == "L":
+                im = im.convert("RGB")
+            im.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
+            out = io.BytesIO()
+            im.save(out, format="JPEG", quality=78, optimize=True)
+            jpeg_bytes = out.getvalue()
+            if jpeg_bytes and len(jpeg_bytes) <= max_bytes:
+                return jpeg_bytes, "image/jpeg"
+    except Exception:
+        pass
+    return None, ""
 
 
 def _inspect_pdf(data: bytes) -> dict[str, Any]:
@@ -186,10 +262,14 @@ def _inspect_pdf(data: bytes) -> dict[str, Any]:
                 if val and len(val) <= 140:
                     meta_parts.append(f"{label}: {val}")
 
-        # Smart Non-Empty Sampling:
-        # Scans up to 12 pages, skips blank/cover-only gaps, stops early once enough
-        # rich text + structural signals (module/TOC/year/category) are gathered.
-        scan_limit = min(pages, MAX_PDF_SCAN_PAGES)
+        # Adaptive Reading Strategy:
+        # - Short PDFs (1..10 pages: exams, TDs, TPs, corriges, or accidental foreign docs):
+        #   read ALL pages so nothing important (or non-FST content) on pages 3..10 is missed!
+        # - Long PDFs (>10 pages: lecture courses / polycopies):
+        #   smart sampling of Page 1 (head+tail), TOC/priority pages, and the final page.
+        is_short_pdf = pages <= SHORT_PDF_FULL_READ_PAGES
+        scan_limit = pages if is_short_pdf else min(pages, MAX_PDF_SCAN_PAGES)
+        excerpt_cap = REVIEW_EXCERPT_LIMIT_SHORT if is_short_pdf else REVIEW_EXCERPT_LIMIT
         collected: list[tuple[int, str, bool]] = []
         total_chars = 0
         page1_clean_txt = ""
@@ -207,27 +287,35 @@ def _inspect_pdf(data: bytes) -> dict[str, Any]:
             if idx == 0:
                 page1_clean_txt = clean_txt
             if len(clean_txt) < MIN_MEANINGFUL_PAGE_CHARS:
-                # Keep page 1 even if short (cover title), skip blank pages 2+
-                if idx == 0 and clean_txt:
-                    collected.append((1, clean_txt, bool(_PRIORITY_PAGE_RE.search(clean_txt))))
+                if (idx == 0 or is_short_pdf) and clean_txt:
+                    collected.append((idx + 1, clean_txt, bool(_PRIORITY_PAGE_RE.search(clean_txt))))
                     total_chars += len(clean_txt)
                 continue
             is_priority = bool(_PRIORITY_PAGE_RE.search(clean_txt))
             collected.append((idx + 1, clean_txt, is_priority))
             total_chars += len(clean_txt)
 
-            # Stop early if page 1-2 already gave rich text + strong signals
-            if len(collected) >= 2 and total_chars >= 700 and any(p[2] for p in collected):
-                break
-            if len(collected) >= 4 or total_chars >= REVIEW_EXCERPT_LIMIT:
-                break
+            if not is_short_pdf:
+                if len(collected) >= 2 and total_chars >= 700 and any(p[2] for p in collected):
+                    break
+                if len(collected) >= 4 or total_chars >= excerpt_cap:
+                    break
 
-        # Prioritize pages with TOC/module/exam keywords if we collected several
+        # For long PDFs, also peek at the last page if not already collected (often holds date/footer/module)
+        if not is_short_pdf and pages > scan_limit and len(collected) < 5:
+            try:
+                last_txt = re.sub(r"\s+", " ", reader.pages[pages - 1].extract_text() or "").strip()
+                if len(last_txt) >= MIN_MEANINGFUL_PAGE_CHARS:
+                    collected.append((pages, last_txt, bool(_PRIORITY_PAGE_RE.search(last_txt))))
+            except Exception:
+                pass
+
         sampled_pages = [p[0] for p in collected]
-        ordered = sorted(collected, key=lambda p: (not p[2], p[0]))
+        ordered = collected if is_short_pdf else sorted(collected, key=lambda p: (not p[2], p[0]))
         excerpt_blocks: list[str] = []
         if meta_parts:
             excerpt_blocks.append(" | ".join(meta_parts))
+        per_page_other = 480 if is_short_pdf else 650
         for pno, ptxt, _ in ordered:
             # Word-exported PDFs frequently store Page 1 headers/footers (Module, Filière, Année, Prof)
             # at the VERY END of the page content stream! Always keep BOTH head and tail of Page 1.
@@ -237,9 +325,9 @@ def _inspect_pdf(data: bytes) -> dict[str, Any]:
                 else:
                     chunk = f"{ptxt[:600]} ... {ptxt[-500:]}"
             else:
-                chunk = ptxt[:650]
+                chunk = ptxt[:per_page_other]
             excerpt_blocks.append(f"[Page {pno}] {chunk}")
-        review_excerpt = _clean_snippet(" \n ".join(excerpt_blocks), limit=REVIEW_EXCERPT_LIMIT)
+        review_excerpt = _clean_snippet(" \n ".join(excerpt_blocks), limit=excerpt_cap)
         snippet = _clean_snippet(" ".join(p[1] for p in collected[:2]), limit=SNIPPET_LIMIT)
 
         flags: list[str] = []
