@@ -145,7 +145,7 @@ def browser_control(
     supported = {
         "open", "open_url", "search", "search_web", "site_search", "new_tab", "close_tab",
         "list_tabs", "switch_tab", "refresh", "scroll_down", "scroll_up", "back", "history_back",
-        "extract_page", "read_page", "click", "click_text", "fill", "fill_form",
+        "extract_page", "read_page", "read_page_visual", "click", "click_text", "fill", "fill_form",
         "highlight", "clear_highlight", "ensure",
         "sniff_media", "list_media", "youtube_search", "youtube_latest", "open_video",
         "skip_ad", "video_volume_up", "video_volume_down", "set_video_volume", "fullscreen", "exit_fullscreen",
@@ -155,7 +155,7 @@ def browser_control(
 
     # Chrome-Bridge-First routing whenever a dedicated Chrome profile is configured OR extension is connected.
     chrome_only_actions = {
-        "site_search", "click", "fill", "fill_form", "highlight", "clear_highlight",
+        "site_search", "read_page_visual", "click", "fill", "fill_form", "highlight", "clear_highlight",
         "list_tabs", "switch_tab", "sniff_media", "list_media",
     }
     try:

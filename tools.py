@@ -1655,7 +1655,7 @@ TOOL_DECLARATIONS = [
 
                 "name": "browser_control",
 
-                "description": "Control or visually guide Sir inside his live dedicated Google Chrome profile (ASAMPTO) via the isolated JARVIS Chrome MV3 extension. Supports: opening URLs ('open'), searching inside the current site ('site_search'), reading ref-indexed page elements including inputs/selects/tabs/icon buttons ('read_page'), visual Co-Pilot glowing spotlight + Arabic tooltip ('highlight' with ref + label, and 'clear_highlight'), clicking ('click'/'click_text'), filling one input ('fill') or batch-filling a whole non-sensitive form ('fill_form' with fields=[{ref, value}] and optional submit_ref to highlight Submit without auto-submitting!), managing tabs ('list_tabs', 'switch_tab', 'new_tab', 'close_tab', 'back', 'refresh', 'scroll_down', 'scroll_up'), or sniffing video streams ('sniff_media', 'list_media'). Use 'search' ONLY for Google web search (use 'site_search' to search inside the current website!).",
+                "description": "Control or visually guide Sir inside his live dedicated Google Chrome profile (ASAMPTO) via the isolated JARVIS Chrome MV3 extension. Supports: opening URLs ('open'), searching inside the current site ('site_search'), reading ref-indexed page elements ('read_page'), visual Set-of-Mark page inspection ('read_page_visual' — draws numbered badges and uses Vision to verify exact Arabic/French labels of every input, dropdown, radio, and button; ALWAYS prefer 'read_page_visual' before filling multi-field forms or guiding on complex portals!), visual Co-Pilot glowing spotlight + Arabic tooltip ('highlight' with ref + label, and 'clear_highlight'), clicking ('click'/'click_text'), filling one input ('fill') or batch-filling a whole non-sensitive form ('fill_form' with fields=[{ref, value}] supporting inputs, selects, custom Angular/Material dropdowns, and radios, plus optional submit_ref to highlight Submit without auto-submitting!), managing tabs ('list_tabs', 'switch_tab', 'new_tab', 'close_tab', 'back', 'refresh', 'scroll_down', 'scroll_up'), or sniffing video streams ('sniff_media', 'list_media'). Use 'search' ONLY for Google web search (use 'site_search' to search inside the current website!).",
 
                 "parameters": {
 
@@ -1663,7 +1663,7 @@ TOOL_DECLARATIONS = [
 
                     "properties": {
 
-                        "action": {"type": "STRING", "description": "Action: 'ensure', 'open', 'site_search', 'read_page', 'highlight', 'clear_highlight', 'click', 'click_text', 'fill', 'fill_form', 'sniff_media', 'list_media', 'list_tabs', 'switch_tab', 'new_tab', 'close_tab', 'refresh', 'scroll_down', 'scroll_up', 'back', 'search', 'youtube_search', 'youtube_latest', 'extract_page'."},
+                        "action": {"type": "STRING", "description": "Action: 'ensure', 'open', 'site_search', 'read_page', 'read_page_visual', 'highlight', 'clear_highlight', 'click', 'click_text', 'fill', 'fill_form', 'sniff_media', 'list_media', 'list_tabs', 'switch_tab', 'new_tab', 'close_tab', 'refresh', 'scroll_down', 'scroll_up', 'back', 'search', 'youtube_search', 'youtube_latest', 'extract_page'."},
 
                         "target": {"type": "STRING", "description": "URL for 'open', search query for 'site_search'/'search', element ref (e.g. 'e5') or exact visible button text (e.g. 'تحميل الان' or 'Releases') for 'click'/'highlight', tab_id for 'switch_tab', or wait seconds for 'sniff_media'."},
 

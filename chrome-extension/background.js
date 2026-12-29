@@ -12,6 +12,7 @@ let reconnectTimer = null;
 
 // Per-tab last ref map: tabId -> { ref -> { frameId, selector, tag, href } }
 const refCache = new Map();
+let lastCaptureAt = 0;
 
 // Active Tab + Window Guard state during post-action window
 let guardState = null;
@@ -422,8 +423,24 @@ function injectedExtractSnapshot(maxElements, maxTextChars) {
     return false;
   }
 
-  function hasSensitiveAuthOrPayment(root) {
+  function clearStaleRefs(root) {
     const queue = [root];
+    while (queue.length) {
+      const cur = queue.shift();
+      if (!cur || !cur.querySelectorAll) continue;
+      for (const node of cur.querySelectorAll("[data-jarvis-ref]")) {
+        try { node.removeAttribute("data-jarvis-ref"); } catch {}
+      }
+      for (const node of cur.querySelectorAll("*")) {
+        if (node.shadowRoot) queue.push(node.shadowRoot);
+      }
+    }
+  }
+
+  function hasSensitiveAuthOrPayment(root) {
+    const sensitiveKw = /\b(otp|cvv|cvc|card.?num|expir|mot.?de.?passe)\b|كلمة.?السر|رمز.?التحقق/i;
+    const queue = [root];
+    let singleCharInputs = 0;
     while (queue.length) {
       const cur = queue.shift();
       if (!cur || !cur.querySelectorAll) continue;
@@ -435,6 +452,14 @@ function injectedExtractSnapshot(maxElements, maxTextChars) {
         if (t === "password" || ac === "one-time-code" || ac.startsWith("cc-")) {
           return true;
         }
+        const sig = `${inp.name || ""} ${inp.id || ""} ${inp.placeholder || ""} ${inp.getAttribute("aria-label") || ""}`;
+        if (sensitiveKw.test(sig)) {
+          return true;
+        }
+        if ((t === "text" || t === "tel" || t === "number" || !t) && inp.getAttribute("maxlength") === "1") {
+          singleCharInputs += 1;
+          if (singleCharInputs >= 4) return true;
+        }
       }
       const all = cur.querySelectorAll("*");
       for (const node of all) {
@@ -444,59 +469,233 @@ function injectedExtractSnapshot(maxElements, maxTextChars) {
     return false;
   }
 
-  function getAccessibleName(el) {
-    // Standard W3C ARIA accessible-name resolution (general across all frameworks/sites)
+  function extractLabelText(node) {
+    if (!node) return "";
+    // Clone-free extraction that skips validation errors, nested inputs/selects, and options
+    let parts = [];
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = walker.nextNode())) {
+      const p = n.parentElement;
+      if (!p) continue;
+      if (p.closest("input, select, textarea, option, button, script, style, .mat-error, .invalid-feedback, .error, .text-danger, [role='alert'], mat-error, mat-hint")) continue;
+      const st = window.getComputedStyle(p);
+      if (!st || st.display === "none" || st.visibility === "hidden") continue;
+      const t = (n.nodeValue || "").replace(/\s+/g, " ").trim();
+      if (t) parts.push(t);
+    }
+    return parts.join(" ").replace(/\s+/g, " ").trim();
+  }
+
+  function isMeaningfulLabel(s) {
+    const t = String(s || "").replace(/\s+/g, " ").trim();
+    if (!t || t.length > 90) return false;
+    // Reject pure punctuation/asterisks like "*", "* *", ":", "-" and validation errors
+    if (!/[a-zA-Z0-9\u0600-\u06FF\u00C0-\u024F]/.test(t)) return false;
+    if (/^(الرجاء|please|invalid|required|champ obligatoire)/i.test(t)) return false;
+    return true;
+  }
+
+  function cleanLabelText(s) {
+    return String(s || "").replace(/(\s*\*+)+$/g, "").replace(/^\*+\s*/g, "").replace(/\s+/g, " ").trim();
+  }
+
+  function findFormFieldLabelWithSource(el) {
+    // 1. Standard HTMLInputElement.labels / explicit label[for] / wrapping <label>
+    if (el.labels && el.labels.length) {
+      const lblText = Array.from(el.labels).map((l) => extractLabelText(l)).filter(Boolean).join(" ").trim();
+      if (isMeaningfulLabel(lblText)) return { text: cleanLabelText(lblText), source: "explicit" };
+    }
+    if (el.id) {
+      try {
+        const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        const t = extractLabelText(lbl);
+        if (isMeaningfulLabel(t)) return { text: cleanLabelText(t), source: "explicit" };
+      } catch {}
+    }
+    const wrapLbl = el.closest("label");
+    if (wrapLbl) {
+      const t = extractLabelText(wrapLbl);
+      if (isMeaningfulLabel(t)) return { text: cleanLabelText(t), source: "explicit" };
+    }
+
+    const elType = (el.getAttribute("type") || "").toLowerCase();
+    const isChoice = el.tagName.toLowerCase() === "input" && (elType === "radio" || elType === "checkbox");
+    if (isChoice) {
+      // Radio/checkbox labels are commonly placed right after or right before the input
+      for (const sib of [el.nextElementSibling, el.previousElementSibling]) {
+        if (sib && !sib.matches("input, select, textarea, button") && !sib.querySelector("input, select, textarea")) {
+          const st = extractLabelText(sib);
+          if (isMeaningfulLabel(st) && st.length <= 50) return { text: cleanLabelText(st), source: "heuristic" };
+        }
+      }
+    }
+
+    // 2. Single-field container & preceding-sibling label discovery (Angular Material, Bootstrap, React, Tailwind)
+    const fieldSel = isChoice
+      ? "input[type='radio'], input[type='checkbox'], mat-radio-button, mat-checkbox"
+      : "input:not([type='hidden']):not([type='radio']):not([type='checkbox']), select, textarea, mat-select, ng-select, p-dropdown";
+    let cur = el;
+    for (let depth = 0; depth < 6 && cur && cur.parentElement; depth++) {
+      const parent = cur.parentElement;
+      const pTag = parent.tagName.toLowerCase();
+      if (pTag === "form" || pTag === "body" || pTag === "html") break;
+
+      // Walk backwards across preceding siblings (skipping pure "*" required-marker spans!)
+      let prev = cur.previousElementSibling;
+      let steps = 0;
+      while (prev && steps < 4) {
+        if (prev.matches("input, select, textarea, button, form") || prev.querySelector(fieldSel)) break;
+        const pt = extractLabelText(prev);
+        if (isMeaningfulLabel(pt)) {
+          return { text: cleanLabelText(pt), source: "heuristic" };
+        }
+        prev = prev.previousElementSibling;
+        steps += 1;
+      }
+
+      // If parent wraps ONLY this single field (e.g. .form-group, mat-form-field, .col-md-6, td)
+      const fieldsInParent = parent.querySelectorAll(fieldSel).length;
+      if (fieldsInParent <= 1) {
+        const explicitLbls = parent.querySelectorAll("label, mat-label, .mat-form-field-label, .form-label, .control-label, .field-label, legend, [class*='label' i]");
+        for (const explicitLbl of explicitLbls) {
+          if (explicitLbl.contains(el)) continue;
+          const lt = extractLabelText(explicitLbl);
+          if (isMeaningfulLabel(lt)) return { text: cleanLabelText(lt), source: "heuristic" };
+        }
+        // Check non-error text directly inside this single-field wrapper
+        const containerText = extractLabelText(parent);
+        if (isMeaningfulLabel(containerText)) {
+          return { text: cleanLabelText(containerText), source: "heuristic" };
+        }
+      } else {
+        // Multi-field row/group (e.g. Day/Month/Year): stop walking up so we don't steal sibling labels
+        break;
+      }
+      cur = parent;
+    }
+    return { text: "", source: "none" };
+  }
+
+  function findRadioGroupLabel(el) {
+    const grp = el.closest("[role='radiogroup'], mat-radio-group, fieldset");
+    if (!grp) return "";
+    const aria = (grp.getAttribute("aria-label") || "").trim();
+    if (isMeaningfulLabel(aria)) return cleanLabelText(aria);
+    const lblBy = (grp.getAttribute("aria-labelledby") || "").trim();
+    if (lblBy) {
+      const ref = document.getElementById(lblBy.split(/\s+/)[0]);
+      if (ref) {
+        const t = extractLabelText(ref);
+        if (isMeaningfulLabel(t)) return cleanLabelText(t);
+      }
+    }
+    let cur = grp;
+    for (let depth = 0; depth < 3 && cur; depth++) {
+      const leg = cur.querySelector("legend, label, mat-label, [class*='label' i]");
+      if (leg && !leg.contains(el) && !leg.closest("mat-radio-button")) {
+        const t = extractLabelText(leg);
+        if (isMeaningfulLabel(t) && t.length <= 60) return cleanLabelText(t);
+      }
+      let prev = cur.previousElementSibling;
+      let steps = 0;
+      while (prev && steps < 3) {
+        if (prev.querySelector("input, select, textarea, mat-radio-button")) break;
+        const t = extractLabelText(prev);
+        if (isMeaningfulLabel(t) && t.length <= 60) return cleanLabelText(t);
+        prev = prev.previousElementSibling;
+        steps += 1;
+      }
+      cur = cur.parentElement;
+      if (!cur || cur.querySelectorAll("mat-radio-group, [role='radiogroup']").length > 1) break;
+    }
+    return "";
+  }
+
+  function getAccessibleNameWithSource(el) {
+    // Standard W3C ARIA accessible-name resolution + general form-field label discovery
     const labelledBy = (el.getAttribute("aria-labelledby") || "").trim();
     if (labelledBy) {
       const parts = labelledBy.split(/\s+/).map((id) => {
         const ref = document.getElementById(id);
         return ref ? (ref.innerText || ref.textContent || "").trim() : "";
       }).filter(Boolean);
-      if (parts.length) return parts.join(" ").replace(/\s+/g, " ").trim();
+      if (parts.length) return { text: parts.join(" ").replace(/\s+/g, " ").trim(), source: "explicit" };
     }
-    const directAria = (el.getAttribute("aria-label") || "").trim();
-    const visibleText = (el.innerText || "").replace(/\s+/g, " ").trim();
-    if (visibleText) return visibleText;
-    if (directAria) return directAria;
     const tag = el.tagName.toLowerCase();
-    if ((tag === "input" || tag === "textarea" || tag === "select") && el.id) {
-      try {
-        const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-        if (lbl && (lbl.innerText || "").trim()) return lbl.innerText.replace(/\s+/g, " ").trim();
-      } catch {}
+    const role = (el.getAttribute("role") || "").toLowerCase();
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    const isFormField = tag === "input" || tag === "textarea" || tag === "select" || tag === "mat-select" || tag === "ng-select" || tag === "p-dropdown" || role === "combobox";
+    const isRadioOrCheck = (tag === "input" && (type === "radio" || type === "checkbox")) || tag === "mat-radio-button" || tag === "mat-checkbox" || role === "radio" || role === "checkbox";
+
+    const directAria = (el.getAttribute("aria-label") || "").trim();
+    if (isRadioOrCheck) {
+      const innerTxt = (el.innerText || "").replace(/\s+/g, " ").trim();
+      const lblInfo = innerTxt ? { text: innerTxt, source: "explicit" } : (directAria ? { text: directAria, source: "explicit" } : findFormFieldLabelWithSource(el));
+      const grpText = findRadioGroupLabel(el);
+      if (grpText && lblInfo.text && !lblInfo.text.includes(grpText)) return { text: `${grpText}: ${lblInfo.text}`, source: lblInfo.source };
+      if (lblInfo.text) return lblInfo;
     }
-    if (tag === "input" || tag === "textarea" || tag === "select") {
-      const wrapLbl = el.closest("label");
-      if (wrapLbl && (wrapLbl.innerText || "").trim()) return wrapLbl.innerText.replace(/\s+/g, " ").trim();
+    if (!isFormField) {
+      const visibleText = (el.innerText || "").replace(/\s+/g, " ").trim();
+      if (visibleText) return { text: visibleText, source: "explicit" };
+    }
+    if (directAria) return { text: directAria, source: "explicit" };
+    if (isFormField) {
+      const fieldLabel = findFormFieldLabelWithSource(el);
+      if (fieldLabel.text) return fieldLabel;
     }
     const attrFallback = (el.getAttribute("placeholder") || el.getAttribute("title") || "").trim();
-    if (attrFallback) return attrFallback.replace(/\s+/g, " ").trim();
+    if (attrFallback) return { text: attrFallback.replace(/\s+/g, " ").trim(), source: "attr_fallback" };
     // Descendant accessible label (icon buttons, image links, SVG icons on any modern web app)
     const descAria = el.querySelector("[aria-label], img[alt], svg title");
     if (descAria) {
       const d = descAria.getAttribute("aria-label") || descAria.getAttribute("alt") || descAria.textContent || "";
-      if (d.trim()) return d.replace(/\s+/g, " ").trim();
+      if (d.trim()) return { text: d.replace(/\s+/g, " ").trim(), source: "explicit" };
     }
-    return (el.getAttribute("name") || "").trim();
+    const ctrlAttr = (el.getAttribute("formcontrolname") || el.getAttribute("ng-reflect-name") || el.getAttribute("name") || el.getAttribute("data-testid") || "").trim();
+    if (ctrlAttr) return { text: ctrlAttr, source: "attr_fallback" };
+    return { text: "", source: "none" };
   }
 
   function collectElements(root, out) {
     const interactiveSel =
-      "input, textarea, select, button, a, video, summary, [onclick], [role='button'], [role='searchbox'], [role='link'], [role='tab'], [role='menuitem'], [role='checkbox'], [role='switch'], [role='combobox'], [contenteditable='true']";
+      "input, textarea, select, mat-select, ng-select, p-dropdown, mat-radio-button, mat-checkbox, mat-option, .ng-option, .p-dropdown-item, button, a, video, summary, [onclick], [role='button'], [role='searchbox'], [role='link'], [role='tab'], [role='menuitem'], [role='option'], [role='checkbox'], [role='radio'], [role='switch'], [role='combobox'], [contenteditable='true']";
     const seen = new Set();
     const vh = window.innerHeight || 900;
+    const vw = window.innerWidth || 1280;
 
     function scanNode(el, inModal) {
-      if (seen.has(el) || isHidden(el)) return;
-      seen.add(el);
+      if (seen.has(el)) return;
       const tag = el.tagName.toLowerCase();
       const type = (el.getAttribute("type") || "").toLowerCase();
+      const role = (el.getAttribute("role") || "").toLowerCase();
       if (tag === "input" && (type === "password" || type === "hidden")) return;
-      const text = getAccessibleName(el);
+
+      // Custom styled radio/checkbox wrappers (e.g. Angular mat-radio-button / Bootstrap custom-control)
+      if (tag === "mat-radio-button" || tag === "mat-checkbox") {
+        if (isHidden(el)) return;
+        for (const inner of el.querySelectorAll("input")) seen.add(inner);
+      } else if (tag === "input" && (type === "radio" || type === "checkbox") && isHidden(el)) {
+        // Native hidden radio/checkbox whose <label> is visible
+        const visLbl = el.closest("label") || (el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null);
+        if (!visLbl || isHidden(visLbl)) return;
+      } else if (isHidden(el)) {
+        return;
+      }
+
+      seen.add(el);
+      const nameInfo = getAccessibleNameWithSource(el);
+      const text = nameInfo.text;
+      const labelSource = nameInfo.source;
       const href = tag === "a" ? (el.href || "") : "";
-      if (!text && tag !== "input" && tag !== "select" && tag !== "textarea" && tag !== "video") return;
-      const rect = el.getBoundingClientRect();
-      const inViewport = rect.bottom > 0 && rect.top < vh && rect.width >= 8 && rect.height >= 8;
+      const isControl = tag === "input" || tag === "select" || tag === "textarea" || tag === "mat-select" || tag === "ng-select" || tag === "p-dropdown" || tag === "mat-radio-button" || tag === "mat-checkbox" || role === "radio" || role === "checkbox" || role === "combobox";
+      if (!text && !isControl && tag !== "video") return;
+      const rectEl = (tag === "input" && (type === "radio" || type === "checkbox") && isHidden(el))
+        ? (el.closest("label") || el.parentElement || el)
+        : el;
+      const rect = rectEl.getBoundingClientRect();
+      const inViewport = rect.bottom > 2 && rect.top < vh - 2 && rect.right > 2 && rect.left < vw - 2 && rect.width >= 8 && rect.height >= 8;
       const inChromeNav = Boolean(el.closest("header, nav, footer, [role='navigation'], [role='banner']"));
       const isActionText = /download|تحميل|تنزيل|play|watch|تشغيل|مشاهدة|بحث|search|create|new|add|save|submit|select|upload|edit|delete|next|continue|apply|confirm|إنشاء|جديد|إضافة|حفظ|اختيار|تعديل|إرسال|متابعة/i.test(text);
 
@@ -504,7 +703,8 @@ function injectedExtractSnapshot(maxElements, maxTextChars) {
       if (!inModal) {
         if (tag === "input" && (type === "search" || /search|بحث|ابحث|query|^s$|^q$/i.test(`${el.name} ${el.id} ${el.placeholder} ${el.getAttribute("aria-label") || ""}`))) {
           priority = 0;
-        } else if (inViewport && !inChromeNav && (tag === "button" || tag === "video" || tag === "select" || tag === "textarea" || isActionText)) {
+        } else if (inViewport && !inChromeNav && (isControl || tag === "button" || tag === "video" || isActionText)) {
+          // Keep all visible form controls (input, select, radio, textarea) in the SAME priority tier so natural top-to-bottom form order is preserved!
           priority = 1;
         } else if (inViewport && isActionText) {
           priority = 2;
@@ -512,27 +712,62 @@ function injectedExtractSnapshot(maxElements, maxTextChars) {
           priority = 2;
         } else if (inViewport) {
           priority = 3;
-        } else if (!inChromeNav && isActionText) {
+        } else if (!inChromeNav && (isControl || isActionText)) {
           priority = 3;
         } else {
           priority = 4;
         }
       }
+
+      // Extract safe select option previews & current non-sensitive field value
+      let options = undefined;
+      let optionCount = undefined;
+      let currentValue = "";
+      const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+      const safeForValue = type !== "password" && ac !== "one-time-code" && !ac.startsWith("cc-");
+      if (tag === "select") {
+        const opts = Array.from(el.options || [])
+          .map((o) => (o.textContent || "").replace(/\s+/g, " ").trim())
+          .filter(Boolean);
+        optionCount = opts.length;
+        options = opts.slice(0, 15);
+        if (safeForValue && el.selectedIndex >= 0 && el.options[el.selectedIndex]) {
+          currentValue = (el.options[el.selectedIndex].textContent || "").replace(/\s+/g, " ").trim().slice(0, 60);
+        }
+      } else if (safeForValue && (tag === "mat-select" || tag === "ng-select" || tag === "p-dropdown")) {
+        const valNode = el.querySelector(".mat-select-value-text, .ng-value-label, .p-dropdown-label");
+        const vtxt = (valNode ? valNode.innerText : el.innerText || "").replace(/\s+/g, " ").trim();
+        if (vtxt && vtxt !== text) currentValue = vtxt.slice(0, 60);
+      } else if (safeForValue && (tag === "input" || tag === "textarea")) {
+        if (type === "radio" || type === "checkbox") {
+          if (el.checked) currentValue = "checked";
+        } else if (el.value) {
+          currentValue = String(el.value).trim().slice(0, 60);
+        }
+      }
+
       out.push({
         el,
         priority,
+        inViewport,
+        isControl,
+        inChromeNav,
         tag,
-        type,
+        type: type || (tag === "mat-radio-button" || role === "radio" ? "radio" : (tag === "mat-checkbox" || role === "checkbox" ? "checkbox" : "")),
         text: (inModal ? `[Dialog] ${text}` : text).slice(0, 120),
+        labelSource,
         placeholder: (el.getAttribute("placeholder") || "").slice(0, 80),
         href: href.startsWith("http") ? href.slice(0, 300) : "",
+        value: currentValue,
+        options,
+        optionCount,
         cx: Math.round(rect.left + rect.width / 2),
         cy: Math.round(rect.top + rect.height / 2)
       });
     }
 
-    // 1. Modal-First Priority: any open visible dialog/modal/drawer gets top priority (-1) ahead of dimmed background!
-    const dialogs = Array.from(document.querySelectorAll("[role='dialog'], [aria-modal='true'], dialog[open]")).filter((d) => !isHidden(d));
+    // 1. Modal-First Priority: any open visible dialog/modal/drawer/dropdown overlay gets top priority (-1)!
+    const dialogs = Array.from(document.querySelectorAll("[role='dialog'], [aria-modal='true'], dialog[open], [role='listbox'], .cdk-overlay-pane, .ng-dropdown-panel, .p-dropdown-panel, .ui-dropdown-panel")).filter((d) => !isHidden(d));
     for (const dlg of dialogs) {
       for (const el of dlg.querySelectorAll(interactiveSel)) {
         scanNode(el, true);
@@ -571,9 +806,11 @@ function injectedExtractSnapshot(maxElements, maxTextChars) {
     return chunks.join(" ").slice(0, maxTextChars);
   }
 
+  clearStaleRefs(document);
   const sensitive = hasSensitiveAuthOrPayment(document);
   const rawEls = [];
   collectElements(document, rawEls);
+  const offscreenControlCount = rawEls.filter((item) => item.isControl && !item.inViewport).length;
   rawEls.sort((a, b) => a.priority - b.priority);
   const chosen = rawEls.slice(0, maxElements);
 
@@ -592,18 +829,214 @@ function injectedExtractSnapshot(maxElements, maxTextChars) {
       tag: item.tag,
       type: item.type,
       text: item.text,
+      labelSource: item.labelSource,
+      inViewport: item.inViewport,
+      isControl: item.isControl,
+      inChromeNav: item.inChromeNav,
       placeholder: item.placeholder,
-      href: item.href
+      href: item.href,
+      value: item.value || "",
+      options: item.options,
+      optionCount: item.optionCount
     });
   }
+
+  const scrollY = Math.round(window.scrollY || document.documentElement.scrollTop || 0);
+  const viewportHeight = Math.round(window.innerHeight || 900);
+  const scrollHeight = Math.round((document.documentElement && document.documentElement.scrollHeight) || viewportHeight);
 
   return {
     url: location.href,
     title: document.title || "",
     sensitive,
     elements: results,
-    text: extractVisibleText(document.body || document.documentElement)
+    text: extractVisibleText(document.body || document.documentElement),
+    viewport: {
+      scroll_y: scrollY,
+      scroll_height: scrollHeight,
+      viewport_height: viewportHeight,
+      has_more_below: (scrollY + viewportHeight) < (scrollHeight - 40),
+      offscreen_control_count: offscreenControlCount
+    }
   };
+}
+
+function injectedRenderSoMBadges(badgeItems) {
+  function findInShadow(root, localId) {
+    const queue = [root];
+    while (queue.length) {
+      const cur = queue.shift();
+      if (!cur || !cur.querySelector) continue;
+      const hit = cur.querySelector(`[data-jarvis-ref="${localId}"]`);
+      if (hit) return hit;
+      for (const n of cur.querySelectorAll("*")) {
+        if (n.shadowRoot) queue.push(n.shadowRoot);
+      }
+    }
+    return null;
+  }
+
+  const HOST_ID = "jarvis-som-badges-host";
+  const MASK_ID = "jarvis-som-pii-mask";
+
+  if (window.__jarvisSomCleanup) {
+    try { window.__jarvisSomCleanup(); } catch {}
+  }
+
+  // Temporarily hide Co-Pilot highlight overlay so it never obscures badges
+  const prevHighlight = document.getElementById("jarvis-copilot-highlight-host");
+  let prevHighlightDisplay = "";
+  if (prevHighlight) {
+    prevHighlightDisplay = prevHighlight.style.display || "";
+    prevHighlight.style.display = "none";
+  }
+
+  // Privacy invariant: mask typed values inside inputs/textareas during ~100ms capture so zero PII leaves PC!
+  const maskStyle = document.createElement("style");
+  maskStyle.id = MASK_ID;
+  maskStyle.textContent = `
+    input:not([type="button"]):not([type="submit"]):not([type="reset"]),
+    textarea {
+      color: transparent !important;
+      text-shadow: none !important;
+      caret-color: transparent !important;
+    }
+  `;
+  (document.head || document.documentElement).appendChild(maskStyle);
+
+  const host = document.createElement("div");
+  host.id = HOST_ID;
+  host.style.cssText = "position:fixed;inset:0;z-index:2147483647;pointer-events:none;overflow:hidden;";
+  const shadow = host.attachShadow({ mode: "open" });
+
+  const style = document.createElement("style");
+  style.textContent = `
+    .box {
+      position: fixed;
+      border: 1.5px solid #0284c7;
+      border-radius: 4px;
+      background: transparent;
+      box-sizing: border-box;
+      pointer-events: none;
+    }
+    .badge {
+      position: fixed;
+      height: 15px;
+      min-width: 17px;
+      padding: 0 4px;
+      border-radius: 4px;
+      background: #090d16;
+      color: #ffffff;
+      border: 1.5px solid #38bdf8;
+      font-family: ui-monospace, Consolas, "Courier New", monospace;
+      font-size: 10px;
+      font-weight: 800;
+      line-height: 13px;
+      text-align: center;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+      box-sizing: border-box;
+      pointer-events: none;
+    }
+  `;
+  shadow.appendChild(style);
+
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 900;
+  const placed = [];
+
+  function overlaps(a, b) {
+    return !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+  }
+
+  let renderedCount = 0;
+  for (const item of badgeItems || []) {
+    const el = findInShadow(document, item.localId);
+    if (!el) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 6 || r.height < 6 || r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
+
+    const box = document.createElement("div");
+    box.className = "box";
+    box.style.left = `${Math.max(0, Math.round(r.left))}px`;
+    box.style.top = `${Math.max(0, Math.round(r.top))}px`;
+    box.style.width = `${Math.max(8, Math.round(r.width))}px`;
+    box.style.height = `${Math.max(8, Math.round(r.height))}px`;
+    shadow.appendChild(box);
+
+    const numStr = String(item.num);
+    const badgeW = Math.max(18, numStr.length * 7 + 8);
+    const badgeH = 15;
+    const dir = (window.getComputedStyle(el).direction || document.dir || "ltr").toLowerCase();
+    const isSmall = r.width < 55 || r.height < 22;
+
+    // Anchor inside trailing empty edge (left-inside for RTL, right-inside for LTR) so floating labels are never covered!
+    let bx = isSmall
+      ? Math.round(r.left)
+      : (dir === "rtl" ? Math.round(r.left + 3) : Math.round(r.right - badgeW - 3));
+    let by = isSmall
+      ? Math.round(r.bottom - badgeH + 4)
+      : Math.round(r.top + Math.max(1, (r.height - badgeH) / 2));
+
+    bx = Math.max(2, Math.min(vw - badgeW - 2, bx));
+    by = Math.max(2, Math.min(vh - badgeH - 2, by));
+
+    let cand = { left: bx, top: by, right: bx + badgeW, bottom: by + badgeH };
+    for (let attempt = 0; attempt < 6; attempt++) {
+      if (!placed.some((p) => overlaps(cand, p))) break;
+      const ny = Math.max(2, Math.min(vh - badgeH - 2, cand.top + (attempt % 2 === 0 ? 16 : -16)));
+      const nx = Math.max(2, Math.min(vw - badgeW - 2, cand.left + (attempt >= 2 ? 20 : 0)));
+      cand = { left: nx, top: ny, right: nx + badgeW, bottom: ny + badgeH };
+    }
+    placed.push(cand);
+
+    const badge = document.createElement("div");
+    badge.className = "badge";
+    badge.textContent = numStr;
+    badge.style.left = `${cand.left}px`;
+    badge.style.top = `${cand.top}px`;
+    shadow.appendChild(badge);
+    renderedCount += 1;
+  }
+
+  document.documentElement.appendChild(host);
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    try { clearTimeout(failsafeTimer); } catch {}
+    try { host.remove(); } catch {}
+    try { maskStyle.remove(); } catch {}
+    if (prevHighlight) {
+      try { prevHighlight.style.display = prevHighlightDisplay; } catch {}
+    }
+    if (window.__jarvisSomCleanup === cleanup) {
+      delete window.__jarvisSomCleanup;
+    }
+  };
+  // 6s failsafe self-destruct so badges NEVER stick on screen if MV3 service worker restarts
+  const failsafeTimer = setTimeout(cleanup, 6000);
+  window.__jarvisSomCleanup = cleanup;
+
+  // Wait double-rAF + 40ms so Chrome paints & commits the badges to the GPU compositor before captureVisibleTab
+  return new Promise((resolve) => {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        setTimeout(() => resolve({ ok: true, rendered: renderedCount }), 40);
+      });
+    });
+  });
+}
+
+function injectedClearSoMBadges() {
+  if (window.__jarvisSomCleanup) {
+    try { window.__jarvisSomCleanup(); } catch {}
+  }
+  const h = document.getElementById("jarvis-som-badges-host");
+  if (h) try { h.remove(); } catch {}
+  const m = document.getElementById("jarvis-som-pii-mask");
+  if (m) try { m.remove(); } catch {}
+  return { ok: true };
 }
 
 async function injectedSiteSearch(queryText) {
@@ -1036,7 +1469,7 @@ function injectedClearHighlight() {
   return { ok: true, cleared: true };
 }
 
-function injectedFillForm(fieldSpecs) {
+async function injectedFillForm(fieldSpecs) {
   function findInShadow(root, localId) {
     const queue = [root];
     while (queue.length) {
@@ -1049,6 +1482,52 @@ function injectedFillForm(fieldSpecs) {
       }
     }
     return null;
+  }
+
+  function isVisibleOpt(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const st = window.getComputedStyle(node);
+    if (!st || st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") < 0.05) return false;
+    const r = node.getBoundingClientRect();
+    return r.width >= 4 && r.height >= 4;
+  }
+
+  const norm = (s) =>
+    String(s || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[أإآ]/g, "ا")
+      .replace(/ة/g, "ه")
+      .replace(/ى/g, "ي")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function findVisibleDropdownOptions() {
+    const panelSel = "[role='listbox'], .cdk-overlay-pane, .ng-dropdown-panel, .p-dropdown-panel, .ui-dropdown-panel, .dropdown-menu.show";
+    const optSel = "[role='option'], mat-option, .ng-option, .p-dropdown-item, .ui-dropdown-item, .ui-dropdown-items li, .p-dropdown-items li";
+    const opts = [];
+    const seen = new Set();
+    for (const panel of document.querySelectorAll(panelSel)) {
+      if (!isVisibleOpt(panel)) continue;
+      for (const o of panel.querySelectorAll(optSel)) {
+        if (!seen.has(o) && isVisibleOpt(o)) {
+          seen.add(o);
+          opts.push(o);
+        }
+      }
+    }
+    if (!opts.length) {
+      for (const o of document.querySelectorAll(optSel)) {
+        if (!seen.has(o) && isVisibleOpt(o)) {
+          seen.add(o);
+          opts.push(o);
+        }
+      }
+    }
+    return opts;
   }
 
   const filled = [];
@@ -1074,14 +1553,31 @@ function injectedFillForm(fieldSpecs) {
     const rawVal = String(spec.value ?? "");
     try {
       el.scrollIntoView({ block: "center", inline: "center" });
-      el.focus();
+      try { el.focus(); } catch {}
+      const role = (el.getAttribute("role") || "").toLowerCase();
+      const isCustomDropdown =
+        tag === "mat-select" ||
+        tag === "ng-select" ||
+        tag === "p-dropdown" ||
+        role === "combobox" ||
+        (el.getAttribute("aria-haspopup") || "").toLowerCase() === "listbox";
+
       if (tag === "select") {
         let matched = "";
-        const needle = rawVal.trim().toLowerCase();
-        for (const opt of Array.from(el.options || [])) {
-          if (String(opt.value || "").toLowerCase() === needle || String(opt.textContent || "").trim().toLowerCase() === needle || String(opt.textContent || "").trim().toLowerCase().includes(needle)) {
+        const needle = norm(rawVal);
+        const opts = Array.from(el.options || []);
+        for (const opt of opts) {
+          if (norm(opt.value) === needle || norm(opt.textContent) === needle) {
             matched = opt.value;
             break;
+          }
+        }
+        if (matched === "") {
+          for (const opt of opts) {
+            if (norm(opt.textContent).includes(needle) || (needle.length >= 2 && norm(opt.value).includes(needle))) {
+              matched = opt.value;
+              break;
+            }
           }
         }
         if (matched !== "") {
@@ -1092,23 +1588,86 @@ function injectedFillForm(fieldSpecs) {
           if (el._valueTracker) el._valueTracker.setValue(prev);
           el.dispatchEvent(new Event("input", { bubbles: true }));
           el.dispatchEvent(new Event("change", { bubbles: true }));
-          filled.push({ ref: spec.ref, value: el.value });
+          el.dispatchEvent(new Event("blur", { bubbles: true }));
+          filled.push({ ref: spec.ref, value: (el.options[el.selectedIndex] && el.options[el.selectedIndex].textContent || el.value || "").trim().slice(0, 60) });
         } else {
-          skipped.push({ ref: spec.ref, reason: "option_not_found" });
+          const avail = opts.map((o) => (o.textContent || "").replace(/\s+/g, " ").trim()).filter(Boolean).slice(0, 15);
+          skipped.push({ ref: spec.ref, reason: "option_not_found", available_options: avail });
         }
+      } else if (isCustomDropdown) {
+        // Generic ARIA/Angular Material/PrimeNG (legacy .ui-* & modern .p-*)/ng-select dropdown handler
+        const trigger =
+          el.querySelector(".mat-select-trigger, .ng-select-container, .p-dropdown-trigger, .ui-dropdown-trigger, .p-dropdown, .ui-dropdown") ||
+          el;
+        trigger.click();
+        let opts = [];
+        for (let t = 0; t < 20; t++) {
+          await wait(50);
+          opts = findVisibleDropdownOptions();
+          if (opts.length) break;
+          if (t === 4) {
+            // Fallback click on label/root if trigger arrow alone didn't open it
+            const alt = el.querySelector(".ui-dropdown-label, .p-dropdown-label") || el;
+            if (alt !== trigger) alt.click();
+          }
+        }
+        // Optional search/filter input inside ng-select / PrimeNG / searchable combobox
+        const filterInp =
+          el.querySelector("input:not([type='hidden'])") ||
+          document.querySelector(".cdk-overlay-pane input, .ng-dropdown-panel input, .p-dropdown-filter, .ui-dropdown-filter");
+        if (filterInp && isVisibleOpt(filterInp)) {
+          const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
+          if (proto && proto.set) proto.set.call(filterInp, rawVal);
+          else filterInp.value = rawVal;
+          filterInp.dispatchEvent(new Event("input", { bubbles: true }));
+          await wait(250);
+          const refreshed = findVisibleDropdownOptions();
+          if (refreshed.length) opts = refreshed;
+        }
+        const needle = norm(rawVal);
+        let hit = opts.find((o) => norm(o.innerText || o.textContent) === needle);
+        if (!hit && needle.length >= 2) {
+          hit = opts.find((o) => norm(o.innerText || o.textContent).includes(needle));
+        }
+        if (hit) {
+          hit.click();
+          // Allow cascading dependent dropdowns (e.g. Country -> City -> Municipality) time to fetch/render
+          await wait(320);
+          filled.push({ ref: spec.ref, value: (hit.innerText || hit.textContent || rawVal).replace(/\s+/g, " ").trim().slice(0, 60) });
+        } else {
+          const avail = opts.map((o) => (o.innerText || o.textContent || "").replace(/\s+/g, " ").trim()).filter(Boolean).slice(0, 15);
+          try {
+            document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
+            el.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
+          } catch {}
+          skipped.push({ ref: spec.ref, reason: "option_not_found", available_options: avail });
+        }
+      } else if (tag === "mat-radio-button" || tag === "mat-checkbox" || role === "radio" || role === "checkbox") {
+        const low = rawVal.trim().toLowerCase();
+        const wantFalse = ["false", "0", "no", "off", "unchecked", "لا"].includes(low);
+        if (!wantFalse) {
+          const clickTarget = el.querySelector("label, input") || el;
+          clickTarget.click();
+        }
+        filled.push({ ref: spec.ref, value: wantFalse ? "false" : "selected" });
       } else if (tag === "input" && (type === "checkbox" || type === "radio")) {
-        const want = ["true", "1", "yes", "on", "checked", "نعم"].includes(rawVal.trim().toLowerCase());
-        const prev = el.checked;
+        const low = rawVal.trim().toLowerCase();
+        const want = !["false", "0", "no", "off", "unchecked", "لا"].includes(low);
         if (el.checked !== want) {
-          const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "checked");
-          if (proto && proto.set) proto.set.call(el, want);
-          else el.checked = want;
-          if (el._valueTracker) el._valueTracker.setValue(String(prev));
-          el.dispatchEvent(new Event("input", { bubbles: true }));
-          el.dispatchEvent(new Event("change", { bubbles: true }));
+          const clickTarget = (el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null) || el.closest("label") || el;
+          clickTarget.click();
+          if (el.checked !== want) {
+            const prev = el.checked;
+            const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "checked");
+            if (proto && proto.set) proto.set.call(el, want);
+            else el.checked = want;
+            if (el._valueTracker) el._valueTracker.setValue(String(prev));
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            el.dispatchEvent(new Event("change", { bubbles: true }));
+          }
         }
         filled.push({ ref: spec.ref, value: String(el.checked) });
-      } else {
+      } else if (tag === "input" || tag === "textarea") {
         const prev = el.value;
         const proto = tag === "textarea"
           ? Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")
@@ -1118,7 +1677,15 @@ function injectedFillForm(fieldSpecs) {
         if (el._valueTracker) el._valueTracker.setValue(prev);
         el.dispatchEvent(new Event("input", { bubbles: true }));
         el.dispatchEvent(new Event("change", { bubbles: true }));
+        el.dispatchEvent(new Event("blur", { bubbles: true }));
         filled.push({ ref: spec.ref, value: String(el.value || "").slice(0, 80) });
+      } else if (el.isContentEditable) {
+        el.textContent = rawVal;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("blur", { bubbles: true }));
+        filled.push({ ref: spec.ref, value: rawVal.slice(0, 80) });
+      } else {
+        skipped.push({ ref: spec.ref, reason: `unsupported_tag:${tag}` });
       }
     } catch (err) {
       skipped.push({ ref: spec.ref, reason: String(err && err.message || err).slice(0, 80) });
@@ -1137,6 +1704,7 @@ async function readPageSnapshot(tabId, maxElements = 70, maxText = 1800) {
   }
 
   let execResults = [];
+  let allFramesOk = true;
   try {
     execResults = await Promise.race([
       chrome.scripting.executeScript({
@@ -1147,7 +1715,8 @@ async function readPageSnapshot(tabId, maxElements = 70, maxText = 1800) {
       new Promise((_, reject) => setTimeout(() => reject(new Error("allFrames_timeout")), 4000))
     ]);
   } catch {
-    // Fallback to top frame only if a hidden ad/sandbox iframe (e.g. YouTube doubleclick) hangs allFrames!
+    allFramesOk = false;
+    // Fallback to top frame only if a hidden ad/sandbox iframe hangs allFrames!
     execResults = await chrome.scripting.executeScript({
       target: { tabId, frameIds: [0] },
       func: injectedExtractSnapshot,
@@ -1158,24 +1727,48 @@ async function readPageSnapshot(tabId, maxElements = 70, maxText = 1800) {
   const combinedElements = [];
   const refMap = {};
   let mainText = "";
+  let viewport = null;
   let sensitiveFound = false;
+  let deniedIframeSeen = false;
   let seq = 0;
 
   for (const frameRes of execResults || []) {
     const data = frameRes && frameRes.result;
-    if (!data || isUrlDenied(data.url || "").denied) continue;
+    if (!data) continue;
+    const frameUrl = String(data.url || "").trim();
+    // Ignore benign blank/srcdoc iframes; only flag real denied http(s)/sensitive iframes!
+    if (!frameUrl || frameUrl === "about:blank" || frameUrl === "about:srcdoc") {
+      if (data.sensitive) sensitiveFound = true;
+      continue;
+    }
+    if (isUrlDenied(frameUrl).denied) {
+      deniedIframeSeen = true;
+      continue;
+    }
     if (data.sensitive) sensitiveFound = true;
     if (frameRes.frameId === 0) {
       mainText = data.text || "";
+      viewport = data.viewport || null;
     }
     for (const el of data.elements || []) {
       if (combinedElements.length >= maxElements) break;
       seq += 1;
       const ref = `e${seq}`;
       refMap[ref] = { frameId: frameRes.frameId, localId: el.localId, href: el.href || "", tag: el.tag };
-      const item = { ref, tag: el.tag, text: el.text };
+      const item = {
+        ref,
+        tag: el.tag,
+        text: el.text,
+        in_viewport: Boolean(el.inViewport),
+        label_source: el.labelSource || "none"
+      };
       if (el.type) item.type = el.type;
       if (el.placeholder) item.placeholder = el.placeholder;
+      if (el.value) item.value = el.value;
+      if (Array.isArray(el.options) && el.options.length) {
+        item.options = el.options;
+        if (el.optionCount && el.optionCount > el.options.length) item.option_count = el.optionCount;
+      }
       if (el.href) item.href = el.href;
       if (frameRes.frameId !== 0) item.frameId = frameRes.frameId;
       combinedElements.push(item);
@@ -1183,15 +1776,135 @@ async function readPageSnapshot(tabId, maxElements = 70, maxText = 1800) {
   }
 
   refCache.set(tabId, refMap);
-  return {
+  const out = {
     ok: true,
     tab_id: tabId,
     url: tab.url || "",
     title: tab.title || "",
     sensitive_page: sensitiveFound,
+    all_frames_ok: allFramesOk,
+    denied_iframe_seen: deniedIframeSeen,
     elements: combinedElements,
     text: mainText
   };
+  if (viewport) out.viewport = viewport;
+  return out;
+}
+
+async function readPageVisualSnapshot(tabId, maxElements = 70, maxText = 1800) {
+  const snap = await readPageSnapshot(tabId, maxElements, maxText);
+  if (!snap || !snap.ok) return snap;
+
+  // Hard security gates BEFORE capturing any pixels!
+  if (snap.sensitive_page || snap.denied_iframe_seen || !snap.all_frames_ok) {
+    return {
+      ...snap,
+      visual_grounding: snap.sensitive_page || snap.denied_iframe_seen ? "blocked_sensitive" : "fallback_dom",
+      visual_skipped_reason: snap.sensitive_page
+        ? "sensitive_page"
+        : (snap.denied_iframe_seen ? "denied_iframe" : "all_frames_incomplete")
+    };
+  }
+
+  let tabBefore;
+  try {
+    tabBefore = await chrome.tabs.get(tabId);
+  } catch {
+    return { ...snap, visual_grounding: "fallback_dom", visual_skipped_reason: "tab_gone" };
+  }
+  const urlBefore = tabBefore.url || "";
+  if (!tabBefore.active || isUrlDenied(urlBefore).denied) {
+    return { ...snap, visual_grounding: "fallback_dom", visual_skipped_reason: "tab_inactive_or_denied" };
+  }
+  try {
+    const win = await chrome.windows.get(tabBefore.windowId);
+    if (!win || win.state === "minimized") {
+      return { ...snap, visual_grounding: "fallback_dom", visual_skipped_reason: "window_minimized" };
+    }
+  } catch {
+    return { ...snap, visual_grounding: "fallback_dom", visual_skipped_reason: "window_unavailable" };
+  }
+
+  // Enforce Chrome MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND cooldown (>= 650ms)
+  const sinceLast = Date.now() - lastCaptureAt;
+  if (sinceLast < 650) {
+    await sleep(650 - sinceLast);
+  }
+
+  const refMap = refCache.get(tabId) || {};
+  const controlTags = new Set(["input", "select", "textarea", "mat-select", "ng-select", "p-dropdown", "mat-radio-button", "mat-checkbox"]);
+  const inVp = (snap.elements || []).filter((el) => el.in_viewport);
+  // Prioritize form controls & buttons ahead of nav links when capping at <= 40 badges
+  const ranked = [
+    ...inVp.filter((el) => controlTags.has(el.tag) || el.type === "radio" || el.type === "checkbox" || el.tag === "button"),
+    ...inVp.filter((el) => !controlTags.has(el.tag) && el.type !== "radio" && el.type !== "checkbox" && el.tag !== "button")
+  ].slice(0, 40);
+
+  const byFrame = new Map();
+  let badgeSeq = 0;
+  for (const el of ranked) {
+    const info = refMap[el.ref];
+    if (!info) continue;
+    badgeSeq += 1;
+    el.badge = badgeSeq;
+    const list = byFrame.get(info.frameId) || [];
+    list.push({ localId: info.localId, num: badgeSeq });
+    byFrame.set(info.frameId, list);
+  }
+
+  if (!byFrame.size) {
+    return { ...snap, visual_grounding: "skipped_no_badges" };
+  }
+
+  let dataUrl = "";
+  let skipReason = "";
+  try {
+    for (const [frameId, items] of byFrame.entries()) {
+      await chrome.scripting.executeScript({
+        target: { tabId, frameIds: [frameId] },
+        func: injectedRenderSoMBadges,
+        args: [items]
+      });
+    }
+
+    // TOCTOU check #1 immediately before captureVisibleTab
+    const tabPre = await chrome.tabs.get(tabId);
+    if (!tabPre.active || (tabPre.url || "") !== urlBefore || isUrlDenied(tabPre.url || "").denied) {
+      skipReason = "toctou_pre_capture";
+    } else {
+      lastCaptureAt = Date.now();
+      let captured = await chrome.tabs.captureVisibleTab(tabPre.windowId, { format: "jpeg", quality: 78 });
+      // Guard WebSocket 4MB frame limit (retry at lower quality if HiDPI 4K frame is huge)
+      if (captured && captured.length > 2_800_000) {
+        await sleep(650);
+        lastCaptureAt = Date.now();
+        captured = await chrome.tabs.captureVisibleTab(tabPre.windowId, { format: "jpeg", quality: 55 });
+      }
+      // TOCTOU check #2 immediately after captureVisibleTab
+      const tabPost = await chrome.tabs.get(tabId);
+      if (!tabPost.active || (tabPost.url || "") !== urlBefore || isUrlDenied(tabPost.url || "").denied) {
+        skipReason = "toctou_post_capture";
+      } else if (captured && captured.length <= 2_800_000) {
+        dataUrl = captured;
+      } else {
+        skipReason = "screenshot_too_large";
+      }
+    }
+  } catch (err) {
+    skipReason = `capture_error:${String(err && err.message || err).slice(0, 60)}`;
+  } finally {
+    for (const frameId of byFrame.keys()) {
+      await chrome.scripting.executeScript({
+        target: { tabId, frameIds: [frameId] },
+        func: injectedClearSoMBadges
+      }).catch(() => {});
+    }
+  }
+
+  if (!dataUrl) {
+    return { ...snap, visual_grounding: "fallback_dom", visual_skipped_reason: skipReason || "capture_failed" };
+  }
+  return { ...snap, screenshot_b64: dataUrl };
 }
 
 async function dispatchAction(action, args) {
@@ -1289,10 +2002,14 @@ async function dispatchAction(action, args) {
     if (chk.denied) return { ok: false, blocked: true, error: `Blocked (${chk.reason}).` };
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      func: (dir) => window.scrollBy({ top: dir > 0 ? Math.round(window.innerHeight * 0.8) : -Math.round(window.innerHeight * 0.8), behavior: "smooth" }),
+      func: (dir) => window.scrollBy({ top: dir > 0 ? Math.round(window.innerHeight * 0.8) : -Math.round(window.innerHeight * 0.8), behavior: "instant" }),
       args: [act === "scroll_down" ? 1 : -1]
     });
     return { ok: true, url: tab.url || "", message: "Scrolled page." };
+  }
+
+  if (act === "read_page_visual") {
+    return await readPageVisualSnapshot(tab.id, 70, 1800);
   }
 
   if (act === "read_page" || act === "extract_page") {

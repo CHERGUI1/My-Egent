@@ -628,6 +628,8 @@ class ChromeBridgeHub:
         if not isinstance(result, dict):
             return {"ok": False, "error": "Invalid response from Chrome extension."}
         out = dict(result)
+        # Hard invariant: never leak raw tab screenshot bytes back to LLM or across /rpc
+        out.pop("screenshot_b64", None)
         if "url" in out and isinstance(out["url"], str):
             out["url"] = scrub_url_for_llm(out["url"])
         if isinstance(out.get("tabs"), list):
@@ -663,7 +665,7 @@ class ChromeBridgeHub:
                 out["message"] = "No downloadable video or HLS master playlist was captured yet (only ad/segment traffic). Ask Sir to press Play in the player, then run sniff_media again."
         return out
 
-    async def _send_to_extension(self, action: str, args: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
+    async def _raw_ext_call(self, action: str, args: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
         ws = self._ext_ws
         if ws is None:
             return {"ok": False, "not_connected": True, "error": "Chrome ASAMPTO extension is not connected."}
@@ -672,14 +674,53 @@ class ChromeBridgeHub:
         self._pending[req_id] = fut
         try:
             await ws.send(json.dumps({"type": "cmd", "id": req_id, "action": action, "args": args}, ensure_ascii=False))
-            raw_res = await asyncio.wait_for(fut, timeout=timeout)
-            return self._sanitize_extension_result(action, raw_res)
+            return await asyncio.wait_for(fut, timeout=timeout)
         except asyncio.TimeoutError:
             self._pending.pop(req_id, None)
             return {"ok": False, "error": f"Chrome extension timed out on action '{action}'."}
         except Exception as exc:
             self._pending.pop(req_id, None)
             return {"ok": False, "error": f"Chrome bridge send failed: {type(exc).__name__}: {exc}"}
+
+    async def _send_to_extension(self, action: str, args: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
+        raw_res = await self._raw_ext_call(action, args, timeout=timeout)
+        if not isinstance(raw_res, dict):
+            return self._sanitize_extension_result(action, raw_res)
+
+        act = str(action or "").strip().lower()
+        screenshot_b64 = str(raw_res.pop("screenshot_b64", "") or "")
+
+        # Smart auto-fallback ONLY on explicit read_page when visible form controls lack clean labels
+        if act == "read_page" and raw_res.get("ok"):
+            try:
+                from modules.desktop.chrome_som import should_auto_visual_fallback
+
+                if should_auto_visual_fallback(raw_res):
+                    vis_res = await self._raw_ext_call("read_page_visual", args, timeout=min(timeout, 20.0))
+                    if isinstance(vis_res, dict) and vis_res.get("ok"):
+                        vis_b64 = str(vis_res.pop("screenshot_b64", "") or "")
+                        if vis_b64:
+                            raw_res = vis_res
+                            screenshot_b64 = vis_b64
+                            act = "read_page_visual"
+            except Exception as exc:
+                log_background_event("chrome_bridge", "som_auto_fallback_error", ok=False, detail=f"{type(exc).__name__}: {exc}"[:180], work_dir=self.work_dir)
+
+        if act == "read_page_visual" and screenshot_b64:
+            try:
+                from modules.desktop.chrome_som import enrich_snapshot_with_vision
+
+                raw_res = await asyncio.to_thread(
+                    enrich_snapshot_with_vision,
+                    raw_res,
+                    screenshot_b64,
+                    work_dir=self.work_dir,
+                )
+            except Exception as exc:
+                log_background_event("chrome_bridge", "som_enrich_error", ok=False, detail=f"{type(exc).__name__}: {exc}"[:180], work_dir=self.work_dir)
+                raw_res["visual_grounding"] = "fallback_dom"
+
+        return self._sanitize_extension_result(action, raw_res)
 
     def call_local(self, action: str, args: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
         if not self._loop or not self._loop.is_running():
@@ -698,7 +739,7 @@ def _rpc_call_sync(method: str, params: dict[str, Any], *, host: str = BRIDGE_HO
         secret = get_or_create_bridge_secret()
         nonce_c = secrets.token_hex(16)
         uri = f"ws://{host}:{port}/rpc"
-        async with websockets.connect(uri, open_timeout=4.0, close_timeout=2.0) as ws:
+        async with websockets.connect(uri, open_timeout=4.0, close_timeout=2.0, max_size=4 * 1024 * 1024) as ws:
             await ws.send(json.dumps({"type": "rpc_hello", "nonce_c": nonce_c}))
             chal = json.loads(await asyncio.wait_for(ws.recv(), timeout=4.0))
             nonce_s = str(chal.get("nonce_s") or "")
@@ -810,7 +851,7 @@ def chrome_action(
         hub.start()
 
     args = {"target": str(target or "").strip(), **(extra or {})}
-    timeout = 52.0 if act == "sniff_media" else 30.0
+    timeout = 52.0 if act == "sniff_media" else (35.0 if act in {"read_page", "read_page_visual"} else 30.0)
 
     def _dispatch() -> dict[str, Any]:
         if hub.is_owner:
