@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "JARVIS Live Bridge",
+  "version": "1.0.0",
+  "description": "Isolated live-browser bridge for JARVIS on a dedicated Chrome profile only.",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "storage",
+    "alarms",
+    "webRequest"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "JARVIS Live Bridge",
+    "default_popup": "popup.html"
+  }
+}

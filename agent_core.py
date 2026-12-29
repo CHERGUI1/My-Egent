@@ -21,10 +21,26 @@ from typing import Any
 TASKS_FILE = Path(os.environ.get("JARVIS_WORK_DIR") or Path(__file__).resolve().parent / "work").expanduser().resolve() / "jarvis-tasks.json"
 MAX_TASKS = 200
 VALID_STATES = {"queued", "running", "awaiting_confirmation", "completed", "failed", "rejected", "cancelled"}
+STALE_VOICE_TASK_SECONDS = max(120, int(os.getenv("JARVIS_TASK_STALE_SECONDS", "900") or "900"))
+STALE_OTHER_TASK_SECONDS = max(STALE_VOICE_TASK_SECONDS, 1800)
+STALE_ORPHAN_APPROVAL_SECONDS = 3600
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_iso_ts(value: str) -> float | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
 
 
 @dataclass
@@ -68,7 +84,7 @@ class TaskLedger:
     def _write(self, tasks: list[Task]) -> None:
         self.path.parent.mkdir(exist_ok=True)
         content = json.dumps([asdict(task) for task in tasks[-MAX_TASKS:]], indent=2)
-        temporary = self.path.with_suffix(".tmp")
+        temporary = self.path.parent / f"{self.path.stem}.{os.getpid()}.{time.time_ns()}.tmp"
         try:
             temporary.write_text(content, encoding="utf-8")
             for _ in range(6):
@@ -80,6 +96,10 @@ class TaskLedger:
             self.path.write_text(content, encoding="utf-8")
             temporary.unlink(missing_ok=True)
         except Exception:
+            try:
+                temporary.unlink(missing_ok=True)
+            except Exception:
+                pass
             try:
                 self.path.write_text(content, encoding="utf-8")
             except Exception:
@@ -245,8 +265,80 @@ class TaskLedger:
             for task in reversed(tasks)
         ]
 
+    def touch(self, task_id: str) -> None:
+        """Refresh updated_at heartbeat for a long-running task without bloating events."""
+        if not task_id:
+            return
+        with self.lock:
+            tasks = self._read()
+            for task in tasks:
+                if task.id == task_id and task.state in {"running", "queued"}:
+                    task.updated_at = _now()
+                    self._write(tasks)
+                    return
+
+    def _has_active_pending_approvals(self) -> bool:
+        try:
+            pending_file = self.path.parent / "pending_confirmations.json"
+            if pending_file.is_file():
+                raw = json.loads(pending_file.read_text(encoding="utf-8"))
+                return isinstance(raw, dict) and len(raw) > 0
+        except Exception:
+            pass
+        return False
+
+    def reap_stale(
+        self,
+        *,
+        voice_stale_seconds: float | None = None,
+        other_stale_seconds: float | None = None,
+        now_ts: float | None = None,
+    ) -> int:
+        """Auto-close zombie running/queued tasks that stopped receiving updates."""
+        now_val = time.time() if now_ts is None else float(now_ts)
+        voice_limit = STALE_VOICE_TASK_SECONDS if voice_stale_seconds is None else float(voice_stale_seconds)
+        other_limit = STALE_OTHER_TASK_SECONDS if other_stale_seconds is None else float(other_stale_seconds)
+        reaped = 0
+        has_pending: bool | None = None
+        with self.lock:
+            tasks = self._read()
+            for task in tasks:
+                if task.state not in {"running", "queued", "awaiting_confirmation"}:
+                    continue
+                updated_ts = _parse_iso_ts(task.updated_at) or _parse_iso_ts(task.created_at)
+                if updated_ts is None:
+                    continue
+                age = now_val - updated_ts
+                if task.state in {"running", "queued"}:
+                    limit = voice_limit if task.channel == "voice" else other_limit
+                    if age >= limit:
+                        task.state = "cancelled"
+                        task.updated_at = _now()
+                        task.events.append({
+                            "at": task.updated_at,
+                            "state": "cancelled",
+                            "detail": "Auto-closed stale task after inactivity timeout.",
+                        })
+                        reaped += 1
+                elif task.state == "awaiting_confirmation" and age >= STALE_ORPHAN_APPROVAL_SECONDS:
+                    if has_pending is None:
+                        has_pending = self._has_active_pending_approvals()
+                    if not has_pending:
+                        task.state = "cancelled"
+                        task.updated_at = _now()
+                        task.events.append({
+                            "at": task.updated_at,
+                            "state": "cancelled",
+                            "detail": "Auto-closed orphaned approval request.",
+                        })
+                        reaped += 1
+            if reaped:
+                self._write(tasks)
+        return reaped
+
     def active(self) -> list[dict[str, Any]]:
-        """Return only currently live work, including its step-by-step events."""
+        """Return only currently live work, reaping zombie stale tasks first."""
+        self.reap_stale()
         terminal = {"completed", "failed", "rejected", "cancelled"}
         with self.lock:
             tasks = [task for task in self._read() if task.state not in terminal]

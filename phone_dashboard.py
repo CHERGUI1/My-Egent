@@ -415,7 +415,7 @@ PHONE_ALLOWED_TOOL_NAMES = {
 
     "setup_phone_usb_wireless", "phone_read_screen", "translate_phone_screen", "phone_tap", "phone_type", "phone_scroll",
 
-    "discord_control", "steam_control", "browser_control", "universal_input",
+    "discord_control", "steam_control", "browser_control", "browser_profiles_tool", "idm_download", "universal_input",
 
     "media_control", "mute_system_volume", "adjust_system_volume",
 
@@ -594,6 +594,12 @@ def main() -> None:
         print("[phone] Started background Discord voice queue processor.")
     except Exception as exc:
         print(f"[phone] Discord service startup warning: {exc}")
+
+    try:
+        from modules.desktop import chrome_bridge
+        chrome_bridge.start_chrome_bridge()
+    except Exception as exc:
+        print(f"[phone] Chrome bridge startup warning: {exc}")
 
     try:
 

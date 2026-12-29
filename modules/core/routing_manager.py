@@ -98,7 +98,7 @@ OPENROUTER_ROUTINE_TOOLS: frozenset[str] = frozenset({
 })
 
 _PRIVATE_TOOLS = {
-    # Keep private-message and live screen content on the existing private route.
+    # Keep private-message, live Chrome DOM, and live screen content on the existing private route.
     "check_whatsapp_notifications", "read_whatsapp_chat", "send_whatsapp_message", "open_whatsapp_chat",
     "play_whatsapp_voice_note", "transcribe_whatsapp_voice_note", "stop_whatsapp_voice_note",
     "delete_whatsapp_voice_note", "send_whatsapp_voice_note", "get_whatsapp_group_digest",
@@ -107,6 +107,7 @@ _PRIVATE_TOOLS = {
     "take_screenshot", "analyze_screen", "inspect_screen_selection_or_cursor",
     "read_pdf_document", "acknowledge_reminder", "save_commitment", "update_commitment",
     "get_companion_briefing", "manage_whatsapp_watched_groups",
+    "browser_control", "browser_profiles_tool",
 }
 
 _CODE_TOOLS = {

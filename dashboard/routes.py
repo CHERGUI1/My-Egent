@@ -961,6 +961,11 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 })
                 return
 
+            if clean_path == "/api/chrome-bridge/status" and self._authorized():
+                from modules.desktop import chrome_bridge as _cb
+                self._respond(HTTPStatus.OK, _cb.get_bridge_status())
+                return
+
             if clean_path == "/api/backup/export" and self._authorized():
 
                 payload = {"version": 1, "profile": _JARVIS_SETTINGS.get("profile", DEFAULT_PROFILE), "permission_mode": _JARVIS_SETTINGS.get("permission_mode", "normal"), "tools": _JARVIS_SETTINGS.get("tools", DEFAULT_TOOL_STATE), "created_at": int(time.time())}
@@ -2652,6 +2657,8 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                     res = _hud.answer_quiz_card(cid, q_act, option_index=opt_idx, work_dir=WORK)
                 elif act == "save_learning":
                     res = _hud.save_card_to_learning(cid, work_dir=WORK)
+                elif act == "download_cancel":
+                    res = _hud.request_download_cancel(cid, work_dir=WORK)
                 elif act == "unishare_toggle":
                     from modules.unishare import bulk_uploader as _ubu
                     try:
@@ -2828,22 +2835,35 @@ def make_handler(token: str, client_pool: ClientPool, model: str, limiter: Reque
                 self._respond(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return
 
-            if clean_path == "/api/learning/domain/level":
+            if clean_path == "/api/chrome-bridge/secret":
+                if not self._folder_policy_panel_authorized():
+                    return
+                from modules.desktop import chrome_bridge as _cb
+                secret = _cb.get_or_create_bridge_secret()
+                status = _cb.get_bridge_status()
+                self._respond(HTTPStatus.OK, {"ok": True, "secret": secret, "status": status})
+                return
+
+            if clean_path == "/api/chrome-bridge/reset":
+                if not self._folder_policy_panel_authorized():
+                    return
+                from modules.desktop import chrome_bridge as _cb
+                self._respond(HTTPStatus.OK, _cb.reset_extension_pairing())
+                return
+
+            if clean_path == "/api/learning/domain/archive":
                 if not self._authorized():
                     return
                 from modules.core import learning_engine as _le
                 domain = str(body.get("domain") or "").strip()
-                try:
-                    delta = int(body.get("delta", 0))
-                except (TypeError, ValueError):
-                    delta = 0
-                level = body.get("level")
-                try:
-                    level_int = int(level) if level is not None and str(level).strip() != "" else None
-                except (TypeError, ValueError):
-                    level_int = None
-                res = _le.adjust_domain_level(domain, delta=delta, level=level_int)
+                res = _le.archive_domain(domain)
                 self._respond(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+
+            if clean_path == "/api/learning/domain/level":
+                if not self._authorized():
+                    return
+                self._respond(HTTPStatus.OK, {"ok": True, "deprecated": True, "message": "Difficulty levels were retired in favor of progressive tracks."})
                 return
 
             if clean_path in {"/api/permissions/approve", "/api/permissions/reject"}:

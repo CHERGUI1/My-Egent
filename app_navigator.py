@@ -1,6 +1,6 @@
 """Universal Application Navigator and Controller for Jarvis.
 
-Enables Jarvis to control Discord, Steam, Web Browsers (Brave/Chrome),
+Enables Jarvis to control Discord, Steam, Web Browsers (Edge/Chrome),
 WhatsApp, Riot/Valorant, and any desktop window or media player.
 """
 
@@ -126,21 +126,56 @@ def steam_control(action: str, query: str = "") -> dict[str, Any]:
 
 
 # ==========================================
-# 3. BROWSER CONTROLLER (Brave / Chrome)
+# 3. BROWSER CONTROLLER (Edge / Chrome)
 # ==========================================
-def browser_control(action: str, target: str = "") -> dict[str, Any]:
-    """Control JARVIS's visible browser with semantic page actions when possible."""
+def browser_control(
+    action: str,
+    target: str = "",
+    *,
+    value: str = "",
+    ref: str = "",
+    seconds: int | None = None,
+    auto_play: bool = False,
+) -> dict[str, Any]:
+    """Control JARVIS's live browser (Chrome MV3 Bridge first on dedicated profile; never silently opens Edge)."""
     act = action.strip().lower()
-
-    if act in {
-        "open", "open_url", "search", "search_web", "new_tab", "close_tab",
-        "refresh", "scroll_down", "scroll_up", "back", "history_back",
-        "extract_page", "read_page", "click_text", "ensure", "youtube_search", "youtube_latest", "open_video",
+    supported = {
+        "open", "open_url", "search", "search_web", "site_search", "new_tab", "close_tab",
+        "list_tabs", "switch_tab", "refresh", "scroll_down", "scroll_up", "back", "history_back",
+        "extract_page", "read_page", "click", "click_text", "fill", "ensure",
+        "sniff_media", "list_media", "youtube_search", "youtube_latest", "open_video",
         "skip_ad", "video_volume_up", "video_volume_down", "set_video_volume", "fullscreen", "exit_fullscreen",
-    }:
-        from modules.desktop.browser_automation import browser_action
-        return browser_action(act, target)
-    return {"ok": False, "error": f"Unknown browser action: '{action}'."}
+    }
+    if act not in supported:
+        return {"ok": False, "error": f"Unknown browser action: '{action}'."}
+
+    # Chrome-Bridge-First routing whenever a dedicated Chrome profile is configured OR extension is connected.
+    chrome_only_actions = {"site_search", "click", "fill", "list_tabs", "switch_tab", "sniff_media", "list_media"}
+    try:
+        from modules.desktop.browser_profiles import get_dedicated_chrome_profile
+        from modules.desktop.chrome_bridge import chrome_action, get_bridge_status
+
+        dedicated_chrome = get_dedicated_chrome_profile()
+        bridge_connected = bool(get_bridge_status().get("connected"))
+        if dedicated_chrome or bridge_connected or act in chrome_only_actions:
+            extra: dict[str, Any] = {}
+            if value:
+                extra["value"] = value
+            if ref:
+                extra["ref"] = ref
+            if seconds is not None:
+                extra["seconds"] = int(seconds)
+            if auto_play:
+                extra["auto_play"] = True
+            res = chrome_action(act, target, extra=extra)
+            if res.get("ok") or not (os.getenv("JARVIS_ALLOW_PLAYWRIGHT_FALLBACK", "0").strip() == "1"):
+                return res
+    except Exception as exc:
+        if act in chrome_only_actions or os.getenv("JARVIS_ALLOW_PLAYWRIGHT_FALLBACK", "0").strip() != "1":
+            return {"ok": False, "error": f"Chrome live bridge error: {type(exc).__name__}: {exc}"}
+
+    from modules.desktop.browser_automation import browser_action
+    return browser_action(act, target)
 
 
 # ==========================================

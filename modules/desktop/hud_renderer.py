@@ -74,6 +74,7 @@ _TYPE_META: dict[str, tuple[str, str, str]] = {
     "flashcard": ("مراجعة", "●", ACCENT_AMBER),
     "quiz": ("اختبار MCQ", "●", ACCENT_AMBER),
     "unishare_plan": ("خطة UniShare", "●", ACCENT_CYAN),
+    "download": ("تحميل", "●", ACCENT_CYAN),
 }
 
 
@@ -640,6 +641,7 @@ class _FloatingCardWindow:
                 "elap": card.get("elapsed_seconds"),
                 "plan_items": card.get("plan_items"),
                 "plan_summary": card.get("plan_summary"),
+                "download_meta": card.get("download_meta"),
                 "publishing": card.get("publishing"),
             },
             sort_keys=True,
@@ -670,11 +672,32 @@ class _FloatingCardWindow:
                     badge_label = f"بومودورو #{sess + 1}"
         elif ctype == "code" and card.get("language"):
             badge_label = str(card["language"]).upper()[:14]
+        elif ctype == "download":
+            dm = card.get("download_meta") or {}
+            st = str(dm.get("status") or "downloading").lower()
+            qual = str(dm.get("quality") or "").strip()
+            if st == "completed":
+                badge_label = f"اكتمل ✓ · {qual}" if qual else "اكتمل ✓"
+                accent = ACCENT_EMERALD
+            elif st == "muxing":
+                badge_label = "جاري الدمج"
+                accent = ACCENT_AMBER
+            elif st == "failed":
+                badge_label = "فشل التحميل"
+                accent = ACCENT_RED
+            elif st == "cancelled":
+                badge_label = "ملغى"
+                accent = TEXT_MUTED
+            else:
+                badge_label = f"تحميل · {qual}" if qual else "تحميل"
+                accent = ACCENT_CYAN
 
         self._build_header(title, badge_label, accent, on_close=lambda: self._dismiss_card(cid))
 
         if ctype in {"pomodoro", "timer", "stopwatch"}:
             self._build_clock_body(card, cid, ctype, accent)
+        elif ctype == "download":
+            self._build_download_body(card, cid, accent)
         elif ctype == "unishare_plan":
             self._build_unishare_plan_body(card, cid)
         elif ctype == "quiz":
@@ -1274,6 +1297,178 @@ class _FloatingCardWindow:
                 min_width=CARD_WIDTH - 68,
                 radius=10,
             ).pack(fill=tk.X, pady=3)
+
+    def _build_download_body(self, card: dict[str, Any], cid: str, accent: str) -> None:
+        import os
+        import subprocess
+        from pathlib import Path
+
+        parent = self._content_parent
+        dm = card.get("download_meta") or {}
+        st = str(dm.get("status") or "downloading").lower()
+        try:
+            pct = max(0.0, min(100.0, float(dm.get("progress") or 0.0)))
+        except (TypeError, ValueError):
+            pct = 0.0
+        dl_mb = float(dm.get("downloaded_mb") or 0.0)
+        tot_mb = dm.get("total_mb")
+        spd = float(dm.get("speed_mb_s") or 0.0)
+        segs_done = dm.get("segments_done")
+        segs_tot = dm.get("segments_total")
+        dest_path = str(dm.get("destination_path") or "").strip()
+        detail = str(dm.get("detail") or card.get("content") or "").strip()
+        engine = str(dm.get("engine") or "").strip()
+
+        box = self._make_surface_box(bg=BG_SURFACE, pad=12)
+
+        top = tk.Frame(box, bg=BG_SURFACE)
+        top.pack(fill=tk.X, pady=(0, 8))
+
+        status_text = {
+            "starting": "● جاري التجهيز...",
+            "downloading": "● جاري التحميل",
+            "muxing": "⚙ جاري الدمج النهائي إلى MP4...",
+            "completed": "✓ اكتمل التحميل بنجاح",
+            "failed": "✕ فشل التحميل",
+            "cancelled": "✕ تم إلغاء التحميل",
+        }.get(st, "● تحميل")
+
+        tk.Label(
+            top,
+            text=status_text,
+            font=("Segoe UI", 9, "bold"),
+            fg=accent,
+            bg=BG_SURFACE,
+        ).pack(side=tk.RIGHT)
+
+        tk.Label(
+            top,
+            text=f"{pct:.0f}%",
+            font=("Cascadia Mono", 15, "bold"),
+            fg=accent if st in {"completed", "failed"} else TEXT_MAIN,
+            bg=BG_SURFACE,
+        ).pack(side=tk.LEFT)
+
+        pbar = _RoundedProgressBar(box, width=CARD_WIDTH - 68, height=10, bg_parent=BG_SURFACE, accent=accent)
+        pbar.pack(fill=tk.X, pady=(0, 8))
+        bar_frac = 1.0 if st == "completed" else max(0.02 if st in {"starting", "downloading", "muxing"} else 0.0, pct / 100.0)
+        pbar.set_progress(bar_frac, color=accent)
+
+        stat_parts: list[str] = []
+        if tot_mb and float(tot_mb) > 0:
+            stat_parts.append(f"{dl_mb:.1f} / {float(tot_mb):.1f} MB")
+        elif dl_mb > 0 or st in {"downloading", "completed"}:
+            stat_parts.append(f"{dl_mb:.1f} MB")
+        if segs_tot and int(segs_tot) > 0 and st in {"starting", "downloading"}:
+            stat_parts.append(f"{int(segs_done or 0)}/{int(segs_tot)} مقطع")
+        if spd > 0 and st == "downloading":
+            stat_parts.append(f"{spd:.1f} MB/s")
+        if engine:
+            eng_lbl = {"jarvis_hls": "HLS", "yt_dlp": "yt-dlp", "ffmpeg": "FFmpeg", "idm": "IDM"}.get(engine, engine)
+            stat_parts.append(eng_lbl)
+
+        if stat_parts:
+            tk.Label(
+                box,
+                text=" · ".join(stat_parts),
+                font=("Segoe UI", 8, "bold"),
+                fg=TEXT_SOFT,
+                bg=BG_SURFACE,
+                anchor="w",
+            ).pack(fill=tk.X, pady=(0, 2))
+
+        if detail and (st in {"failed", "cancelled", "starting"} or not stat_parts):
+            rtl_d = _is_arabic_dominant(detail)
+            tk.Label(
+                box,
+                text=detail[:220],
+                font=("Segoe UI", 8),
+                fg="#fecdd3" if st == "failed" else TEXT_MUTED,
+                bg=BG_SURFACE,
+                wraplength=CARD_WIDTH - 72,
+                justify=tk.RIGHT if rtl_d else tk.LEFT,
+                anchor="e" if rtl_d else "w",
+            ).pack(fill=tk.X, pady=(4, 0))
+        elif dest_path:
+            folder_name = str(Path(dest_path).parent)
+            tk.Label(
+                box,
+                text=folder_name,
+                font=("Segoe UI", 8),
+                fg=TEXT_MUTED,
+                bg=BG_SURFACE,
+                anchor="w",
+            ).pack(fill=tk.X, pady=(2, 0))
+
+        btns = tk.Frame(parent, bg=BG_CARD)
+        btns.pack(fill=tk.X)
+
+        def _open_folder() -> None:
+            try:
+                p = Path(dest_path) if dest_path else (Path.home() / "Downloads")
+                if p.is_file():
+                    subprocess.Popen(["explorer", "/select,", str(p)], shell=False)
+                else:
+                    folder_p = p.parent if p.suffix else p
+                    folder_p = folder_p if folder_p.is_dir() else (Path.home() / "Downloads")
+                    subprocess.Popen(["explorer", str(folder_p)], shell=False)
+            except Exception:
+                pass
+
+        def _play_file() -> None:
+            try:
+                if dest_path and Path(dest_path).is_file():
+                    os.startfile(dest_path)
+            except Exception:
+                pass
+
+        if st == "completed":
+            _PillButton(
+                btns,
+                "▶  تشغيل",
+                command=_play_file,
+                fill=ACCENT_EMERALD,
+                hover_fill=ACCENT_EMERALD_HOVER,
+                fg=BG_BOTTOM,
+            ).pack(side=tk.RIGHT, padx=(6, 0))
+            _PillButton(
+                btns,
+                "📂  فتح المجلد",
+                command=_open_folder,
+                fill=BG_BTN,
+                hover_fill=BG_BTN_HOVER,
+            ).pack(side=tk.LEFT)
+        elif st in {"starting", "downloading", "muxing"}:
+            _PillButton(
+                btns,
+                "✕  إلغاء التحميل",
+                command=lambda: self.on_action({"action": "download_cancel", "card_id": cid}),
+                fill=ACCENT_RED_BG,
+                hover_fill=ACCENT_RED_HOVER,
+                fg=ACCENT_RED,
+            ).pack(side=tk.RIGHT, padx=(6, 0))
+            _PillButton(
+                btns,
+                "📂  المجلد",
+                command=_open_folder,
+                fill=BG_BTN,
+                hover_fill=BG_BTN_HOVER,
+            ).pack(side=tk.LEFT)
+        else:
+            _PillButton(
+                btns,
+                "📂  فتح المجلد",
+                command=_open_folder,
+                fill=BG_BTN,
+                hover_fill=BG_BTN_HOVER,
+            ).pack(side=tk.LEFT)
+            _PillButton(
+                btns,
+                "إغلاق",
+                command=lambda: self._dismiss_card(cid),
+                fill=BG_BTN,
+                hover_fill=BG_BTN_HOVER,
+            ).pack(side=tk.RIGHT)
 
     def _build_unishare_plan_body(self, card: dict[str, Any], cid: str) -> None:
         """Interactive, BiDi-safe, paginated UniShare plan card backed by Single Source of Truth `plan_summary`."""

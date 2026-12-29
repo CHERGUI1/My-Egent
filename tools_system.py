@@ -36,10 +36,16 @@ _start_apps_built_at = 0.0
 RIOT_CLIENT = r"C:\Riot Games\Riot Client\RiotClientServices.exe"
 VALORANT_PROTOCOL = "riotclient://launch-product/valorant?launch-patchline=live"
 
-BRAVE_BROWSER_CANDIDATES = [
-    r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
-    r"C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe",
-    os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe"),
+EDGE_BROWSER_CANDIDATES = [
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe"),
+]
+
+CHROME_BROWSER_CANDIDATES = [
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
 ]
 
 APPLICATIONS: dict[str, tuple[str, list[str], str | None]] = {
@@ -50,7 +56,6 @@ APPLICATIONS: dict[str, tuple[str, list[str], str | None]] = {
     ),
     "notepad": ("notepad.exe", [], None),
     "calculator": ("calc.exe", [], None),
-    "brave": (BRAVE_BROWSER_CANDIDATES[0], [], None),
 }
 
 PACKAGED_APPLICATIONS: dict[str, str] = {
@@ -60,7 +65,13 @@ PACKAGED_APPLICATIONS: dict[str, str] = {
 
 def _preferred_browser() -> Path | None:
     env_browser = BROWSER_PATH
-    candidates = [env_browser, *BRAVE_BROWSER_CANDIDATES] if env_browser else BRAVE_BROWSER_CANDIDATES
+    channel = os.getenv("JARVIS_BROWSER_CHANNEL", "msedge").strip().lower()
+    ordered = (
+        [*CHROME_BROWSER_CANDIDATES, *EDGE_BROWSER_CANDIDATES]
+        if channel == "chrome"
+        else [*EDGE_BROWSER_CANDIDATES, *CHROME_BROWSER_CANDIDATES]
+    )
+    candidates = [env_browser, *ordered] if env_browser else ordered
     for item in candidates:
         if not item:
             continue
@@ -485,7 +496,7 @@ def refresh_shortcut_index() -> dict[str, Any]:
 
 def launch_discovered_app(app_name: str) -> dict[str, Any]:
     clean_name = app_name.strip().casefold()
-    if clean_name in {"chrome", "google chrome", "brave", "brave browser", "browser", "web browser"}:
+    if clean_name in {"chrome", "google chrome", "browser", "web browser"}:
         return launch_application(clean_name)
     indexed = _build_application_index()
     packaged = _packaged_applications(indexed)
@@ -617,9 +628,14 @@ def _launch_application_unverified(app_name: str) -> dict[str, Any]:
 
     learned = context_store.resolve_learned_alias("app", app_name)
     normalized = (learned or clean_app_query(app_name)).strip().lower()
-    if normalized in {"chrome", "google chrome", "brave", "brave browser", "browser", "web browser"}:
-        # Browser tasks must use the persistent page-aware session instead of
-        # spawning another regular-browser window on every voice turn.
+    if normalized in {"chrome", "google chrome", "browser", "web browser"}:
+        # Prefer the user's dedicated JARVIS Chrome profile if configured, else fall back to managed browser.
+        try:
+            from modules.desktop.browser_profiles import get_dedicated_chrome_profile, open_in_browser_profile
+            if normalized in {"chrome", "google chrome"} and get_dedicated_chrome_profile():
+                return open_in_browser_profile(url="", browser="chrome")
+        except Exception:
+            pass
         try:
             from modules.desktop.browser_automation import browser_action
             return browser_action("ensure")

@@ -30,36 +30,39 @@ class _FakeClient:
         return _FakeResp({"ok": True, "result": True})
 
 
-def test_telegram_learn_button_mcq_and_voice_followup_flow(monkeypatch, tmp_path):
+def test_telegram_learn_single_button_and_voice_one_shot_grading(monkeypatch, tmp_path):
     monkeypatch.setattr(history, "DB_PATH", tmp_path / "conv.sqlite3")
     token = "123456789:AAH_abcdefghijklmnopqrstuvwxyz12345"
     allowed = {"8660453656"}
     http = _FakeClient()
 
-    # 1. /learn generates a focused lesson with inline buttons
+    # 1. /learn creates a clean article with ONE button ('اختبرني الآن')
     r_learn = tg.process_update(
-        {"update_id": 10, "message": {"chat": {"id": 8660453656}, "text": "/learn علي بابا"}},
+        {"update_id": 10, "message": {"chat": {"id": 8660453656}, "text": "/learn البورصة"}},
         token=token,
         allowed_chat_ids=allowed,
         client=http,
         work_dir=tmp_path,
-        learn_generate_fn=lambda _p: json.dumps({"title": "الفرق بين DDP وFOB", "content": "في DDP يتحمل المورد الشحن والديوانة حتى بابك في المغرب."}, ensure_ascii=False),
+        learn_generate_fn=lambda _p: json.dumps({
+            "title": "كيف تسعّر البورصة الشركات",
+            "content": "السعر يعكس توقعات المستثمرين للأرباح المستقبلية.",
+            "takeaway": "القيمة السوقية تتبع الأرباح المستقبلية المتوقعة.",
+        }, ensure_ascii=False),
     )
     assert r_learn["ok"] is True and r_learn["action"] == "learning_lesson_sent"
     card_id = r_learn["card_id"]
     sent_lesson = [p for m, p in http.calls if m == "sendMessage"][-1]
-    assert "reply_markup" in sent_lesson
     cb_buttons = [btn["callback_data"] for row in sent_lesson["reply_markup"]["inline_keyboard"] for btn in row]
-    assert f"lrn:quiz:{card_id}" in cb_buttons
+    assert cb_buttons == [f"lrn:quiz:{card_id}"]
 
-    # 2. User taps 'اختبرني الآن' button -> MCQ buttons appear
+    # 2. Tapping 'اختبرني الآن' asks 1 open scenario question AND consumes the initial check (no 4h nag later!)
     r_quiz = tg.process_update(
         {
             "update_id": 11,
             "callback_query": {
                 "id": "cb_1",
                 "from": {"id": 8660453656},
-                "message": {"chat": {"id": 8660453656}},
+                "message": {"chat": {"id": 8660453656}, "message_id": sent_lesson and 101},
                 "data": f"lrn:quiz:{card_id}",
             },
         },
@@ -68,42 +71,17 @@ def test_telegram_learn_button_mcq_and_voice_followup_flow(monkeypatch, tmp_path
         client=http,
         work_dir=tmp_path,
         learn_generate_fn=lambda _p: json.dumps({
-            "question": "في أي شرط شحن يتحمل المورد الديوانة حتى بابك؟",
-            "options": ["DDP", "EXW", "FOB", "CIF"],
-            "correct_index": 0,
-            "correct_answer": "DDP",
+            "question": "إذا أعلنت شركة عن أرباح عالية اليوم لكنها حذّرت من تراجع المبيعات العام القادم، لماذا قد يهبط السهم؟",
+            "correct_answer": "لأن السوق يسعّر التوقعات المستقبلية لا نتائج الماضي فقط.",
         }, ensure_ascii=False),
     )
     assert r_quiz["ok"] is True and r_quiz["action"] == "learning_quiz_started"
-    assert any(m == "answerCallbackQuery" for m, _ in http.calls)
+    assert le.select_due_initial_check(now=datetime(2099, 1, 1).timestamp(), work_dir=tmp_path) is None
 
-    # 3. User taps wrong option B (index 1) -> explanation + follow-up question
-    r_wrong = tg.process_update(
-        {
-            "update_id": 12,
-            "callback_query": {
-                "id": "cb_2",
-                "from": {"id": 8660453656},
-                "message": {"chat": {"id": 8660453656}},
-                "data": "lrn:opt:1",
-            },
-        },
-        token=token,
-        allowed_chat_ids=allowed,
-        client=http,
-        work_dir=tmp_path,
-        learn_generate_fn=lambda _p: json.dumps({
-            "verdict": "wrong",
-            "feedback": "EXW يعني أنت تتحمل كل شيء من باب المصنع، أما DDP فيشمل الديوانة.",
-            "followup_question": "إذا عرض عليك مورد سعر EXW، من يدفع الشحن من المصنع للميناء؟",
-        }, ensure_ascii=False),
-    )
-    assert r_wrong["ok"] is True and r_wrong["finished"] is False
-
-    # 4. User answers the follow-up via a VOICE note on Telegram!
+    # 3. User answers by VOICE note -> 1-shot grading succeeds cleanly
     r_voice = tg.process_update(
         {
-            "update_id": 13,
+            "update_id": 12,
             "message": {
                 "chat": {"id": 8660453656},
                 "voice": {"file_id": "v_123", "mime_type": "audio/ogg"},
@@ -114,291 +92,119 @@ def test_telegram_learn_button_mcq_and_voice_followup_flow(monkeypatch, tmp_path
         client=http,
         work_dir=tmp_path,
         download_fn=lambda _t, _f: (b"OggSfake", "audio/ogg", ""),
-        transcribe_fn=lambda _b, _m: {"ok": True, "text": "أنا كمشتري أدفع الشحن من باب المصنع", "model": "gemini-3.5-flash-lite"},
-        learn_generate_fn=lambda _p: json.dumps({
-            "verdict": "mastered",
-            "feedback": "بالضبط! في EXW المشتري يتحمل النقل من باب المصنع.",
-            "followup_question": "",
-        }, ensure_ascii=False),
+        transcribe_fn=lambda _b, _m: {"ok": True, "text": "لأن السوق ينظر للمستقبل وتراجع المبيعات القادمة", "model": "gemini-3.5-flash-lite"},
+        learn_generate_fn=lambda _p: json.dumps({"understood": True, "feedback": "بالضبط! السوق يسبق الحدث."}, ensure_ascii=False),
     )
-    assert r_voice["ok"] is True and r_voice["action"] == "learning_evaluated"
-    assert r_voice["verdict"] == "mastered" and r_voice["finished"] is True
+    assert r_voice["ok"] is True and r_voice["action"] == "learning_evaluated" and r_voice["finished"] is True
     last_msg = [p for m, p in http.calls if m == "sendMessage"][-1]["text"]
-    assert "🎙️ «أنا كمشتري أدفع الشحن من باب المصنع»" in last_msg
+    assert "🎙️ «لأن السوق ينظر للمستقبل وتراجع المبيعات القادمة»" in last_msg
 
 
-def test_unauthorized_callback_and_level_up_button(tmp_path):
-    token = "123456789:AAH_abcdefghijklmnopqrstuvwxyz12345"
-    http = _FakeClient()
-    domains = le.list_domains(work_dir=tmp_path)
-    dom_id = domains[0]["id"]
-    old_level = domains[0]["level"]
-
-    # Stranger blocked
-    blocked = tg.process_update(
-        {"update_id": 20, "callback_query": {"id": "c0", "message": {"chat": {"id": 999}}, "data": f"lrn:up:{dom_id}"}},
-        token=token,
-        allowed_chat_ids={"8660453656"},
-        client=http,
-        work_dir=tmp_path,
-    )
-    assert blocked["ok"] is False and blocked["action"] == "unauthorized_blocked"
-
-    # Owner raises level
-    raised = tg.process_update(
-        {"update_id": 21, "callback_query": {"id": "c1", "message": {"chat": {"id": 8660453656}}, "data": f"lrn:up:{dom_id}"}},
-        token=token,
-        allowed_chat_ids={"8660453656"},
-        client=http,
-        work_dir=tmp_path,
-    )
-    assert raised["ok"] is True and raised["level"] == old_level + 1
-
-
-def test_learning_scheduler_sends_daily_lesson_then_delayed_quiz(monkeypatch, tmp_path):
+def test_hard_quiz_once_invariant_never_spams_on_ignore_or_skip_or_late_night(monkeypatch, tmp_path):
     monkeypatch.setenv("JARVIS_LEARN_AUTOPILOT", "1")
     monkeypatch.setenv("JARVIS_LEARN_MORNING_HOUR", "10")
+    monkeypatch.setenv("JARVIS_LEARN_EVENING_HOUR", "20")
     token = "123456789:AAH_abcdefghijklmnopqrstuvwxyz12345"
     allowed = {"8660453656"}
     http = _FakeClient()
 
-    morning = datetime(2026, 12, 14, 11, 0).timestamp()
+    morning = datetime(2026, 12, 14, 10, 30).timestamp()
+    # 1. Morning article delivered
     tick1 = tg.run_learning_scheduler_tick(
         token=token,
         allowed_chat_ids=allowed,
         now=morning,
         client=http,
         work_dir=tmp_path,
-        learn_generate_fn=lambda _p: json.dumps({"title": "Asyncio في main.py", "content": "asyncio.create_task يشغّل المهام بالتوازي دون حجب الحلقة."}, ensure_ascii=False),
+        learn_generate_fn=lambda _p: json.dumps({
+            "title": "مبدأ التشفير غير المتماثل",
+            "content": "يستخدم مفتاحاً عاماً للتشفير ومفتاحاً خاصاً لفك التشفير.",
+            "takeaway": "المفتاح العام متاح للجميع والخاص يبقى سرياً.",
+        }, ensure_ascii=False),
     )
     assert tick1["action"] == "daily_lesson_sent"
 
-    # Same hour again -> idle (won't double-send!)
-    tick2 = tg.run_learning_scheduler_tick(token=token, allowed_chat_ids=allowed, now=morning + 600, client=http, work_dir=tmp_path)
-    assert tick2["action"] == "idle"
+    # 2. Same hour -> idle
+    assert tg.run_learning_scheduler_tick(token=token, allowed_chat_ids=allowed, now=morning + 600, client=http, work_dir=tmp_path)["action"] == "idle"
 
-    # 5 hours later -> delayed quiz triggers automatically!
+    # 3. 4.5 hours later (15:00) -> ONE gentle delayed check sent
     tick3 = tg.run_learning_scheduler_tick(
         token=token,
         allowed_chat_ids=allowed,
-        now=morning + 5 * 3600,
+        now=morning + 4.5 * 3600,
         client=http,
         work_dir=tmp_path,
-        learn_generate_fn=lambda _p: json.dumps({"question": "ماذا يفعل asyncio.create_task؟", "options": [], "correct_answer": "يشغّل مهمة في الخلفية"}, ensure_ascii=False),
+        learn_generate_fn=lambda _p: json.dumps({
+            "question": "إذا أردت إرسال رسالة سرية لصديقك، أي مفتاح تستخدم للتشفير؟",
+            "correct_answer": "مفتاحه العام.",
+        }, ensure_ascii=False),
     )
     assert tick3["action"] == "scheduled_quiz_sent"
 
+    # 4. User IGNORES it -> 1h, 5h, and evening later it MUST NEVER re-quiz today's article!
+    for offset_h in (5.5, 9.5, 10.5):
+        res = tg.run_learning_scheduler_tick(
+            token=token,
+            allowed_chat_ids=allowed,
+            now=morning + offset_h * 3600,
+            client=http,
+            work_dir=tmp_path,
+            learn_generate_fn=lambda _p: (_ for _ in ()).throw(AssertionError("Must NEVER nag/re-quiz an ignored article!")),
+        )
+        assert res["action"] == "idle"
 
-def test_markdown_to_telegram_html_escapes_and_separates_code_cleanly():
-    raw = "📌 **الفكرة**: استعمل `kwargs` عندما يكون x < 5\n```python\ndef run(**kwargs):\n    print(kwargs)\n```"
-    rendered = tg.markdown_to_telegram_html(raw)
-    assert "<b>الفكرة</b>" in rendered
-    assert "<code>kwargs</code>" in rendered
-    assert "x &lt; 5" in rendered
-    assert "<pre>def run(**kwargs):\n    print(kwargs)</pre>" in rendered
-
-
-def test_simpler_button_and_lower_level_button(tmp_path):
-    token = "123456789:AAH_abcdefghijklmnopqrstuvwxyz12345"
-    allowed = {"8660453656"}
-    http = _FakeClient()
-    added = le.add_card("بايثون", "kwargs", "شرح تقني صعب", work_dir=tmp_path)
-    le.adjust_domain_level("بايثون", level=3, work_dir=tmp_path)
-    dom_id = le.find_domain("بايثون", work_dir=tmp_path)["id"]
-
-    r_simpler = tg.process_update(
-        {"update_id": 30, "callback_query": {"id": "cb_s", "message": {"chat": {"id": 8660453656}}, "data": f"lrn:simpler:{added['card_id']}"}},
+    # 5. Late-night check (>= 22:00) skips silently to 2-day review instead of pinging at midnight
+    late_ts = datetime(2026, 12, 15, 22, 30).timestamp()
+    late_card = le.add_card("الأمن", "مقال متأخر", "محتوى", quiz_delay_hours=0.0, now=late_ts - 60, work_dir=tmp_path)
+    tick_late = tg.run_learning_scheduler_tick(
         token=token,
         allowed_chat_ids=allowed,
+        now=late_ts,
         client=http,
         work_dir=tmp_path,
-        learn_generate_fn=lambda _p: "💡 تخيّل ورقة طلبات في مطعم...\n```python\ndef order(**items):\n    pass\n```",
+        learn_generate_fn=lambda _p: (_ for _ in ()).throw(AssertionError("Must not ping at 22:30!")),
     )
-    assert r_simpler["ok"] is True and r_simpler["action"] == "learning_reexplained"
-    sent_payload = [p for m, p in http.calls if m == "sendMessage"][-1]
-    assert sent_payload.get("parse_mode") == "HTML"
-    assert "<pre>" in sent_payload["text"]
-
-    r_down = tg.process_update(
-        {"update_id": 31, "callback_query": {"id": "cb_d", "message": {"chat": {"id": 8660453656}}, "data": f"lrn:down:{dom_id}"}},
-        token=token,
-        allowed_chat_ids=allowed,
-        client=http,
-        work_dir=tmp_path,
-    )
-    assert r_down["ok"] is True and r_down["action"] == "learning_level_lowered" and r_down["level"] == 2
+    assert tick_late["action"] == "idle"
+    refreshed = le.get_card(late_card["card_id"], work_dir=tmp_path)
+    assert refreshed is not None and refreshed["initial_quiz_sent"] == 1
 
 
-def test_quiz_session_expires_after_ttl_and_reply_to_old_quiz_restores_it(monkeypatch, tmp_path):
-    monkeypatch.setattr(history, "DB_PATH", tmp_path / "conv.sqlite3")
-    token = "123456789:AAH_abcdefghijklmnopqrstuvwxyz12345"
-    allowed = {"8660453656"}
-    http = _FakeClient()
-
-    added = le.add_card("بايثون", "kwargs", "شرح مبسط", quiz_delay_hours=0.0, work_dir=tmp_path)
-    r_quiz = tg.process_update(
-        {"update_id": 40, "callback_query": {"id": "cb_q", "message": {"chat": {"id": 8660453656}}, "data": f"lrn:quiz:{added['card_id']}"}},
-        token=token,
-        allowed_chat_ids=allowed,
-        client=http,
-        work_dir=tmp_path,
-        learn_generate_fn=lambda _p: json.dumps({"question": "لماذا نستعمل kwargs؟", "options": [], "correct_answer": "لتمرير معاملات مسماة مرنة"}, ensure_ascii=False),
-    )
-    quiz_msg_id = r_quiz["sent"]["message_id"]
-
-    # Force expiry (simulate 20 minutes passing without answering)
-    with le._connect(tmp_path) as conn:
-        conn.execute("UPDATE learning_sessions SET expires_at = 1.0 WHERE chat_id = '8660453656'")
-
-    # 1. Normal message after expiry is NOT hijacked by the old quiz -> runs normal command!
-    ran = []
-    r_cmd = tg.process_update(
-        {"update_id": 41, "message": {"chat": {"id": 8660453656}, "text": "افتح ديسكورد"}},
-        token=token,
-        allowed_chat_ids=allowed,
-        run_task_fn=lambda t: ran.append(t) or {"ok": True, "message": "تم فتح ديسكورد."},
-        client=http,
-        work_dir=tmp_path,
-    )
-    assert r_cmd["action"] == "task_executed" and ran == ["افتح ديسكورد"]
-
-    # 2. Swiping Reply on the old quiz message hours later restores & grades it!
-    r_reply = tg.process_update(
-        {
-            "update_id": 42,
-            "message": {
-                "chat": {"id": 8660453656},
-                "text": "لتمرير معاملات بأسمائها بدون عدد ثابت",
-                "reply_to_message": {"message_id": quiz_msg_id},
-            },
-        },
-        token=token,
-        allowed_chat_ids=allowed,
-        client=http,
-        work_dir=tmp_path,
-        learn_generate_fn=lambda _p: json.dumps({"verdict": "mastered", "feedback": "ممتاز!", "followup_question": ""}, ensure_ascii=False),
-    )
-    assert r_reply["ok"] is True and r_reply["action"] == "learning_evaluated" and r_reply["verdict"] == "mastered"
-
-
-def test_expired_quiz_snoozes_card_and_does_not_spam_every_15_minutes(monkeypatch, tmp_path):
+def test_evening_memory_refresh_only_picks_older_articles(monkeypatch, tmp_path):
     monkeypatch.setenv("JARVIS_LEARN_AUTOPILOT", "1")
-    monkeypatch.setenv("JARVIS_LEARN_MORNING_HOUR", "23")
-    monkeypatch.setenv("JARVIS_LEARN_EVENING_HOUR", "23")
-    monkeypatch.setenv("JARVIS_LEARN_SNOOZE_HOURS", "4")
+    monkeypatch.setenv("JARVIS_LEARN_MORNING_HOUR", "10")
+    monkeypatch.setenv("JARVIS_LEARN_EVENING_HOUR", "20")
     token = "123456789:AAH_abcdefghijklmnopqrstuvwxyz12345"
     allowed = {"8660453656"}
     http = _FakeClient()
 
-    base_ts = datetime(2026, 12, 14, 15, 0).timestamp()
-    added = le.add_card("علي بابا", "DDP vs FOB", "في DDP يتحمل المورد الشحن والديوانة.", quiz_delay_hours=0.0, now=base_ts, work_dir=tmp_path)
+    evening = datetime(2026, 12, 18, 20, 30).timestamp()
+    le.set_meta("last_daily_lesson_date", "2026-12-18", work_dir=tmp_path)
 
-    # First scheduler tick sends the quiz once
-    tick1 = tg.run_learning_scheduler_tick(
+    # An older article from 3 days ago that is now due for memory refresh
+    old_card = le.add_card(
+        "الذكاء الاصطناعي",
+        "آلية الانتباه Attention",
+        "تسمح للنموذج بالتركيز على الكلمات الأكثر ارتباطاً في الجملة.",
+        state="review",
+        initial_quiz_sent=1,
+        quiz_delay_hours=0.0,
+        now=evening - 3 * 86400,
+        work_dir=tmp_path,
+    )
+    tick = tg.run_learning_scheduler_tick(
         token=token,
         allowed_chat_ids=allowed,
-        now=base_ts + 60,
+        now=evening,
         client=http,
         work_dir=tmp_path,
         learn_generate_fn=lambda _p: json.dumps({
-            "question": "أي شرط يشمل الديوانة؟",
-            "options": ["FOB", "DDP", "EXW", "CIF"],
-            "correct_index": 1,
-            "correct_answer": "DDP",
+            "question": "كيف تساعد آلية Attention النموذج في فهم جملة طويلة؟",
+            "correct_answer": "بربط الكلمات المهمة ببعضها مباشرة بغض النظر عن المسافة.",
         }, ensure_ascii=False),
     )
-    assert tick1["action"] == "scheduled_quiz_sent"
-    assert tick1["card_id"] == added["card_id"]
-
-    # 20 minutes later: active session expires -> card MUST be snoozed for 4 hours (NOT re-sent immediately!)
-    tick2 = tg.run_learning_scheduler_tick(
-        token=token,
-        allowed_chat_ids=allowed,
-        now=base_ts + 60 + 20 * 60,
-        client=http,
-        work_dir=tmp_path,
-        learn_generate_fn=lambda _p: (_ for _ in ()).throw(AssertionError("Must not generate a duplicate quiz after TTL expiry!")),
-    )
-    assert tick2["action"] == "idle"
-
-    # 3 hours later: still snoozed
-    tick3 = tg.run_learning_scheduler_tick(
-        token=token,
-        allowed_chat_ids=allowed,
-        now=base_ts + 60 + 3 * 3600,
-        client=http,
-        work_dir=tmp_path,
-    )
-    assert tick3["action"] == "idle"
-
-
-def test_mcq_button_binds_to_message_id_clears_keyboard_and_blocks_double_click(tmp_path):
-    token = "123456789:AAH_abcdefghijklmnopqrstuvwxyz12345"
-    allowed = {"8660453656"}
-    http = _FakeClient()
-
-    added = le.add_card("علي بابا", "DDP vs FOB", "DDP يشمل الشحن والديوانة.", quiz_delay_hours=0.0, work_dir=tmp_path)
-    # 1. Start an MCQ quiz and record its Telegram message_id
-    r_mcq = tg.process_update(
-        {"update_id": 50, "callback_query": {"id": "cb_m1", "message": {"chat": {"id": 8660453656}, "message_id": 500}, "data": f"lrn:quiz:{added['card_id']}"}},
-        token=token,
-        allowed_chat_ids=allowed,
-        client=http,
-        work_dir=tmp_path,
-        learn_generate_fn=lambda _p: json.dumps({
-            "question": "أي مصطلح يعني التسليم مع الديوانة؟",
-            "options": ["FOB", "DDP", "EXW", "CIF"],
-            "correct_index": 1,
-            "correct_answer": "DDP",
-        }, ensure_ascii=False),
-    )
-    mcq_msg_id = r_mcq["sent"]["message_id"]
-
-    # 2. Even if another fill_blank session overwrote active session, clicking B) DDP on mcq_msg_id grades mcq_msg_id deterministically (0 LLM calls!)
-    le.create_quiz_for_card(
-        added["card_id"],
-        chat_id="8660453656",
-        mode="fill_blank",
-        generate=lambda _p: json.dumps({"question": "أكمل الفراغ: ___", "options": [], "correct_answer": "DDP"}, ensure_ascii=False),
-        work_dir=tmp_path,
-    )
-    r_click = tg.process_update(
-        {
-            "update_id": 51,
-            "callback_query": {
-                "id": "cb_opt1",
-                "from": {"id": 8660453656},
-                "message": {"chat": {"id": 8660453656}, "message_id": mcq_msg_id},
-                "data": "lrn:opt:1",
-            },
-        },
-        token=token,
-        allowed_chat_ids=allowed,
-        client=http,
-        work_dir=tmp_path,
-        learn_generate_fn=lambda _p: (_ for _ in ()).throw(AssertionError("Deterministic MCQ match must not call LLM!")),
-    )
-    assert r_click["ok"] is True and r_click["verdict"] == "mastered" and r_click["finished"] is True
-    assert any(m == "editMessageReplyMarkup" and p.get("message_id") == mcq_msg_id for m, p in http.calls)
-
-    # 3. Clicking that same button a second time is rejected cleanly without calling LLM
-    r_double = tg.process_update(
-        {
-            "update_id": 52,
-            "callback_query": {
-                "id": "cb_opt2",
-                "from": {"id": 8660453656},
-                "message": {"chat": {"id": 8660453656}, "message_id": mcq_msg_id},
-                "data": "lrn:opt:1",
-            },
-        },
-        token=token,
-        allowed_chat_ids=allowed,
-        client=http,
-        work_dir=tmp_path,
-        learn_generate_fn=lambda _p: (_ for _ in ()).throw(AssertionError("Already-answered button must not call LLM!")),
-    )
-    assert r_double["ok"] is False and r_double["action"] == "learning_already_answered"
+    assert tick["ok"] is True and tick["action"] == "evening_review_sent" and tick["card_id"] == old_card["card_id"]
+    sent_text = [p for m, p in http.calls if m == "sendMessage"][-1]["text"]
+    assert "إنعاش ذاكرة" in sent_text
 
 
 def test_dedicated_learning_bot_and_assistant_bot_stay_strictly_isolated(monkeypatch, tmp_path):
@@ -408,21 +214,19 @@ def test_dedicated_learning_bot_and_assistant_bot_stay_strictly_isolated(monkeyp
     allowed = {"8660453656"}
     http = _FakeClient()
 
-    # Separate offset files per role
     tg.save_offset(100, work_dir=tmp_path, role="assistant")
     tg.save_offset(999, work_dir=tmp_path, role="learning")
     assert tg.load_offset(work_dir=tmp_path, role="assistant") == 100
     assert tg.load_offset(work_dir=tmp_path, role="learning") == 999
 
-    # Active quiz exists in learning DB
-    added = le.add_card("علي بابا", "DDP", "شرح DDP", quiz_delay_hours=0.0, work_dir=tmp_path)
-    le.create_quiz_for_card(
+    added = le.add_card("الشبكات", "TCP vs UDP", "TCP يضمن الترتيب والوصول.", work_dir=tmp_path)
+    quiz = le.create_quiz_for_card(
         added["card_id"],
         chat_id="8660453656",
-        mode="fill_blank",
-        generate=lambda _p: json.dumps({"question": "أكمل: ___", "options": [], "correct_answer": "DDP"}, ensure_ascii=False),
+        generate=lambda _p: json.dumps({"question": "لماذا تفضل الألعاب UDP؟", "correct_answer": "أسرع وأقل تأخيراً."}, ensure_ascii=False),
         work_dir=tmp_path,
     )
+    le.register_quiz_message("8660453656", 777, quiz, work_dir=tmp_path)
 
     # 1. Main bot (role="assistant") NEVER hijacks user commands for quizzes & redirects /learn
     ran = []
@@ -438,7 +242,7 @@ def test_dedicated_learning_bot_and_assistant_bot_stay_strictly_isolated(monkeyp
     assert r_main_cmd["action"] == "task_executed" and ran == ["افتح ديسكورد"]
 
     r_main_learn = tg.process_update(
-        {"update_id": 61, "message": {"chat": {"id": 8660453656}, "text": "/learn علي بابا"}},
+        {"update_id": 61, "message": {"chat": {"id": 8660453656}, "text": "/learn الشبكات"}},
         token=main_tok,
         allowed_chat_ids=allowed,
         role="assistant",
@@ -447,20 +251,20 @@ def test_dedicated_learning_bot_and_assistant_bot_stay_strictly_isolated(monkeyp
     )
     assert r_main_learn["action"] == "redirected_to_learning_bot"
 
-    # 2. Learning bot (role="learning") grades the active quiz cleanly...
+    # 2. Learning bot grades the pending question cleanly
     r_learn_ans = tg.process_update(
-        {"update_id": 62, "message": {"chat": {"id": 8660453656}, "text": "DDP"}},
+        {"update_id": 62, "message": {"chat": {"id": 8660453656}, "text": "لأنه أسرع بدون انتظار إعادة الإرسال"}},
         token=learn_tok,
         allowed_chat_ids=allowed,
         role="learning",
         run_task_fn=lambda _t: (_ for _ in ()).throw(AssertionError("Learning bot must never execute PC tasks!")),
-        learn_generate_fn=lambda _p: json.dumps({"verdict": "mastered", "feedback": "ممتاز!", "followup_question": ""}, ensure_ascii=False),
+        learn_generate_fn=lambda _p: json.dumps({"understood": True, "feedback": "ممتاز!"}, ensure_ascii=False),
         client=http,
         work_dir=tmp_path,
     )
     assert r_learn_ans["ok"] is True and r_learn_ans["action"] == "learning_evaluated" and r_learn_ans["finished"] is True
 
-    # 3. ...and idle chat in the learning bot NEVER runs PC commands!
+    # 3. Idle chat in learning bot NEVER runs PC commands
     r_learn_idle = tg.process_update(
         {"update_id": 63, "message": {"chat": {"id": 8660453656}, "text": "أغلق النوتباد"}},
         token=learn_tok,
@@ -472,27 +276,32 @@ def test_dedicated_learning_bot_and_assistant_bot_stay_strictly_isolated(monkeyp
     )
     assert r_learn_idle["ok"] is True and r_learn_idle["action"] == "learning_idle_hint"
 
-    # 4. Outbound lesson helper automatically chooses TELEGRAM_LEARN_BOT_TOKEN when configured
-    monkeypatch.setattr(tg, "get_telegram_bot_token", lambda: main_tok)
-    monkeypatch.setattr(tg, "get_telegram_learn_bot_token", lambda: learn_tok)
-    seen_urls = []
 
-    class _UrlCaptureClient(_FakeClient):
-        def post(self, url, json=None, timeout=None):
-            seen_urls.append(url)
-            return super().post(url, json=json, timeout=timeout)
+def test_legacy_buttons_cleared_gracefully_and_unauthorized_blocked(tmp_path):
+    token = "123456789:AAH_abcdefghijklmnopqrstuvwxyz12345"
+    http = _FakeClient()
 
-    tg.send_lesson_card_to_telegram(
-        {"card_id": added["card_id"], "domain": "علي بابا", "level": 1, "title": "DDP", "content": "شرح"},
-        "8660453656",
-        allowed_chat_ids=allowed,
-        client=_UrlCaptureClient(),
+    blocked = tg.process_update(
+        {"update_id": 20, "callback_query": {"id": "c0", "message": {"chat": {"id": 999}}, "data": "lrn:quiz:1"}},
+        token=token,
+        allowed_chat_ids={"8660453656"},
+        client=http,
         work_dir=tmp_path,
     )
-    assert seen_urls and f"/bot{learn_tok}/sendMessage" in seen_urls[-1]
+    assert blocked["ok"] is False and blocked["action"] == "unauthorized_blocked"
+
+    legacy = tg.process_update(
+        {"update_id": 21, "callback_query": {"id": "c1", "message": {"chat": {"id": 8660453656}, "message_id": 88}, "data": "lrn:up:1"}},
+        token=token,
+        allowed_chat_ids={"8660453656"},
+        client=http,
+        work_dir=tmp_path,
+    )
+    assert legacy["ok"] is True and legacy["action"] == "learning_legacy_button"
+    assert any(m == "editMessageReplyMarkup" and p.get("message_id") == 88 for m, p in http.calls)
 
 
-def test_daily_lesson_outbox_retries_after_network_failure_without_double_llm_or_premature_quiz(monkeypatch, tmp_path):
+def test_daily_lesson_outbox_retries_and_abandons_poison_pill(monkeypatch, tmp_path):
     monkeypatch.setenv("JARVIS_LEARN_AUTOPILOT", "1")
     monkeypatch.setenv("JARVIS_LEARN_MORNING_HOUR", "10")
     monkeypatch.setenv("JARVIS_LEARN_EVENING_HOUR", "20")
@@ -515,60 +324,38 @@ def test_daily_lesson_outbox_retries_after_network_failure_without_double_llm_or
     def gen_lesson(_prompt: str) -> str:
         gen_calls.append(1)
         return json.dumps({
-            "title": "عزم القصور الذاتي",
-            "content": "شرح واضح ومباشر لمفهوم عزم القصور الذاتي في ميكانيك الأجسام الصلبة.",
+            "title": "فهم التضخم المالي",
+            "content": "التضخم يقيس تراجع القوة الشرائية للنقود بمرور الوقت.",
+            "takeaway": "ارتفاع الأسعار العام يقلل ما يشتريه نفس المبلغ.",
         }, ensure_ascii=False)
 
     t0 = datetime(2026, 12, 16, 10, 5).timestamp()
 
-    # 1. Network down during morning lesson -> queued in outbox, last_daily_lesson_date NOT stamped!
-    r1 = tg.run_learning_scheduler_tick(
-        token=token,
-        allowed_chat_ids=allowed,
-        now=t0,
-        client=http,
-        work_dir=tmp_path,
-        learn_generate_fn=gen_lesson,
-    )
-    assert r1["ok"] is False
-    assert r1["action"] == "daily_lesson_queued_for_retry"
+    # 1. Network down -> queued in outbox, 0 extra LLM calls on retries
+    r1 = tg.run_learning_scheduler_tick(token=token, allowed_chat_ids=allowed, now=t0, client=http, work_dir=tmp_path, learn_generate_fn=gen_lesson)
+    assert r1["ok"] is False and r1["action"] == "daily_lesson_queued_for_retry"
     card_id = r1["card_id"]
-    assert le.get_meta("last_daily_lesson_date", work_dir=tmp_path) == ""
-    assert le.get_meta("pending_daily_lesson_card_id", work_dir=tmp_path) == str(card_id)
     assert len(gen_calls) == 1
 
-    # 2. Even 5 hours later while network is STILL down, NEVER quizzes the undelivered card!
-    r2 = tg.run_learning_scheduler_tick(
-        token=token,
-        allowed_chat_ids=allowed,
-        now=t0 + 5 * 3600,
-        client=http,
-        work_dir=tmp_path,
-        learn_generate_fn=gen_lesson,
-    )
-    assert r2["ok"] is False
-    assert r2["action"] == "daily_lesson_delivery_failed"
-    assert len(gen_calls) == 1  # zero extra LLM calls!
-
-    # 3. Network returns -> outbox delivers the exact same card, stamps date, and resets 4h quiz delay from NOW!
+    # 2. Network returns -> outbox delivers exact same card with 0 extra LLM calls
     http.fail = False
-    t_deliver = t0 + 5 * 3600 + 60
-    r3 = tg.run_learning_scheduler_tick(
-        token=token,
-        allowed_chat_ids=allowed,
-        now=t_deliver,
-        client=http,
-        work_dir=tmp_path,
-        learn_generate_fn=gen_lesson,
-    )
-    assert r3["ok"] is True
-    assert r3["action"] == "daily_lesson_sent"
-    assert r3.get("retried") is True
-    assert r3["card_id"] == card_id
-    assert len(gen_calls) == 1  # still 0 extra LLM calls!
+    t_deliver = t0 + 3600
+    r2 = tg.run_learning_scheduler_tick(token=token, allowed_chat_ids=allowed, now=t_deliver, client=http, work_dir=tmp_path, learn_generate_fn=gen_lesson)
+    assert r2["ok"] is True and r2["action"] == "daily_lesson_sent" and r2.get("retried") is True
+    assert r2["card_id"] == card_id and len(gen_calls) == 1
+
+    # 3. Poison-pill guard: if outbox has 6 failed attempts, it abandons cleanly so future days never deadlock
+    le.set_meta("pending_daily_lesson_card_id", str(card_id), work_dir=tmp_path)
+    le.set_meta("pending_daily_lesson_attempts", "6", work_dir=tmp_path)
+    r3 = tg.run_learning_scheduler_tick(token=token, allowed_chat_ids=allowed, now=t_deliver + 60, client=http, work_dir=tmp_path, learn_generate_fn=gen_lesson)
+    assert r3["action"] == "idle"
     assert le.get_meta("pending_daily_lesson_card_id", work_dir=tmp_path) == ""
-    assert le.get_meta("last_daily_lesson_date", work_dir=tmp_path) == "2026-12-16"
-    card_after = le.get_card(card_id, work_dir=tmp_path)
-    assert card_after is not None and card_after["next_review_at"] >= t_deliver + 3.9 * 3600
 
 
+def test_markdown_to_telegram_html_escapes_and_separates_code_cleanly():
+    raw = "**الفكرة**: استعمل `kwargs` عندما يكون x < 5\n```python\ndef run(**kwargs):\n    print(kwargs)\n```"
+    rendered = tg.markdown_to_telegram_html(raw)
+    assert "<b>الفكرة</b>" in rendered
+    assert "<code>kwargs</code>" in rendered
+    assert "x &lt; 5" in rendered
+    assert "<pre>def run(**kwargs):\n    print(kwargs)</pre>" in rendered

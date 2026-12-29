@@ -28,9 +28,19 @@ MAX_ACTIVE_CARDS = 5
 MAX_ARCHIVED_CARDS = 25
 VALID_CARD_TYPES = {
     "note", "summary", "checklist", "pomodoro", "timer",
-    "stopwatch", "code", "links", "flashcard", "quiz", "unishare_plan",
+    "stopwatch", "code", "links", "flashcard", "quiz", "unishare_plan", "download",
 }
 _PINNED_TYPES = {"pomodoro", "timer", "stopwatch"}
+
+
+def _is_pinned_card(card: dict[str, Any]) -> bool:
+    ctype = str(card.get("type") or "")
+    if ctype in _PINNED_TYPES:
+        return True
+    if ctype == "download":
+        st = str((card.get("download_meta") or {}).get("status") or "").lower()
+        return st in {"starting", "downloading", "muxing"}
+    return False
 
 
 def _work_dir(work_dir: Path | None = None) -> Path:
@@ -204,6 +214,28 @@ def summarize_active_cards(
             item["score"] = len(correct)
             item["wrong_answers"] = wrong
             lines.append(f"- [quiz] «{title}» (id={cid}): تمت الإجابة على {len(answered)}/{len(qs)} | النتيجة {len(correct)}/{len(answered) or len(qs)}")
+        elif ctype == "download":
+            dm = c.get("download_meta") or {}
+            st = str(dm.get("status") or "downloading")
+            pct = float(dm.get("progress") or 0.0)
+            dl_mb = float(dm.get("downloaded_mb") or 0.0)
+            tot_mb = dm.get("total_mb")
+            spd = float(dm.get("speed_mb_s") or 0.0)
+            qual = str(dm.get("quality") or "").strip()
+            item["download_meta"] = dm
+            st_ar = {
+                "starting": "يبدأ التحميل",
+                "downloading": "جاري التحميل",
+                "muxing": "جاري الدمج النهائي",
+                "completed": "اكتمل التحميل",
+                "failed": "فشل التحميل",
+                "cancelled": "تم الإلغاء",
+            }.get(st, st)
+            size_part = f"{dl_mb:.1f}/{float(tot_mb):.1f} MB" if tot_mb else f"{dl_mb:.1f} MB"
+            spd_part = f" · {spd:.1f} MB/s" if spd > 0 and st == "downloading" else ""
+            qual_part = f" · {qual}" if qual else ""
+            detail_part = f" — {dm.get('detail')}" if st == "failed" and dm.get("detail") else ""
+            lines.append(f"- [download] «{title}» (id={cid}): {st_ar} {pct:.0f}% ({size_part}{spd_part}{qual_part}){detail_part}")
         elif ctype == "unishare_plan":
             ps = c.get("plan_summary") or {}
             cnt = ps.get("counts") or {}
@@ -342,6 +374,7 @@ def push_card(
     questions: list[Any] | None = None,
     plan_items: list[dict[str, Any]] | None = None,
     plan_summary: dict[str, Any] | None = None,
+    download_meta: dict[str, Any] | None = None,
     publishing: bool = False,
     answer: str = "",
     language: str = "",
@@ -372,6 +405,7 @@ def push_card(
             "links": "روابط مقترحة",
             "flashcard": "بطاقة مراجعة",
             "quiz": "اختبار سريع (MCQ)",
+            "download": "تحميل ملف",
         }.get(ctype, "بطاقة جارفيس")
 
     cid = re.sub(r"[^A-Za-z0-9_-]", "", str(card_id or ""))[:40] or f"card_{secrets.token_hex(4)}"
@@ -387,7 +421,15 @@ def push_card(
         "auto_close_at": (ts + float(auto_close_seconds)) if float(auto_close_seconds or 0) > 0 else 0.0,
     }
 
-    if ctype == "unishare_plan":
+    if ctype == "download":
+        dm = dict(download_meta) if isinstance(download_meta, dict) else {}
+        dm.setdefault("status", "downloading")
+        try:
+            dm["progress"] = max(0.0, min(100.0, float(dm.get("progress") or 0.0)))
+        except (TypeError, ValueError):
+            dm["progress"] = 0.0
+        card["download_meta"] = dm
+    elif ctype == "unishare_plan":
         if not isinstance(plan_items, list) or (not plan_items and not publishing):
             return {"ok": False, "error": "unishare_plan card requires non-empty plan_items (unless publishing/scanning)."}
         card["plan_items"] = list(plan_items)
@@ -442,23 +484,32 @@ def push_card(
         if not clean_content:
             return {"ok": False, "error": "Card content cannot be empty for a note/summary card."}
 
+    prev_status = ""
     with _LOCK:
-        cards = [c for c in _load_raw(work_dir) if c.get("id") != cid]
+        existing_cards = _load_raw(work_dir)
+        for old_c in existing_cards:
+            if old_c.get("id") == cid and old_c.get("type") == "download":
+                prev_status = str((old_c.get("download_meta") or {}).get("status") or "")
+                break
+        cards = [c for c in existing_cards if c.get("id") != cid]
         cards.append(card)
-        # Never evict active Pomodoro / Timer / Stopwatch cards when trimming old cards!
+        # Never evict active Pomodoro / Timer / Stopwatch / active Download cards when trimming old cards!
         while len(cards) > MAX_ACTIVE_CARDS:
-            drop_idx = next((i for i, c in enumerate(cards[:-1]) if c.get("type") not in _PINNED_TYPES), 0)
+            drop_idx = next((i for i, c in enumerate(cards[:-1]) if not _is_pinned_card(c)), 0)
             cards.pop(drop_idx)
         _save_raw(cards, work_dir)
 
-    log_background_event(
-        "hud",
-        "card_pushed",
-        ok=True,
-        detail=f"{ctype}#{cid}: {clean_title[:60]}",
-        data={"card_id": cid, "type": ctype, "source": card["source"]},
-        work_dir=work_dir,
-    )
+    cur_dl_status = str((card.get("download_meta") or {}).get("status") or "") if ctype == "download" else ""
+    should_log = (ctype != "download") or (cur_dl_status != prev_status)
+    if should_log:
+        log_background_event(
+            "hud",
+            "card_pushed",
+            ok=True,
+            detail=f"{ctype}#{cid}: {clean_title[:60]}",
+            data={"card_id": cid, "type": ctype, "source": card["source"]},
+            work_dir=work_dir,
+        )
     msg = f"تم عرض البطاقة «{clean_title}» على سطح المكتب."
     gaming_hidden = False
     try:
@@ -480,27 +531,47 @@ def push_card(
 
 
 def dismiss_card(card_id: str = "all", *, work_dir: Path | None = None) -> dict[str, Any]:
-    """Dismiss one HUD card by id or all cards, archiving them so Sir can restore them later with full state."""
+    """Dismiss one HUD card by id or all cards, archiving them and cancelling any active download card being closed."""
     target = str(card_id or "all").strip()
+    to_cancel: list[str] = []
     with _LOCK:
         cards = _load_raw(work_dir)
         if target.lower() in {"all", "*", ""}:
+            for c in cards:
+                if c.get("type") == "download" and str((c.get("download_meta") or {}).get("status") or "") in {"starting", "downloading", "muxing"}:
+                    to_cancel.append(str(c.get("id") or ""))
             removed = len(cards)
             if cards:
                 _archive_cards(cards, work_dir)
             _save_raw([], work_dir)
-            return {"ok": True, "removed": removed, "message": "تم إغلاق جميع البطاقات العائمة وحفظها في الأرشيف."}
-        dismissed = [c for c in cards if c.get("id") == target]
-        remaining = [c for c in cards if c.get("id") != target]
-        removed = len(dismissed)
-        if removed:
-            _archive_cards(dismissed, work_dir)
-            _save_raw(remaining, work_dir)
-        return {
-            "ok": removed > 0,
-            "removed": removed,
-            "message": "تم إغلاق البطاقة وحفظ حالتها في الأرشيف." if removed else f"لم يتم العثور على البطاقة {target}.",
-        }
+            result = {"ok": True, "removed": removed, "message": "تم إغلاق جميع البطاقات العائمة وحفظها في الأرشيف."}
+        else:
+            dismissed = [c for c in cards if c.get("id") == target]
+            remaining = [c for c in cards if c.get("id") != target]
+            for c in dismissed:
+                if c.get("type") == "download" and str((c.get("download_meta") or {}).get("status") or "") in {"starting", "downloading", "muxing"}:
+                    to_cancel.append(str(c.get("id") or ""))
+            removed = len(dismissed)
+            if removed:
+                _archive_cards(dismissed, work_dir)
+                _save_raw(remaining, work_dir)
+            result = {
+                "ok": removed > 0,
+                "removed": removed,
+                "message": (
+                    "تم إيقاف التحميل وإغلاق البطاقة." if (removed and to_cancel)
+                    else ("تم إغلاق البطاقة وحفظ حالتها في الأرشيف." if removed else f"لم يتم العثور على البطاقة {target}.")
+                ),
+            }
+    for cid in to_cancel:
+        if cid:
+            flag = _cancel_flag_path(cid, work_dir)
+            try:
+                flag.parent.mkdir(parents=True, exist_ok=True)
+                flag.write_text(str(time.time()), encoding="utf-8")
+            except OSError:
+                pass
+    return result
 
 
 def restore_archived_card(query: str = "", *, work_dir: Path | None = None, now: float | None = None) -> dict[str, Any]:
@@ -871,6 +942,81 @@ def save_card_to_learning(card_id: str, *, work_dir: Path | None = None) -> dict
         title=title,
         content=body,
         source_ref=f"hud_card:{card_id}",
+        state="review",
+        initial_quiz_sent=1,
+        quiz_delay_hours=48.0,
         work_dir=work_dir,
     )
     return res
+
+
+def _cancel_flag_path(card_id: str, work_dir: Path | None = None) -> Path:
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", str(card_id or ""))[:48] or "unknown"
+    return _work_dir(work_dir) / "downloads_tmp" / f"cancel_{safe_id}.flag"
+
+
+def clear_download_cancel(card_id: str, *, work_dir: Path | None = None) -> None:
+    try:
+        _cancel_flag_path(card_id, work_dir).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def is_download_cancelled(card_id: str, *, work_dir: Path | None = None) -> bool:
+    try:
+        return _cancel_flag_path(card_id, work_dir).is_file()
+    except OSError:
+        return False
+
+
+def request_download_cancel(card_id: str, *, work_dir: Path | None = None) -> dict[str, Any]:
+    """Signal a running download worker (even in another process) to abort cleanly and mark the card cancelled."""
+    cid = str(card_id or "").strip()
+    if not cid:
+        return {"ok": False, "error": "Missing card_id"}
+    flag = _cancel_flag_path(cid, work_dir)
+    try:
+        flag.parent.mkdir(parents=True, exist_ok=True)
+        flag.write_text(str(time.time()), encoding="utf-8")
+    except OSError:
+        pass
+    with _LOCK:
+        cards = _load_raw(work_dir)
+        for card in cards:
+            if card.get("id") == cid and card.get("type") == "download":
+                dm = dict(card.get("download_meta") or {})
+                if str(dm.get("status") or "") not in {"completed", "failed"}:
+                    dm["status"] = "cancelled"
+                    dm["detail"] = "تم إلغاء التحميل بطلب منك."
+                    card["download_meta"] = dm
+                    card["updated_at"] = time.time()
+                    _save_raw(cards, work_dir)
+                return {"ok": True, "card_id": cid, "status": dm.get("status")}
+    return {"ok": True, "card_id": cid, "status": "cancelled"}
+
+
+def find_active_download_card(
+    *,
+    card_id: str = "",
+    destination_path: str = "",
+    work_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """Return an active (starting/downloading/muxing) download card matching card_id or destination_path."""
+    norm_dest = str(destination_path or "").strip().casefold()
+    now = time.time()
+    for card in list_cards(work_dir=work_dir, now=now):
+        if card.get("type") != "download":
+            continue
+        dm = card.get("download_meta") or {}
+        st = str(dm.get("status") or "").lower()
+        if st not in {"starting", "downloading", "muxing"}:
+            continue
+        # Ignore stale zombie cards that haven't been updated for >3 minutes
+        if (now - float(card.get("updated_at") or 0.0)) > 180.0:
+            continue
+        if card_id and str(card.get("id") or "") == card_id:
+            return card
+        c_dest = str(dm.get("destination_path") or "").strip().casefold()
+        if norm_dest and c_dest and c_dest == norm_dest:
+            return card
+    return None

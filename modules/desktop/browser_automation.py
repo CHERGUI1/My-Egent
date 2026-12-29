@@ -178,7 +178,7 @@ async def _run(action: str, target: str) -> dict[str, Any]:
         return {"ok": True, "url": page.url, "title": await page.title(), "reused_existing_tab": False, "message": "Opened in the current JARVIS browser tab."}
 
     if act in {"search", "search_web"}:
-        url = f"https://search.brave.com/search?q={quote_plus(value)}"
+        url = f"https://www.google.com/search?q={quote_plus(value)}"
         await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
         return {"ok": True, "url": page.url, "title": await page.title(), "message": "Search results opened in JARVIS-managed browser."}
 

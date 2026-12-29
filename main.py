@@ -657,11 +657,16 @@ async def handle_tool_call(
     thinking_stop = asyncio.Event()
 
     async def thinking_feedback() -> None:
-        """Keep a long-running turn audibly alive without interrupting speech."""
+        """Keep a long-running turn audibly alive and refresh task heartbeat."""
         await asyncio.sleep(1.0)
+        last_heartbeat = time.monotonic()
         while not thinking_stop.is_set():
             if not (audio and audio.is_playing):
                 sound_fx.play("thinking")
+            now_mono = time.monotonic()
+            if ACTIVE_LIVE_TASK_ID and (now_mono - last_heartbeat) >= 60.0:
+                last_heartbeat = now_mono
+                await asyncio.to_thread(LIVE_LEDGER.touch, ACTIVE_LIVE_TASK_ID)
             try:
                 await asyncio.wait_for(thinking_stop.wait(), timeout=2.4)
             except asyncio.TimeoutError:
@@ -914,6 +919,8 @@ async def receive_responses(session: object, audio: AudioManager, state: LiveSes
                         ACTIVE_LIVE_RESPONSE_TEXT = ""
                         LIVE_LEDGER.event(confirmation_target, "Voice approval received; JARVIS is confirming the pending action.", metadata={"source": "voice_confirmation"})
                     else:
+                        if ACTIVE_LIVE_TASK_ID and not ACTIVE_LIVE_TASK_AWAITING_APPROVAL:
+                            LIVE_LEDGER.update(ACTIVE_LIVE_TASK_ID, "cancelled", "Superseded by a new voice turn.")
                         TASK_CONTROLLER.begin(transcript)
                         ACTIVE_LIVE_TASK_ID = LIVE_LEDGER.create(transcript, channel="voice").id
                         ACTIVE_LIVE_TASK_AWAITING_APPROVAL = False
@@ -984,6 +991,11 @@ async def receive_responses(session: object, audio: AudioManager, state: LiveSes
     finally:
         for pending_tool_task in list(background_tool_tasks):
             pending_tool_task.cancel()
+        if ACTIVE_LIVE_TASK_ID and not ACTIVE_LIVE_TASK_AWAITING_APPROVAL:
+            LIVE_LEDGER.update(ACTIVE_LIVE_TASK_ID, "cancelled", "Live voice session disconnected before turn completed.")
+            ACTIVE_LIVE_TASK_ID = None
+            ACTIVE_LIVE_TASK_REQUEST = ""
+            ACTIVE_LIVE_TASK_FINAL_STATE = None
         if ACTIVE_CONVERSATION_ID is not None:
             finish_conversation_turn(ACTIVE_CONVERSATION_ID, ACTIVE_LIVE_RESPONSE_TEXT, "interrupted")
             ACTIVE_CONVERSATION_ID = None
@@ -1709,6 +1721,11 @@ async def run() -> None:
             email_watcher.stop_email_watcher()
         except Exception:
             pass
+        try:
+            from modules.desktop import chrome_bridge
+            chrome_bridge.stop_chrome_bridge()
+        except Exception:
+            pass
 
 
 def main() -> None:
@@ -1747,6 +1764,11 @@ def main() -> None:
         email_watcher.start_email_watcher()
     except Exception as exc:
         print(f"[main] Email watcher initialization error: {exc}")
+    try:
+        from modules.desktop import chrome_bridge
+        chrome_bridge.start_chrome_bridge()
+    except Exception as exc:
+        print(f"[main] Chrome bridge initialization error: {exc}")
     try:
         asyncio.run(run())
     except KeyboardInterrupt:

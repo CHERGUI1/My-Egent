@@ -893,8 +893,8 @@ TOOL_DECLARATIONS = [
 
                 "description": (
                     "Manage Sir's UniShare university platform (unishare.page — FST Tangier v1.9.1) local automation. "
-                    "STRICT HONESTY CONTRACT: ALWAYS report exact counts from the tool output (`published`, `already_published`, `rejected`, `failed`, and `remaining_in_folder`). "
-                    "NEVER claim full completion if any file failed, was skipped, or remains in a next batch — explicitly declare every failure and its exact reason. "
+                    "STRICT HONESTY CONTRACT: ALWAYS report exact counts from the tool output (`published`, `already_published`, `rejected`, `failed`, `quarantined_count`, `missing_catalog_suggestions`, and `remaining_in_folder`). "
+                    "NEVER claim full completion if any file failed, was skipped, was quarantined to `_UniShare_En_Attente` (e.g. S2/S4 or missing modules), or remains in a next batch — explicitly list missing modules so Sir can add them to UniShare. "
                     "Never guess or hardcode old filiere/subject slugs (like mip/ge-gm/mipc) — always inspect live slugs via 'list_catalog' first when editing or unsure. "
                     "Modules with `shared_group` auto-appear in all sibling filieres on UniShare — upload ONCE under one primary filiere, never duplicate. "
                     "Keep titles clean and academic (never include student/note-taker names or raw filenames). Actions: "
@@ -1655,7 +1655,7 @@ TOOL_DECLARATIONS = [
 
                 "name": "browser_control",
 
-                "description": "Control one persistent visible JARVIS browser session. For any website or browser request, use this tool instead of launching Chrome separately. Actions include ensure (reuse current session/tab), open, search, youtube_search, youtube_latest, open_video, read_page, click_text, new_tab, close_tab, refresh, scroll, back, and YouTube video controls: skip_ad (only clicks YouTube's visible skip-ad button), video_volume_up, video_volume_down, set_video_volume (target is 0-100), fullscreen, and exit_fullscreen. Video controls require an active YouTube video in the current tab; report when an ad cannot be skipped or fullscreen did not activate. For latest/newest video requests, inspect results and open the exact matching URL. Never open another browser/tab unless explicitly requested.",
+                "description": "Control Sir's live dedicated Google Chrome profile (ASAMPTO) via the isolated JARVIS Chrome MV3 extension. Use this for ALL interactive web tasks: opening a URL ('open'), searching INSIDE the current website's search box ('site_search'), reading ref-indexed page elements including <input> boxes ('read_page'), clicking links/buttons/video players by exact ref like 'e5' or visible text ('click'), filling an input by ref ('fill'), managing tabs ('list_tabs', 'switch_tab', 'new_tab', 'close_tab', 'back', 'refresh', 'scroll_down', 'scroll_up'), or sniffing video streams/resolutions as opaque media_ids ('sniff_media', which auto-starts video playback inside iframes and captures .mp4/.m3u8 streams without clicking ad-heavy Download pages, and 'list_media'). Automatically neutralizes invisible JS click-hijack overlays and closes foreign ad popups. Use 'search' ONLY for Google web search (use 'site_search' to search inside the current website!).",
 
                 "parameters": {
 
@@ -1663,9 +1663,17 @@ TOOL_DECLARATIONS = [
 
                     "properties": {
 
-                        "action": {"type": "STRING", "description": "Action: 'ensure', 'open', 'search', 'youtube_search', 'youtube_latest', 'open_video', 'skip_ad', 'video_volume_up', 'video_volume_down', 'set_video_volume', 'fullscreen', 'exit_fullscreen', 'new_tab', 'close_tab', 'refresh', 'scroll_down', 'scroll_up', 'back', 'extract_page', 'read_page', or 'click_text'."},
+                        "action": {"type": "STRING", "description": "Action: 'ensure', 'open', 'site_search', 'read_page', 'click', 'click_text', 'fill', 'sniff_media', 'list_media', 'list_tabs', 'switch_tab', 'new_tab', 'close_tab', 'refresh', 'scroll_down', 'scroll_up', 'back', 'search', 'youtube_search', 'youtube_latest', 'extract_page'."},
 
-                        "target": {"type": "STRING", "description": "Target URL or search query; for set_video_volume use a percentage from 0 to 100, and for volume_up/down an optional adjustment percentage (default 10)."},
+                        "target": {"type": "STRING", "description": "URL for 'open', search query for 'site_search'/'search', element ref (e.g. 'e5') or visible text for 'click', tab_id for 'switch_tab', or wait seconds for 'sniff_media'."},
+
+                        "ref": {"type": "STRING", "description": "Optional explicit element ref from read_page (e.g. 'e3') for 'click' or 'fill'."},
+
+                        "value": {"type": "STRING", "description": "Text value to type when action='fill'."},
+
+                        "seconds": {"type": "INTEGER", "description": "Optional listen window (4-45s) when action='sniff_media'."},
+
+                        "auto_play": {"type": "BOOLEAN", "description": "Optional: attempt to click video play button inside player iframe during action='sniff_media'."}
 
                     },
 
@@ -2727,20 +2735,51 @@ TOOL_DECLARATIONS = [
             },
             {
                 "name": "manage_learning",
-                "description": "Manage Sir's personal active-learning & spaced-repetition system (shared between PC voice and Telegram). Use this when Sir asks by voice or text to add a learning domain ('أضف مجال كذا للاختبارات'), raise/lower difficulty level ('أعرف الأساسيات ارفع المستوى'), list domains, save a study card, or generate a lesson from a topic or PDF/code file and optionally push it to Telegram.",
+                "description": "Manage Sir's daily Telegram mini-articles and gentle memory-refresh tracks (shared between PC voice and Telegram). Works for ANY topic: start a progressive track ('افتح لي مسار عن البورصة'), archive/stop a topic, list active topics, save a quick note, or write & send a fresh article/discovery now.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
-                        "action": {"type": "STRING", "enum": ["list_domains", "add_domain", "raise_level", "lower_level", "add_card", "teach_now"]},
-                        "domain": {"type": "STRING", "description": "Domain name, e.g. 'ميكانيك الأجسام الصلبة', 'قراءة كود بايثون وجارفيس', 'الاستيراد والتجارة من علي بابا', or a new domain."},
-                        "level": {"type": "INTEGER", "description": "Optional explicit difficulty level 1..5."},
-                        "notes": {"type": "STRING", "description": "Optional focus notes (e.g. 'skip basics, focus on vectors and torseurs')."},
-                        "title": {"type": "STRING", "description": "Optional card title for add_card."},
-                        "content": {"type": "STRING", "description": "Card body for add_card."},
-                        "source_path": {"type": "STRING", "description": "Optional path to a course PDF or Python file to ground the lesson in."},
-                        "send_to_telegram": {"type": "BOOLEAN", "description": "If true on teach_now, also push the generated lesson card with quiz buttons to Sir's Telegram."}
+                        "action": {"type": "STRING", "enum": ["list_domains", "add_domain", "archive_domain", "teach_now", "discover_now", "add_card"]},
+                        "domain": {"type": "STRING", "description": "Any topic/track name (e.g. 'البورصة', 'الأمن السيبراني', 'الذكاء الاصطناعي', etc.). Leave empty on teach_now for automatic daily pick."},
+                        "notes": {"type": "STRING", "description": "Optional focus notes for a track."},
+                        "title": {"type": "STRING", "description": "Optional title for add_card."},
+                        "content": {"type": "STRING", "description": "Note body for add_card."},
+                        "send_to_telegram": {"type": "BOOLEAN", "description": "If true on teach_now/discover_now, also push the generated article to Sir's Telegram."}
                     },
                     "required": ["action"]
+                }
+            },
+            {
+                "name": "browser_profiles_tool",
+                "description": "Read-only Chrome/Edge profile & bookmark discovery (reads BOTH local Bookmarks and Chrome signed-in AccountBookmarks; NEVER touches passwords or cookies) and safe profile launcher. Use this to: (1) list Chrome/Edge profiles ('list_profiles'), (2) bind ONE dedicated Google Chrome profile for JARVIS ('set_chrome_profile', Edge stays isolated), (3) list all bookmarks in a browser/profile ('list_bookmarks'), (4) search bookmarks by keyword ('search_bookmarks', empty query also lists bookmarks), or (5) open a specific Chrome/Edge profile and optional http(s) URL ('open_profile_url').",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {"type": "STRING", "enum": ["list_profiles", "set_chrome_profile", "list_bookmarks", "search_bookmarks", "open_profile_url"]},
+                        "browser": {"type": "STRING", "description": "'chrome', 'edge', or 'all' (default 'all' for listing/searching, 'chrome' for opening)."},
+                        "profile": {"type": "STRING", "description": "Profile name, email, or folder ('Default', 'Profile 5'). Leave empty on Chrome to use the saved dedicated JARVIS Chrome profile."},
+                        "query": {"type": "STRING", "description": "Optional keyword or site name for search_bookmarks (leave empty to list bookmarks), or profile query for set_chrome_profile."},
+                        "url": {"type": "STRING", "description": "Complete http:// or https:// URL for open_profile_url."},
+                        "limit": {"type": "INTEGER", "description": "Max bookmark matches (default 20)."}
+                    },
+                    "required": ["action"]
+                }
+            },
+            {
+                "name": "idm_download",
+                "description": "Universal media & file downloader with live Desktop HUD progress bar. Automatically routes: (1) YouTube, Instagram, TikTok, X/Twitter, Facebook, Reddit, Vimeo, Twitch, SoundCloud & 1000+ social/video URLs directly to `yt-dlp` (NEVER open SnapInsta or third-party sites); (2) HLS (.m3u8) streams captured via `browser_control(action='sniff_media', auto_play=True)` as an opaque `media_id` to JARVIS's concurrent HLS downloader; (3) Direct file URLs (.mp4/.zip/.pdf) to IDM. CRITICAL: When the user says 'حمّل هذا الفيديو' / 'download the video currently open in Chrome' without giving a URL, ALWAYS set `use_current_tab=true` (and OMIT `url`) so JARVIS reads the REAL active Chrome tab URL — NEVER invent, guess, or recall placeholder URLs (such as dQw4w9WgXcQ)! Default quality cap is 1080p unless user explicitly requests '720p', '480p', '4k'/'best', or 'audio'/'mp3'.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "use_current_tab": {"type": "BOOLEAN", "description": "Set true when the user wants to download the video/page CURRENTLY OPEN in Chrome (e.g. 'حمّل هذا الفيديو' / 'download this video'). Reads the exact live Chrome URL automatically; omit `url` when true."},
+                        "url": {"type": "STRING", "description": "Exact http:// or https:// URL explicitly provided by the user or read from a tool (NEVER guessed/invented). Omit when using use_current_tab=true or media_id."},
+                        "media_id": {"type": "STRING", "description": "Exact opaque media handle returned by a prior browser_control(action='sniff_media' or 'list_media') call in this session. Never guess one."},
+                        "quality": {"type": "STRING", "description": "Optional quality preference: default '1080p' (highest available up to 1080p). Pass '720p', '480p', '1440p', '4k'/'best', or 'audio'/'mp3' when the user explicitly requests it."},
+                        "engine": {"type": "STRING", "description": "Optional engine override: 'auto' (default), 'yt_dlp' (force yt-dlp for any supported webpage URL), or 'idm'."},
+                        "filename": {"type": "STRING", "description": "Optional suggested output filename (e.g. 'Episode_08.mp4')."},
+                        "folder": {"type": "STRING", "description": "Optional existing local destination folder path."},
+                        "start_now": {"type": "BOOLEAN", "description": "For IDM direct downloads: if true, start immediately without IDM confirmation popup (default false)."}
+                    }
                 }
             },
             {
@@ -3038,7 +3077,7 @@ _VOICE_TOOL_NAMES = {
     "manage_file", "manage_file_batch", "read_text_file",
     "list_files", "search_files", "read_pdf_document", "open_file",
     # Direct quick web & daily info
-    "search_web", "open_url", "get_current_time", "get_weather",
+    "search_web", "open_url", "browser_profiles_tool", "idm_download", "get_current_time", "get_weather",
     # Direct WhatsApp & Discord daily actions
     "check_whatsapp_notifications", "read_whatsapp_chat", "send_whatsapp_message",
     "send_whatsapp_voice_note", "play_whatsapp_voice_note", "transcribe_whatsapp_voice_note",
@@ -4723,11 +4762,12 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
         ),
 
         "browser_control": lambda: app_navigator.browser_control(
-
             str(arguments.get("action", "open")),
-
             str(arguments.get("target", "")),
-
+            value=str(arguments.get("value", "")),
+            ref=str(arguments.get("ref", "")),
+            seconds=int(arguments["seconds"]) if arguments.get("seconds") is not None else None,
+            auto_play=bool(arguments.get("auto_play", False)),
         ),
 
         "universal_input": lambda: app_navigator.universal_input(
@@ -5065,12 +5105,28 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
         "manage_learning": lambda: __import__("modules.core.learning_engine", fromlist=["manage_learning_action"]).manage_learning_action(
             str(arguments.get("action") or ""),
             domain=str(arguments.get("domain") or ""),
-            level=int(arguments["level"]) if arguments.get("level") is not None else None,
             notes=str(arguments.get("notes") or ""),
             content=str(arguments.get("content") or ""),
             title=str(arguments.get("title") or ""),
-            source_path=str(arguments.get("source_path") or ""),
             send_to_telegram=bool(arguments.get("send_to_telegram", False)),
+        ),
+        "browser_profiles_tool": lambda: __import__("modules.desktop.browser_profiles", fromlist=["browser_profiles_action"]).browser_profiles_action(
+            str(arguments.get("action") or ""),
+            browser=str(arguments.get("browser") or "all"),
+            profile=str(arguments.get("profile") or ""),
+            query=str(arguments.get("query") or ""),
+            url=str(arguments.get("url") or ""),
+            limit=int(arguments.get("limit") or 12),
+        ),
+        "idm_download": lambda: __import__("modules.desktop.browser_profiles", fromlist=["download_with_idm"]).download_with_idm(
+            str(arguments.get("url") or ""),
+            media_id=str(arguments.get("media_id") or ""),
+            filename=str(arguments.get("filename") or ""),
+            folder=str(arguments.get("folder") or ""),
+            quality=str(arguments.get("quality") or ""),
+            engine=str(arguments.get("engine") or ""),
+            use_current_tab=bool(arguments.get("use_current_tab", False)),
+            start_now=bool(arguments.get("start_now", False)),
         ),
         "check_recent_emails": lambda: __import__("modules.core.email_watcher", fromlist=["fetch_recent_emails"]).fetch_recent_emails(
             limit=int(arguments.get("limit") or 10),

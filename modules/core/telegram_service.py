@@ -46,6 +46,7 @@ _PIN_LOCKOUT_SECONDS = 900.0
 _PIN_CANCEL_WORDS = {"/cancel", "cancel", "إلغاء", "الغاء"}
 
 _STATE_LOCK = threading.RLock()
+_LEARN_TICK_LOCK = threading.Lock()
 _STOP_EVENT = threading.Event()
 _THREAD: threading.Thread | None = None
 _RUNNING = False
@@ -1136,55 +1137,36 @@ def _current_code_version(root: Path = _ROOT_DIR) -> str:
 
 
 def _format_lesson_payload(lesson: dict[str, Any], *, work_dir: Path | None = None) -> tuple[str, dict[str, Any]]:
-    from modules.core import learning_engine as le
-
+    _ = work_dir
     card_id = int(lesson["card_id"])
-    dom = le.find_domain(str(lesson.get("domain") or ""), work_dir=work_dir)
-    dom_id = int(dom["id"]) if dom else 0
-    level = lesson.get("domain_level") or (dom["level"] if dom else 1)
+    step_num = int(lesson.get("step_number") or 0)
+    mode = str(lesson.get("mode") or lesson.get("kind") or "track")
+    if mode == "track" and step_num > 0:
+        header = f"📖 **{lesson['domain']} · الحلقة {step_num}**"
+    else:
+        header = f"🌍 **مقال اليوم — {lesson['domain']}**"
     text = (
-        f"📘 **معلومة جديدة — {lesson['domain']} (المستوى {level}/5)**\n"
-        f"🔹 **{lesson['title']}**\n\n"
+        f"{header}\n"
+        f"**{lesson['title']}**\n\n"
         f"{lesson['content']}\n\n"
-        "⏰ سأسألك عنها لاحقاً لتثبيتها، أو اختر من الأزرار:"
+        "⏰ سأختبرك بسؤال واحد لاحقاً لتثبيت الفكرة، أو اضغط الزر إذا أنهيت القراءة الآن:"
     )
     rows: list[list[dict[str, str]]] = [
-        [
-            {"text": "🎯 اختبرني الآن", "callback_data": f"lrn:quiz:{card_id}"},
-            {"text": "❓ لم أفهم — اشرح أبسط", "callback_data": f"lrn:simpler:{card_id}"},
-        ]
+        [{"text": "🧠 اختبرني الآن", "callback_data": f"lrn:quiz:{card_id}"}]
     ]
-    if dom_id:
-        rows.append([
-            {"text": "⬇️ أسهل", "callback_data": f"lrn:down:{dom_id}"},
-            {"text": "⬆️ أصعب", "callback_data": f"lrn:up:{dom_id}"},
-        ])
     return text, {"inline_keyboard": rows}
 
 
-def _format_quiz_payload(quiz: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    mode_label = {
-        "mcq": "اختيار من متعدد",
-        "fill_blank": "أكمل الفراغ (أجب بالكتابة أو الصوت)",
-        "open": "سؤال فهم (أجب بالصوت أو الكتابة)",
-    }.get(str(quiz.get("quiz_mode")), "سؤال")
-    lines = [
-        f"🧠 اختبار سريع — {quiz['domain']}",
-        f"({mode_label})",
-        "",
-        str(quiz["question"]),
-    ]
-    rows: list[list[dict[str, str]]] = []
-    options = list(quiz.get("options") or [])
-    if quiz.get("quiz_mode") == "mcq" and options:
-        letters = ("A", "B", "C", "D")
-        lines.append("")
-        for idx, opt in enumerate(options[:4]):
-            tag = letters[idx]
-            lines.append(f"{tag}) {opt}")
-            rows.append([{"text": f"{tag}) {opt[:48]}", "callback_data": f"lrn:opt:{idx}"}])
-    rows.append([{"text": "⏭️ تخطي السؤال", "callback_data": "lrn:skip"}])
-    return "\n".join(lines), {"inline_keyboard": rows}
+def _format_quiz_payload(quiz: dict[str, Any], *, is_memory_refresh: bool = False) -> tuple[str, dict[str, Any]]:
+    heading = f"🔁 **إنعاش ذاكرة — {quiz['domain']}**" if is_memory_refresh else f"🧠 **سؤال سريع — {quiz['domain']}**"
+    text = (
+        f"{heading}\n"
+        f"({quiz.get('title', '')})\n\n"
+        f"{quiz['question']}\n\n"
+        "💬 أجب بالصوت أو الكتابة في جملة أو جملتين."
+    )
+    rows = [[{"text": "⏭️ تخطي", "callback_data": "lrn:skip"}]]
+    return text, {"inline_keyboard": rows}
 
 
 def _default_learning_bot_token() -> str:
@@ -1239,15 +1221,17 @@ def send_quiz_to_telegram(
     quiz: dict[str, Any],
     chat_id: str | int | None = None,
     *,
+    is_memory_refresh: bool = False,
     token: str | None = None,
     allowed_chat_ids: set[str] | None = None,
     client: httpx.Client | None = None,
+    now: float | None = None,
     work_dir: Path | None = None,
 ) -> dict[str, Any]:
     from modules.core import learning_engine as le
 
     effective_token = token if token is not None else _default_learning_bot_token()
-    text, markup = _format_quiz_payload(quiz)
+    text, markup = _format_quiz_payload(quiz, is_memory_refresh=is_memory_refresh)
     sent = send_telegram_message(
         text,
         chat_id,
@@ -1259,7 +1243,7 @@ def send_quiz_to_telegram(
         parse_html=True,
     )
     if sent.get("ok") and sent.get("message_id") and sent.get("chat_id"):
-        le.register_quiz_message(str(sent["chat_id"]), int(sent["message_id"]), work_dir=work_dir)
+        le.register_quiz_message(str(sent["chat_id"]), int(sent["message_id"]), quiz, now=now, work_dir=work_dir)
     return sent
 
 
@@ -1268,12 +1252,12 @@ def _handle_slash_command(command: str, *, work_dir: Path | None = None, role: s
     if cmd in {"/start", "/help"}:
         if role == "learning":
             return (
-                "📚 مرحباً! أنا بوت التعلّم والمراجعة المتباعدة الخاص بـ جارفيس.\n"
-                "• /topics — عرض المجالات والمستوى والبطاقات المستحقة\n"
-                "• /learn [المجال] — معلومة جديدة دقيقة الآن\n"
-                "• /review — مراجعة بطاقة مستحقة اليوم\n"
-                "• /add المجال | المعلومة — إضافة بطاقة يدوياً\n"
-                "• /cancel — إنهاء السؤال النشط\n"
+                "📚 مرحباً! أنا بوت المقالات اليومية وإنعاش الذاكرة في جارفيس.\n"
+                "• /learn [الموضوع] — مقال متدرّج جديد (أو فتح مسار في أي موضوع)\n"
+                "• /discover — مقال اكتشاف حر جديد الآن\n"
+                "• /review — سؤال إنعاش ذاكرة من مقالاتك السابقة\n"
+                "• /topics — عرض مساراتك النشطة والمكتبة\n"
+                "• /archive [الموضوع] — إيقاف وأرشفة مسار\n"
                 "• /status — حالة الاتصال ونسخة الكود"
             )
         if role == "assistant":
@@ -1281,17 +1265,17 @@ def _handle_slash_command(command: str, *, work_dir: Path | None = None, role: s
                 "مرحباً! أنا جارفيس على حاسوبك (محادثة الأوامر فقط).\n"
                 "• أرسل أي رسالة نصية أو صوتية وسأنفّذها على الحاسوب وأردّ عليك هنا.\n"
                 "• القواعد والنظام: /rules — /delrule <رقم> — /status — /logs\n"
-                "• (الدروس والمراجعة المتباعدة تعمل في بوت التعلّم المستقل.)"
+                "• (المقالات اليومية وإنعاش الذاكرة تعمل في بوت التعلّم المستقل.)"
             )
         return (
             "مرحباً! أنا جارفيس على حاسوبك.\n"
             "• أرسل أي رسالة نصية أو صوتية وسأنفّذها على الحاسوب وأردّ عليك هنا.\n"
-            "• أوامر التعلّم والمراجعة:\n"
-            "  /topics — عرض المجالات والمستوى والبطاقات المستحقة\n"
-            "  /learn [المجال] — معلومة جديدة دقيقة الآن\n"
-            "  /review — مراجعة بطاقة مستحقة اليوم\n"
-            "  /add المجال | المعلومة — إضافة بطاقة يدوياً\n"
-            "  /cancel — إنهاء السؤال النشط\n"
+            "• أوامر المقالات وإنعاش الذاكرة:\n"
+            "  /learn [الموضوع] — مقال متدرّج جديد\n"
+            "  /discover — مقال اكتشاف حر الآن\n"
+            "  /review — سؤال إنعاش ذاكرة من مقالاتك السابقة\n"
+            "  /topics — عرض المسارات النشطة\n"
+            "  /archive [الموضوع] — إيقاف وأرشفة مسار\n"
             "• القواعد والنظام: /rules — /delrule <رقم> — /status — /logs"
         )
     if cmd == "/status":
@@ -1386,11 +1370,10 @@ def _process_callback_query(
         return {"ok": True, "action": "pin_cancelled", "update_id": update_id}
 
     if data == "lrn:skip":
-        le.clear_active_session(chat_id, work_dir=work_dir)
         if msg_id:
             le.mark_quiz_message_answered(chat_id, message_id=int(msg_id), work_dir=work_dir)
             _clear_inline_keyboard(token, chat_id, int(msg_id), client=client)
-        sender("⏭️ تم تخطي السؤال الحالي. يمكنك استخدام /review لاحقاً.", chat_id)
+        sender("⏭️ تم تخطي السؤال. يمكنك استخدام /review متى شئت.", chat_id)
         return {"ok": True, "action": "learning_skipped", "update_id": update_id}
 
     if data.startswith("lrn:quiz:"):
@@ -1402,70 +1385,19 @@ def _process_callback_query(
             return {"ok": False, "action": "learning_quiz_failed"}
         q_text, q_markup = _format_quiz_payload(quiz)
         sent = sender(q_text, chat_id, reply_markup=q_markup, parse_html=True)
-        if sent.get("ok") and sent.get("message_id"):
-            le.register_quiz_message(chat_id, int(sent["message_id"]), work_dir=work_dir)
-        return {"ok": bool(sent.get("ok")), "action": "learning_quiz_started", "card_id": card_id, "sent": sent}
-
-    if data.startswith("lrn:simpler:"):
-        card_id = int(data.split(":", 2)[2])
-        _api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=8.0, client=client)
-        simpler = le.explain_card_simpler(card_id, generate=learn_generate_fn, work_dir=work_dir)
-        if not simpler.get("ok"):
-            sender(f"❌ {simpler.get('error', 'تعذّرت إعادة الشرح')}", chat_id)
-            return {"ok": False, "action": "learning_simpler_failed"}
-        s_text = f"🌱 **شرح أبسط — {simpler['title']}**\n\n{simpler['content']}"
-        s_markup = {
-            "inline_keyboard": [[
-                {"text": "🎯 فهمت — اختبرني الآن", "callback_data": f"lrn:quiz:{card_id}"},
-                {"text": "❓ أبسط أكثر", "callback_data": f"lrn:simpler:{card_id}"},
-            ]]
-        }
-        sent = sender(s_text, chat_id, reply_markup=s_markup, parse_html=True)
-        return {"ok": bool(sent.get("ok")), "action": "learning_reexplained", "card_id": card_id, "sent": sent}
-
-    if data.startswith("lrn:opt:"):
-        opt_idx = int(data.split(":", 2)[2])
-        bound = le.resolve_callback_quiz_session(chat_id, int(msg_id) if msg_id else None, work_dir=work_dir)
-        if not bound.get("ok"):
+        if sent.get("ok"):
+            le.mark_initial_quiz_consumed(card_id, work_dir=work_dir)
+            if sent.get("message_id"):
+                le.register_quiz_message(chat_id, int(sent["message_id"]), quiz, work_dir=work_dir)
             if msg_id:
                 _clear_inline_keyboard(token, chat_id, int(msg_id), client=client)
-            sender(str(bound.get("error") or "انتهت صلاحية هذا السؤال."), chat_id)
-            return {
-                "ok": False,
-                "action": "learning_already_answered" if bound.get("already_answered") else "learning_quiz_expired",
-                "update_id": update_id,
-            }
-        _api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=8.0, client=client)
-        ev = le.evaluate_answer(chat_id, "", selected_option_index=opt_idx, generate=learn_generate_fn, work_dir=work_dir)
-        if ev.get("ok") and msg_id:
-            _clear_inline_keyboard(token, chat_id, int(msg_id), client=client)
-            if ev.get("finished"):
-                le.mark_quiz_message_answered(chat_id, ev.get("card_id"), message_id=int(msg_id), work_dir=work_dir)
-        reply = ev.get("reply") if ev.get("ok") else f"❌ {ev.get('error', 'تعذّر التقييم')}"
-        markup = {"inline_keyboard": [[{"text": "⏭️ تخطي السؤال", "callback_data": "lrn:skip"}]]} if (ev.get("ok") and not ev.get("finished")) else None
-        sent = sender(str(reply), chat_id, reply_markup=markup, parse_html=True)
-        if sent.get("ok") and sent.get("message_id") and not ev.get("finished"):
-            le.register_quiz_message(chat_id, int(sent["message_id"]), work_dir=work_dir)
-        return {"ok": bool(ev.get("ok")), "action": "learning_evaluated", "verdict": ev.get("verdict"), "finished": ev.get("finished"), "sent": sent}
+        return {"ok": bool(sent.get("ok")), "action": "learning_quiz_started", "card_id": card_id, "sent": sent}
 
-    if data.startswith("lrn:up:") or data.startswith("lrn:down:"):
-        direction = 1 if data.startswith("lrn:up:") else -1
-        dom_id = int(data.split(":", 2)[2])
-        domains = le.list_domains(work_dir=work_dir)
-        target = next((d for d in domains if int(d["id"]) == dom_id), None)
-        if not target:
-            sender("لم أجد هذا المجال.", chat_id)
-            return {"ok": False, "action": "learning_domain_missing"}
-        note = "المستخدم يعرف الأساسيات — مستوى أعلى" if direction > 0 else "المستخدم يريد شرحاً أبسط وأكثر وضوحاً"
-        res = le.adjust_domain_level(target["name"], delta=direction, note_append=note, work_dir=work_dir)
-        icon = "⬆️" if direction > 0 else "⬇️"
-        sent = sender(f"{icon} {res.get('message', 'تم تحديث المستوى')}", chat_id)
-        return {
-            "ok": bool(res.get("ok")),
-            "action": "learning_level_raised" if direction > 0 else "learning_level_lowered",
-            "level": res.get("level"),
-            "sent": sent,
-        }
+    if data.startswith(("lrn:up:", "lrn:down:", "lrn:simpler:", "lrn:opt:")):
+        if msg_id:
+            _clear_inline_keyboard(token, chat_id, int(msg_id), client=client)
+        sender("✨ تم تحديث نظام المقالات والأسئلة — استخدم /learn لمقال جديد أو /review لسؤال إنعاش ذاكرة.", chat_id)
+        return {"ok": True, "action": "learning_legacy_button", "update_id": update_id}
 
     return {"ok": True, "action": "ignored_callback", "update_id": update_id}
 
@@ -1683,20 +1615,20 @@ def process_update(
             res = store.delete_learned_rule(arg)
             sent = sender(f"🗑️ {res['message']}" if res.get("ok") else f"❌ {res.get('error')}", chat_id)
             return {"ok": bool(res.get("ok")), "action": "rule_deleted", "sent": sent}
-        if cmd in {"/learn", "/review", "/topics", "/add", "/cancel"} and not learning_enabled:
-            sent = sender("📚 الدروس والمراجعة تعمل الآن في بوت التعلّم المستقل حتى تبقى محادثة جارفيس نقية لأوامر الحاسوب فقط.", chat_id)
+        if cmd in {"/learn", "/discover", "/review", "/topics", "/archive"} and not learning_enabled:
+            sent = sender("📚 المقالات اليومية وإنعاش الذاكرة تعمل الآن في بوت التعلّم المستقل حتى تبقى محادثة جارفيس نقية لأوامر الحاسوب فقط.", chat_id)
             return {"ok": True, "action": "redirected_to_learning_bot", "command": cmd, "sent": sent}
-        if cmd == "/cancel" and learning_enabled:
-            from modules.core import learning_engine as le
-            le.clear_active_session(chat_id, work_dir=work_dir)
-            sent = sender("تم إلغاء جلسة السؤال النشطة. يمكنك استخدام /learn أو /review في أي وقت.", chat_id)
-            return {"ok": bool(sent.get("ok")), "action": "learning_cancelled", "sent": sent}
-        if cmd == "/learn" and learning_enabled:
+        if cmd in {"/learn", "/discover"} and learning_enabled:
             from modules.core import learning_engine as le
             _api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=8.0, client=client)
-            lesson = le.generate_new_lesson(arg, generate=learn_generate_fn, work_dir=work_dir)
+            lesson = le.generate_new_lesson(
+                "" if cmd == "/discover" else arg,
+                force_discovery=(cmd == "/discover"),
+                generate=learn_generate_fn,
+                work_dir=work_dir,
+            )
             if not lesson.get("ok"):
-                sent = sender(f"❌ {lesson.get('error', 'تعذّر توليد المعلومة')}", chat_id)
+                sent = sender(f"❌ {lesson.get('error', 'تعذّر كتابة المقال')}", chat_id)
                 return {"ok": False, "action": "learning_lesson_failed", "sent": sent}
             l_text, l_markup = _format_lesson_payload(lesson, work_dir=work_dir)
             sent = sender(l_text, chat_id, reply_markup=l_markup, parse_html=True)
@@ -1704,58 +1636,62 @@ def process_update(
         if cmd == "/review" and learning_enabled:
             from modules.core import learning_engine as le
             _api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=8.0, client=client)
-            due = le.select_due_cards(limit=1, work_dir=work_dir)
+            due = le.select_due_cards(limit=1, include_taught=True, work_dir=work_dir)
             if not due:
-                sent = sender("🎉 لا توجد بطاقات مراجعة مستحقة الآن! استخدم /learn لمعلومة جديدة.", chat_id)
+                sent = sender("🎉 لا توجد مقالات مستحقة لإنعاش الذاكرة الآن! استخدم /learn أو /discover لمقال جديد.", chat_id)
                 return {"ok": True, "action": "learning_no_due", "sent": sent}
             quiz = le.create_quiz_for_card(int(due[0]["id"]), chat_id=chat_id, generate=learn_generate_fn, work_dir=work_dir)
             if not quiz.get("ok"):
                 sent = sender(f"❌ {quiz.get('error', 'تعذّر بدء المراجعة')}", chat_id)
                 return {"ok": False, "action": "learning_quiz_failed", "sent": sent}
-            q_text, q_markup = _format_quiz_payload(quiz)
+            q_text, q_markup = _format_quiz_payload(quiz, is_memory_refresh=True)
             sent = sender(q_text, chat_id, reply_markup=q_markup, parse_html=True)
-            if sent.get("ok") and sent.get("message_id"):
-                le.register_quiz_message(chat_id, int(sent["message_id"]), work_dir=work_dir)
+            if sent.get("ok"):
+                le.mark_initial_quiz_consumed(int(due[0]["id"]), work_dir=work_dir)
+                if sent.get("message_id"):
+                    le.register_quiz_message(chat_id, int(sent["message_id"]), quiz, work_dir=work_dir)
             return {"ok": bool(sent.get("ok")), "action": "learning_quiz_started", "card_id": quiz["card_id"], "sent": sent}
-        if cmd == "/add" and learning_enabled:
+        if cmd == "/archive" and learning_enabled:
             from modules.core import learning_engine as le
-            if "|" not in arg:
-                sent = sender("صيغة الإضافة:\n/add المجال | المعلومة التي تريد مراجعتها", chat_id)
-                return {"ok": False, "action": "learning_add_usage", "sent": sent}
-            dom_part, content_part = [p.strip() for p in arg.split("|", 1)]
-            added = le.add_card(dom_part, content_part[:60], content_part, quiz_delay_hours=0.0, state="review", work_dir=work_dir)
-            sent = sender(f"✅ {added['message']}" if added.get("ok") else f"❌ {added.get('error')}", chat_id)
-            return {"ok": bool(added.get("ok")), "action": "learning_card_added", "sent": sent}
+            if not arg:
+                sent = sender("صيغة الأرشفة:\n/archive اسم الموضوع", chat_id)
+                return {"ok": False, "action": "learning_archive_usage", "sent": sent}
+            res = le.archive_domain(arg, work_dir=work_dir)
+            sent = sender(f"📦 {res['message']}" if res.get("ok") else f"❌ {res.get('error')}", chat_id)
+            return {"ok": bool(res.get("ok")), "action": "learning_archived", "sent": sent}
         slash_reply = _handle_slash_command(text, work_dir=work_dir, role=role)
         if slash_reply is not None:
             sent = sender(slash_reply, chat_id)
             return {"ok": bool(sent.get("ok")), "action": "slash_command", "command": cmd, "sent": sent}
 
     if role in {"learning", "combined"}:
-        # If the user replied directly to an earlier quiz message (even after the 15-min TTL expired),
-        # restore that quiz session; otherwise check for an active unexpired quiz session.
         from modules.core import learning_engine as le
         reply_to_id = (message.get("reply_to_message") or {}).get("message_id")
-        active_quiz = (
-            le.restore_session_from_reply(chat_id, int(reply_to_id), work_dir=work_dir)
-            if reply_to_id
-            else None
-        ) or le.get_active_session(chat_id, work_dir=work_dir)
-        if active_quiz is not None:
+        pending_q = le.find_pending_question(
+            chat_id,
+            reply_to_message_id=int(reply_to_id) if reply_to_id else None,
+            work_dir=work_dir,
+        )
+        if pending_q is not None:
             _api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=8.0, client=client)
-            ev = le.evaluate_answer(chat_id, text, generate=learn_generate_fn, work_dir=work_dir)
+            ev = le.evaluate_answer(
+                chat_id,
+                text,
+                reply_to_message_id=int(reply_to_id) if reply_to_id else None,
+                generate=learn_generate_fn,
+                work_dir=work_dir,
+            )
+            if ev.get("ok") and ev.get("message_id"):
+                _clear_inline_keyboard(token, chat_id, int(ev["message_id"]), client=client)
             reply = ev.get("reply") if ev.get("ok") else f"❌ {ev.get('error', 'تعذّر التقييم')}"
-            markup = {"inline_keyboard": [[{"text": "⏭️ تخطي السؤال", "callback_data": "lrn:skip"}]]} if (ev.get("ok") and not ev.get("finished")) else None
-            sent = sender(heard_prefix + str(reply), chat_id, reply_markup=markup, parse_html=True)
-            if sent.get("ok") and sent.get("message_id") and not ev.get("finished"):
-                le.register_quiz_message(chat_id, int(sent["message_id"]), work_dir=work_dir)
-            return {"ok": bool(ev.get("ok")), "action": "learning_evaluated", "verdict": ev.get("verdict"), "finished": ev.get("finished"), "sent": sent}
+            sent = sender(heard_prefix + str(reply), chat_id, parse_html=True)
+            return {"ok": bool(ev.get("ok")), "action": "learning_evaluated", "verdict": ev.get("verdict"), "finished": True, "sent": sent}
 
     if role == "learning":
         sent = sender(
             heard_prefix
-            + "📚 هذه محادثة التعلّم والمراجعة فقط (لأوامر الحاسوب استخدم محادثة جارفيس الرئيسية).\n"
-            + "للبدء: /learn [المجال] — /review — /topics — أو اضغط Reply على أي سؤال سابق للإجابة عليه.",
+            + "📚 هذه محادثة المقالات اليومية وإنعاش الذاكرة (لأوامر الحاسوب استخدم محادثة جارفيس الرئيسية).\n"
+            + "جرّب: /learn [الموضوع] — /discover — /review — /topics — أو اضغط Reply على أي سؤال سابق للإجابة عليه.",
             chat_id,
         )
         return {"ok": bool(sent.get("ok")), "action": "learning_idle_hint", "sent": sent}
@@ -1803,7 +1739,7 @@ def run_learning_scheduler_tick(
     work_dir: Path | None = None,
     learn_generate_fn: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
-    """Periodic zero-idle-cost tick for morning micro-lesson, delayed quiz, and evening review."""
+    """Periodic zero-nag tick: 1 morning article, at most 1 daytime check, 1 evening memory refresh."""
     if os.getenv("JARVIS_LEARN_AUTOPILOT", "1").strip().lower() in {"0", "false", "no", "off"}:
         return {"ok": True, "action": "autopilot_disabled"}
     if not allowed_chat_ids:
@@ -1813,26 +1749,36 @@ def run_learning_scheduler_tick(
 
     chat_id = sorted(allowed_chat_ids)[0]
     ts = time.time() if now is None else float(now)
-    if le.get_active_session(chat_id, now=ts, work_dir=work_dir) is not None:
-        return {"ok": True, "action": "quiz_already_active"}
-
     local_dt = datetime.fromtimestamp(ts)
     today_key = local_dt.strftime("%Y-%m-%d")
+    in_daytime = 9 <= local_dt.hour < 22
 
-    # 0. Outbox retry: if a generated daily lesson failed to deliver (e.g. Wi-Fi blink),
-    # re-deliver that exact card with zero extra LLM tokens before quizzing or generating another.
+    # 0. Outbox retry with poison-pill guard (max 6 attempts or 24h so a broken send never deadlocks future days).
     pending_raw = le.get_meta("pending_daily_lesson_card_id", work_dir=work_dir).strip()
     pending_card_id = int(pending_raw) if pending_raw.isdigit() else 0
     if pending_card_id:
+        attempts_raw = le.get_meta("pending_daily_lesson_attempts", "0", work_dir=work_dir).strip()
+        attempts = int(attempts_raw) if attempts_raw.isdigit() else 0
+        queued_at_raw = le.get_meta("pending_daily_lesson_at", "0", work_dir=work_dir).strip()
+        try:
+            queued_at = float(queued_at_raw or 0.0)
+        except ValueError:
+            queued_at = 0.0
         card = le.get_card(pending_card_id, work_dir=work_dir)
-        if not card:
+        expired_outbox = (not card) or attempts >= 6 or (queued_at > 0 and (ts - queued_at) > 86_400.0)
+        if expired_outbox:
             le.set_meta("pending_daily_lesson_card_id", "", work_dir=work_dir)
+            le.set_meta("pending_daily_lesson_attempts", "0", work_dir=work_dir)
+            le.set_meta("pending_daily_lesson_at", "", work_dir=work_dir)
+            if card:
+                le.mark_initial_quiz_consumed(pending_card_id, now=ts, work_dir=work_dir)
+            log_background_event("learning", "daily_lesson_abandoned", ok=False, detail=f"card#{pending_card_id} attempts={attempts}", work_dir=work_dir)
             pending_card_id = 0
         else:
             lesson_payload = {
                 "card_id": int(card["id"]),
                 "domain": str(card.get("domain_name") or ""),
-                "domain_level": int(card.get("domain_level") or 1),
+                "kind": str(card.get("domain_kind") or "track"),
                 "title": str(card.get("title") or ""),
                 "content": str(card.get("content") or ""),
             }
@@ -1846,71 +1792,90 @@ def run_learning_scheduler_tick(
             )
             if sent.get("ok"):
                 le.set_meta("pending_daily_lesson_card_id", "", work_dir=work_dir)
+                le.set_meta("pending_daily_lesson_attempts", "0", work_dir=work_dir)
+                le.set_meta("pending_daily_lesson_at", "", work_dir=work_dir)
                 le.set_meta("last_daily_lesson_date", today_key, work_dir=work_dir)
-                le.reschedule_card_next_review(pending_card_id, now=ts, work_dir=work_dir)
-                log_background_event(
-                    "learning",
-                    "daily_lesson_sent",
-                    ok=True,
-                    detail=f"card#{pending_card_id} (outbox_retry)",
-                    work_dir=work_dir,
-                )
+                delay_h = float(os.getenv("JARVIS_LEARN_QUIZ_DELAY_HOURS", str(le.DEFAULT_QUIZ_DELAY_HOURS)) or le.DEFAULT_QUIZ_DELAY_HOURS)
+                le.defer_card_check(pending_card_id, delay_h * 3_600.0, now=ts, work_dir=work_dir)
+                log_background_event("learning", "daily_lesson_sent", ok=True, detail=f"card#{pending_card_id} (outbox_retry)", work_dir=work_dir)
                 return {"ok": True, "action": "daily_lesson_sent", "card_id": pending_card_id, "retried": True}
-            log_background_event(
-                "learning",
-                "daily_lesson_delivery_retry_failed",
-                ok=False,
-                detail=f"card#{pending_card_id}",
-                work_dir=work_dir,
-            )
+            le.set_meta("pending_daily_lesson_attempts", str(attempts + 1), work_dir=work_dir)
+            log_background_event("learning", "daily_lesson_delivery_retry_failed", ok=False, detail=f"card#{pending_card_id} attempt={attempts + 1}", work_dir=work_dir)
             return {"ok": False, "action": "daily_lesson_delivery_failed", "card_id": pending_card_id}
 
-    # 1. Highest priority: quiz a newly-taught card once its delay (default 4h) has elapsed
-    # (never quiz an undelivered card still in outbox).
-    due_all = [
-        c for c in le.select_due_cards(limit=3, now=ts, work_dir=work_dir, include_taught=True)
-        if int(c.get("id") or 0) != pending_card_id
-    ]
-    due_taught = [c for c in due_all if c.get("state") == "taught"]
-    if due_taught:
-        quiz = le.create_quiz_for_card(int(due_taught[0]["id"]), chat_id=chat_id, generate=learn_generate_fn, now=ts, work_dir=work_dir)
-        if quiz.get("ok"):
-            sent = send_quiz_to_telegram(quiz, chat_id, token=token, allowed_chat_ids=allowed_chat_ids, client=client, work_dir=work_dir)
-            if not sent.get("ok"):
-                le.clear_active_session(chat_id, work_dir=work_dir)
-            log_background_event("learning", "scheduled_quiz_sent", ok=bool(sent.get("ok")), detail=f"card#{quiz['card_id']}", work_dir=work_dir)
-            return {"ok": bool(sent.get("ok")), "action": "scheduled_quiz_sent", "card_id": quiz["card_id"]}
+    # 1. Single gentle delayed check for today's newly-taught article (daytime 09:00-22:00 only, NEVER nags).
+    due_new = le.select_due_initial_check(now=ts, work_dir=work_dir)
+    if due_new and int(due_new["id"]) != pending_card_id:
+        card_id = int(due_new["id"])
+        if local_dt.hour >= 22:
+            # Too late tonight — skip straight to calm 2-day memory refresh instead of pinging at midnight.
+            le.mark_initial_quiz_consumed(card_id, now=ts, work_dir=work_dir)
+        elif in_daytime:
+            quiz = le.create_quiz_for_card(card_id, chat_id=chat_id, generate=learn_generate_fn, now=ts, work_dir=work_dir)
+            if quiz.get("ok"):
+                sent = send_quiz_to_telegram(
+                    quiz,
+                    chat_id,
+                    token=token,
+                    allowed_chat_ids=allowed_chat_ids,
+                    client=client,
+                    now=ts,
+                    work_dir=work_dir,
+                )
+                if sent.get("ok"):
+                    # Hard Quiz-Once Invariant: transition to 'review' immediately on delivery.
+                    le.mark_initial_quiz_consumed(card_id, now=ts, work_dir=work_dir)
+                else:
+                    # 1h backoff on transient delivery failure (never burn tokens every 5 minutes).
+                    le.defer_card_check(card_id, 3_600.0, now=ts, work_dir=work_dir)
+                log_background_event("learning", "scheduled_quiz_sent", ok=bool(sent.get("ok")), detail=f"card#{card_id}", work_dir=work_dir)
+                return {"ok": bool(sent.get("ok")), "action": "scheduled_quiz_sent", "card_id": card_id}
+            le.defer_card_check(card_id, 3_600.0, now=ts, work_dir=work_dir)
+            return {"ok": False, "action": "scheduled_quiz_failed", "card_id": card_id}
 
-    # 2. Morning/daytime new micro-lesson (once per day after JARVIS_LEARN_MORNING_HOUR, default 10:00).
-    # Stamp last_daily_lesson_date ONLY after verified Telegram delivery; otherwise queue in outbox.
+    # 2. Morning/daytime daily mini-article (once per day within [morning_hour, 22:00)).
     morning_hour = int(os.getenv("JARVIS_LEARN_MORNING_HOUR", "10") or "10")
-    if local_dt.hour >= morning_hour and le.get_meta("last_daily_lesson_date", work_dir=work_dir) != today_key:
+    if morning_hour <= local_dt.hour < 22 and le.get_meta("last_daily_lesson_date", work_dir=work_dir) != today_key:
         lesson = le.generate_new_lesson("", generate=learn_generate_fn, now=ts, work_dir=work_dir)
         if lesson.get("ok"):
             sent = send_lesson_card_to_telegram(lesson, chat_id, token=token, allowed_chat_ids=allowed_chat_ids, client=client, work_dir=work_dir)
             if sent.get("ok"):
                 le.set_meta("pending_daily_lesson_card_id", "", work_dir=work_dir)
+                le.set_meta("pending_daily_lesson_attempts", "0", work_dir=work_dir)
+                le.set_meta("pending_daily_lesson_at", "", work_dir=work_dir)
                 le.set_meta("last_daily_lesson_date", today_key, work_dir=work_dir)
                 log_background_event("learning", "daily_lesson_sent", ok=True, detail=f"card#{lesson['card_id']}", work_dir=work_dir)
                 return {"ok": True, "action": "daily_lesson_sent", "card_id": lesson["card_id"]}
             le.set_meta("pending_daily_lesson_card_id", str(lesson["card_id"]), work_dir=work_dir)
+            le.set_meta("pending_daily_lesson_attempts", "1", work_dir=work_dir)
+            le.set_meta("pending_daily_lesson_at", str(ts), work_dir=work_dir)
             log_background_event("learning", "daily_lesson_queued_for_retry", ok=False, detail=f"card#{lesson['card_id']}", work_dir=work_dir)
             return {"ok": False, "action": "daily_lesson_queued_for_retry", "card_id": lesson["card_id"]}
 
-    # 3. Evening spaced-repetition review (once per day after JARVIS_LEARN_EVENING_HOUR, default 20:00).
-    # Stamp last_evening_review_date ONLY after verified Telegram delivery.
+    # 3. Evening memory-refresh question from an OLDER article (once per day within [evening_hour, 22:00)).
     evening_hour = int(os.getenv("JARVIS_LEARN_EVENING_HOUR", "20") or "20")
-    due_reviews = [c for c in due_all if c.get("state") != "taught"]
-    if local_dt.hour >= evening_hour and due_reviews and le.get_meta("last_evening_review_date", work_dir=work_dir) != today_key:
-        quiz = le.create_quiz_for_card(int(due_reviews[0]["id"]), chat_id=chat_id, generate=learn_generate_fn, now=ts, work_dir=work_dir)
-        if quiz.get("ok"):
-            sent = send_quiz_to_telegram(quiz, chat_id, token=token, allowed_chat_ids=allowed_chat_ids, client=client, work_dir=work_dir)
-            if sent.get("ok"):
-                le.set_meta("last_evening_review_date", today_key, work_dir=work_dir)
-            else:
-                le.clear_active_session(chat_id, work_dir=work_dir)
-            log_background_event("learning", "evening_review_sent", ok=bool(sent.get("ok")), detail=f"card#{quiz['card_id']}", work_dir=work_dir)
-            return {"ok": bool(sent.get("ok")), "action": "evening_review_sent", "card_id": quiz["card_id"]}
+    if evening_hour <= local_dt.hour < 22 and le.get_meta("last_evening_review_date", work_dir=work_dir) != today_key:
+        due_older = le.select_due_cards(limit=1, now=ts, min_age_hours=12.0, include_taught=False, work_dir=work_dir)
+        if due_older:
+            card_id = int(due_older[0]["id"])
+            quiz = le.create_quiz_for_card(card_id, chat_id=chat_id, generate=learn_generate_fn, now=ts, work_dir=work_dir)
+            if quiz.get("ok"):
+                sent = send_quiz_to_telegram(
+                    quiz,
+                    chat_id,
+                    is_memory_refresh=True,
+                    token=token,
+                    allowed_chat_ids=allowed_chat_ids,
+                    client=client,
+                    now=ts,
+                    work_dir=work_dir,
+                )
+                if sent.get("ok"):
+                    le.set_meta("last_evening_review_date", today_key, work_dir=work_dir)
+                    # Advance calmly by +2 days on send so even an ignored evening refresh never nags tomorrow.
+                    le.defer_card_check(card_id, le.LEITNER_DAYS[0] * 86_400.0, now=ts, work_dir=work_dir)
+                log_background_event("learning", "evening_review_sent", ok=bool(sent.get("ok")), detail=f"card#{card_id}", work_dir=work_dir)
+                return {"ok": bool(sent.get("ok")), "action": "evening_review_sent", "card_id": card_id}
 
     return {"ok": True, "action": "idle"}
 
@@ -1943,10 +1908,15 @@ def _poll_loop(token: str, *, role: str = "combined") -> None:
                 now_mono = time.monotonic()
                 if run_scheduler and allowed and (now_mono - last_learn_tick) >= 300.0:
                     last_learn_tick = now_mono
-                    try:
-                        run_learning_scheduler_tick(token=token, allowed_chat_ids=allowed, client=client)
-                    except Exception as exc:
-                        log_background_event("learning", "scheduler_error", ok=False, detail=f"{type(exc).__name__}: {exc}")
+                    if _LEARN_TICK_LOCK.acquire(blocking=False):
+                        def _run_tick_bg(tok: str = token, chats: set[str] = set(allowed)) -> None:
+                            try:
+                                run_learning_scheduler_tick(token=tok, allowed_chat_ids=chats)
+                            except Exception as exc:
+                                log_background_event("learning", "scheduler_error", ok=False, detail=f"{type(exc).__name__}: {exc}")
+                            finally:
+                                _LEARN_TICK_LOCK.release()
+                        threading.Thread(target=_run_tick_bg, daemon=True, name="JarvisLearnTick").start()
                 payload: dict[str, Any] = {
                     "timeout": _POLL_TIMEOUT_SECONDS,
                     "allowed_updates": ["message", "edited_message", "callback_query", "my_chat_member"],

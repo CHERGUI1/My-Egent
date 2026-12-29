@@ -147,17 +147,16 @@ def test_panel_test_screenshot_reject_all_rules_and_learning_endpoints(monkeypat
             do_action="استعمل prepend_text",
         )
         assert saved_rule["ok"] is True
-        le.ensure_default_domains(tmp_path)
+        le.upsert_domain("البورصة والأسواق", work_dir=tmp_path)
 
         st_ov, ov = _req(f"{base}/api/customization/overview", token)
         assert st_ov == 200 and ov["ok"] is True
         assert any(r["id"] == saved_rule["rule_id"] for r in ov["learned_rules"])
-        assert len(ov["learning_domains"]) >= 3
+        assert len(ov["learning_domains"]) >= 1
 
         dom_name = ov["learning_domains"][0]["name"]
-        old_lvl = ov["learning_domains"][0]["level"]
-        st_lvl, lvl = _req(f"{base}/api/learning/domain/level", token, method="POST", payload={"domain": dom_name, "delta": 1})
-        assert st_lvl == 200 and lvl["ok"] is True and lvl["level"] == old_lvl + 1
+        st_arch, arch = _req(f"{base}/api/learning/domain/archive", token, method="POST", payload={"domain": dom_name})
+        assert st_arch == 200 and arch["ok"] is True
 
         st_del, deleted = _req(f"{base}/api/rules/delete", token, method="POST", payload={"id": saved_rule["rule_id"]})
         assert st_del == 200 and deleted["ok"] is True

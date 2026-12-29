@@ -109,6 +109,8 @@ _TOOL_BILINGUAL_TAGS: dict[str, str] = {
     "search_web": "ابحث بحث ويب انترنت اخبار اسعار search web news online",
     "open_url": "افتح موقع رابط صفحة url website link",
     "browser_control": "متصفح يوتيوب فيديو تخطي الاعلان browser youtube video skip ad",
+    "browser_profiles_tool": "كروم ايدج بروفايل حساب مفضلة chrome edge profile account bookmarks",
+    "idm_download": "تحميل تنزيل حمل نزل رابط فيديو كليب ريلز انستغرام انستقرام يوتيوب تيك توك جودة mp3 idm ytdlp yt-dlp download video clip reel instagram youtube tiktok twitter reddit audio 720p 1080p 4k",
 }
 
 _ACTION_INTENT_CUES: tuple[str, ...] = (
@@ -339,12 +341,15 @@ def route_tools(
         domains.append("gaming_mode")
 
     if any(word in value for word in (
-        "youtube", "video", "film", "skip ad", "advert", "browser", "chrome", "firefox",
+        "youtube", "video", "film", "skip ad", "advert", "browser", "chrome", "edge", "msedge", "firefox",
+        "profile", "bookmark", "bookmarks", "idm", "download", "yt-dlp", "ytdlp",
+        "instagram", "tiktok", "twitter", "reddit", "vimeo", "twitch", "soundcloud", "reel", "reels", "mp3", "720p", "1080p", "4k",
         "web", "website", "webpage", "site", "article", "news", "leak", "leaks", "url", "link", "http", "online", "clip", "clips",
-        "ويب", "متصفح", "يوتيوب", "فيديو", "فيلم", "اعلان", "إعلان", "تخطي الإعلان",
+        "ويب", "متصفح", "كروم", "ايدج", "إيدج", "بروفايل", "مفضلة", "المفضلة", "تحميل", "تنزيل", "حمل", "نزل", "يوتيوب",
+        "انستغرام", "انستقرام", "تيك توك", "تيكتوك", "ريلز", "كليب", "كليبات", "جودة", "فيديو", "فيلم", "اعلان", "إعلان", "تخطي الإعلان",
         "ارتيكل", "أرتيكل", "مقال", "المقال", "خبر", "أخبار", "تسريب", "تسريبات", "موقع", "الموقع", "صفحة", "رابط", "الرابط", "لقطة", "لقطات",
     )):
-        groups.append({"browser_control", "search_web", "open_url", "get_active_window"})
+        groups.append({"browser_control", "browser_profiles_tool", "idm_download", "search_web", "open_url", "get_active_window"})
         domains.append("web")
 
     file_request = any(word in value for word in (
