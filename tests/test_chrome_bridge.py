@@ -32,7 +32,7 @@ def test_extension_manifest_minimal_permissions_and_files_exist():
     assert perms.isdisjoint(forbidden), f"Forbidden/redundant permissions present: {perms & forbidden}"
 
     sec_src = (ext_dir / "security.js").read_text(encoding="utf-8")
-    for token in ("127", "192", "localhost", "passwords.google.com", "outlook.live.com", "supabase.com"):
+    for token in ("127", "192", "localhost", "passwords.google.com", "outlook.live.com", "github.com", "cnie.ma", "fe80:"):
         assert token in sec_src
 
 

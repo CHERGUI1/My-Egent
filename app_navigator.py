@@ -134,6 +134,9 @@ def browser_control(
     *,
     value: str = "",
     ref: str = "",
+    label: str = "",
+    fields: list[dict[str, Any]] | None = None,
+    submit_ref: str = "",
     seconds: int | None = None,
     auto_play: bool = False,
 ) -> dict[str, Any]:
@@ -142,7 +145,8 @@ def browser_control(
     supported = {
         "open", "open_url", "search", "search_web", "site_search", "new_tab", "close_tab",
         "list_tabs", "switch_tab", "refresh", "scroll_down", "scroll_up", "back", "history_back",
-        "extract_page", "read_page", "click", "click_text", "fill", "ensure",
+        "extract_page", "read_page", "click", "click_text", "fill", "fill_form",
+        "highlight", "clear_highlight", "ensure",
         "sniff_media", "list_media", "youtube_search", "youtube_latest", "open_video",
         "skip_ad", "video_volume_up", "video_volume_down", "set_video_volume", "fullscreen", "exit_fullscreen",
     }
@@ -150,7 +154,10 @@ def browser_control(
         return {"ok": False, "error": f"Unknown browser action: '{action}'."}
 
     # Chrome-Bridge-First routing whenever a dedicated Chrome profile is configured OR extension is connected.
-    chrome_only_actions = {"site_search", "click", "fill", "list_tabs", "switch_tab", "sniff_media", "list_media"}
+    chrome_only_actions = {
+        "site_search", "click", "fill", "fill_form", "highlight", "clear_highlight",
+        "list_tabs", "switch_tab", "sniff_media", "list_media",
+    }
     try:
         from modules.desktop.browser_profiles import get_dedicated_chrome_profile
         from modules.desktop.chrome_bridge import chrome_action, get_bridge_status
@@ -163,6 +170,12 @@ def browser_control(
                 extra["value"] = value
             if ref:
                 extra["ref"] = ref
+            if label:
+                extra["label"] = label
+            if isinstance(fields, list) and fields:
+                extra["fields"] = fields
+            if submit_ref:
+                extra["submit_ref"] = submit_ref
             if seconds is not None:
                 extra["seconds"] = int(seconds)
             if auto_play:

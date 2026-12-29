@@ -444,50 +444,112 @@ function injectedExtractSnapshot(maxElements, maxTextChars) {
     return false;
   }
 
+  function getAccessibleName(el) {
+    // Standard W3C ARIA accessible-name resolution (general across all frameworks/sites)
+    const labelledBy = (el.getAttribute("aria-labelledby") || "").trim();
+    if (labelledBy) {
+      const parts = labelledBy.split(/\s+/).map((id) => {
+        const ref = document.getElementById(id);
+        return ref ? (ref.innerText || ref.textContent || "").trim() : "";
+      }).filter(Boolean);
+      if (parts.length) return parts.join(" ").replace(/\s+/g, " ").trim();
+    }
+    const directAria = (el.getAttribute("aria-label") || "").trim();
+    const visibleText = (el.innerText || "").replace(/\s+/g, " ").trim();
+    if (visibleText) return visibleText;
+    if (directAria) return directAria;
+    const tag = el.tagName.toLowerCase();
+    if ((tag === "input" || tag === "textarea" || tag === "select") && el.id) {
+      try {
+        const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        if (lbl && (lbl.innerText || "").trim()) return lbl.innerText.replace(/\s+/g, " ").trim();
+      } catch {}
+    }
+    if (tag === "input" || tag === "textarea" || tag === "select") {
+      const wrapLbl = el.closest("label");
+      if (wrapLbl && (wrapLbl.innerText || "").trim()) return wrapLbl.innerText.replace(/\s+/g, " ").trim();
+    }
+    const attrFallback = (el.getAttribute("placeholder") || el.getAttribute("title") || "").trim();
+    if (attrFallback) return attrFallback.replace(/\s+/g, " ").trim();
+    // Descendant accessible label (icon buttons, image links, SVG icons on any modern web app)
+    const descAria = el.querySelector("[aria-label], img[alt], svg title");
+    if (descAria) {
+      const d = descAria.getAttribute("aria-label") || descAria.getAttribute("alt") || descAria.textContent || "";
+      if (d.trim()) return d.replace(/\s+/g, " ").trim();
+    }
+    return (el.getAttribute("name") || "").trim();
+  }
+
   function collectElements(root, out) {
-    const queue = [root];
-    while (queue.length && out.length < maxElements * 3) {
-      const cur = queue.shift();
-      if (!cur || !cur.querySelectorAll) continue;
-      const nodes = cur.querySelectorAll(
-        "input, textarea, select, button, a[href], video, [role='button'], [role='searchbox'], [role='link'], [contenteditable='true']"
-      );
-      for (const el of nodes) {
-        if (isHidden(el)) continue;
-        const tag = el.tagName.toLowerCase();
-        const type = (el.getAttribute("type") || "").toLowerCase();
-        if (tag === "input" && (type === "password" || type === "hidden")) continue;
-        const text = (
-          el.innerText ||
-          el.getAttribute("aria-label") ||
-          el.getAttribute("placeholder") ||
-          el.getAttribute("title") ||
-          el.getAttribute("name") ||
-          ""
-        ).replace(/\s+/g, " ").trim();
-        const href = tag === "a" ? (el.href || "") : "";
-        if (!text && tag !== "input" && tag !== "video") continue;
-        let priority = 2;
+    const interactiveSel =
+      "input, textarea, select, button, a, video, summary, [onclick], [role='button'], [role='searchbox'], [role='link'], [role='tab'], [role='menuitem'], [role='checkbox'], [role='switch'], [role='combobox'], [contenteditable='true']";
+    const seen = new Set();
+    const vh = window.innerHeight || 900;
+
+    function scanNode(el, inModal) {
+      if (seen.has(el) || isHidden(el)) return;
+      seen.add(el);
+      const tag = el.tagName.toLowerCase();
+      const type = (el.getAttribute("type") || "").toLowerCase();
+      if (tag === "input" && (type === "password" || type === "hidden")) return;
+      const text = getAccessibleName(el);
+      const href = tag === "a" ? (el.href || "") : "";
+      if (!text && tag !== "input" && tag !== "select" && tag !== "textarea" && tag !== "video") return;
+      const rect = el.getBoundingClientRect();
+      const inViewport = rect.bottom > 0 && rect.top < vh && rect.width >= 8 && rect.height >= 8;
+      const inChromeNav = Boolean(el.closest("header, nav, footer, [role='navigation'], [role='banner']"));
+      const isActionText = /download|تحميل|تنزيل|play|watch|تشغيل|مشاهدة|بحث|search|create|new|add|save|submit|select|upload|edit|delete|next|continue|apply|confirm|إنشاء|جديد|إضافة|حفظ|اختيار|تعديل|إرسال|متابعة/i.test(text);
+
+      let priority = inModal ? -1 : 3;
+      if (!inModal) {
         if (tag === "input" && (type === "search" || /search|بحث|ابحث|query|^s$|^q$/i.test(`${el.name} ${el.id} ${el.placeholder} ${el.getAttribute("aria-label") || ""}`))) {
           priority = 0;
-        } else if (tag === "video" || /play|تشغيل|مشاهدة|watch|بحث|search/i.test(text)) {
+        } else if (inViewport && !inChromeNav && (tag === "button" || tag === "video" || tag === "select" || tag === "textarea" || isActionText)) {
           priority = 1;
+        } else if (inViewport && isActionText) {
+          priority = 2;
+        } else if (inViewport && !inChromeNav) {
+          priority = 2;
+        } else if (inViewport) {
+          priority = 3;
+        } else if (!inChromeNav && isActionText) {
+          priority = 3;
+        } else {
+          priority = 4;
         }
-        const rect = el.getBoundingClientRect();
-        out.push({
-          el,
-          priority,
-          tag,
-          type,
-          text: text.slice(0, 120),
-          placeholder: (el.getAttribute("placeholder") || "").slice(0, 80),
-          href: href.startsWith("http") ? href.slice(0, 300) : "",
-          cx: Math.round(rect.left + rect.width / 2),
-          cy: Math.round(rect.top + rect.height / 2)
-        });
       }
-      const all = cur.querySelectorAll("*");
-      for (const node of all) {
+      out.push({
+        el,
+        priority,
+        tag,
+        type,
+        text: (inModal ? `[Dialog] ${text}` : text).slice(0, 120),
+        placeholder: (el.getAttribute("placeholder") || "").slice(0, 80),
+        href: href.startsWith("http") ? href.slice(0, 300) : "",
+        cx: Math.round(rect.left + rect.width / 2),
+        cy: Math.round(rect.top + rect.height / 2)
+      });
+    }
+
+    // 1. Modal-First Priority: any open visible dialog/modal/drawer gets top priority (-1) ahead of dimmed background!
+    const dialogs = Array.from(document.querySelectorAll("[role='dialog'], [aria-modal='true'], dialog[open]")).filter((d) => !isHidden(d));
+    for (const dlg of dialogs) {
+      for (const el of dlg.querySelectorAll(interactiveSel)) {
+        scanNode(el, true);
+      }
+    }
+
+    // 2. Remaining page elements (including Shadow DOM); collect generously before priority sort so main-area buttons are never truncated!
+    const rawLimit = Math.max(240, maxElements * 4);
+    const queue = [root];
+    while (queue.length && out.length < rawLimit) {
+      const cur = queue.shift();
+      if (!cur || !cur.querySelectorAll) continue;
+      for (const el of cur.querySelectorAll(interactiveSel)) {
+        if (out.length >= rawLimit) break;
+        scanNode(el, false);
+      }
+      for (const node of cur.querySelectorAll("*")) {
         if (node.shadowRoot) queue.push(node.shadowRoot);
       }
     }
@@ -777,9 +839,297 @@ function injectedClickOrFill(mode, localRef, targetText, fillValue) {
   return { ok: true, clicked: true, neutralized_overlays: neutralized, text: (el.innerText || el.getAttribute("aria-label") || "").trim().slice(0, 100) };
 }
 
+function injectedHighlightElement(localId, matchText, labelText, colorHex, durationMs) {
+  function findInShadow(root, predicate) {
+    const queue = [root];
+    while (queue.length) {
+      const cur = queue.shift();
+      if (!cur || !cur.querySelectorAll) continue;
+      const found = predicate(cur);
+      if (found) return found;
+      for (const node of cur.querySelectorAll("*")) {
+        if (node.shadowRoot) queue.push(node.shadowRoot);
+      }
+    }
+    return null;
+  }
+
+  let el = null;
+  if (localId) {
+    el = findInShadow(document, (root) => root.querySelector(`[data-jarvis-ref="${localId}"]`));
+  }
+  if (!el && matchText) {
+    const needle = String(matchText).trim().toLowerCase();
+    const vh = window.innerHeight || 900;
+    const scoreMatches = (root) => {
+      const hits = [];
+      for (const n of root.querySelectorAll("button, a, input, select, textarea, summary, [onclick], [role='button'], [role='tab'], [role='menuitem'], [role='link']")) {
+        const st = window.getComputedStyle(n);
+        if (!st || st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") < 0.05) continue;
+        const r = n.getBoundingClientRect();
+        if (r.width < 4 || r.height < 4) continue;
+        const descAria = n.querySelector && n.querySelector("[aria-label], img[alt], svg title");
+        const descText = descAria ? (descAria.getAttribute("aria-label") || descAria.getAttribute("alt") || descAria.textContent || "") : "";
+        const lbl = (n.innerText || n.getAttribute("aria-label") || descText || n.getAttribute("title") || n.getAttribute("placeholder") || "").replace(/\s+/g, " ").trim().toLowerCase();
+        if (!lbl || !lbl.includes(needle)) continue;
+        const inNav = Boolean(n.closest("header, nav, footer, [role='navigation'], [role='banner']"));
+        const inVp = r.bottom > 0 && r.top < vh;
+        let score = 0;
+        if (lbl === needle) score += 40;
+        else if (lbl.startsWith(needle)) score += 25;
+        else score += 10;
+        if (!inNav) score += 20;
+        if (inVp) score += 10;
+        // Prefer concise exact buttons over huge paragraphs/cards containing the word
+        score -= Math.min(20, Math.floor(lbl.length / 8));
+        hits.push({ n, score });
+      }
+      hits.sort((a, b) => b.score - a.score);
+      return hits.length ? hits[0].n : null;
+    };
+    // Search open visible modals FIRST before background page
+    for (const dlg of document.querySelectorAll("[role='dialog'], [aria-modal='true'], dialog[open]")) {
+      const dst = window.getComputedStyle(dlg);
+      if (dst && dst.display !== "none" && dst.visibility !== "hidden") {
+        el = scoreMatches(dlg);
+        if (el) break;
+      }
+    }
+    if (!el) {
+      el = findInShadow(document, scoreMatches);
+    }
+  }
+  if (!el) return { ok: false, not_found: true };
+
+  try { el.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" }); } catch {}
+
+  const HOST_ID = "jarvis-copilot-highlight-host";
+  if (window.__jarvisHighlightCleanup) {
+    try { window.__jarvisHighlightCleanup(); } catch {}
+  }
+  const old = document.getElementById(HOST_ID);
+  if (old) old.remove();
+
+  const accent = colorHex || "#38bdf8";
+  const host = document.createElement("div");
+  host.id = HOST_ID;
+  host.style.cssText = "position:fixed;inset:0;z-index:2147483647;pointer-events:none;overflow:visible;";
+  const shadow = host.attachShadow({ mode: "open" });
+
+  const style = document.createElement("style");
+  style.textContent = `
+    @keyframes jvPulse {
+      0%, 100% { box-shadow: 0 0 0 3px ${accent}, 0 0 22px 4px ${accent}88; transform: scale(1); }
+      50% { box-shadow: 0 0 0 5px ${accent}, 0 0 34px 8px ${accent}cc; transform: scale(1.015); }
+    }
+    .ring {
+      position: fixed;
+      border-radius: 10px;
+      border: 2.5px solid ${accent};
+      background: ${accent}18;
+      animation: jvPulse 1.4s ease-in-out infinite;
+      pointer-events: none;
+      box-sizing: border-box;
+      transition: left 0.12s ease, top 0.12s ease, width 0.12s ease, height 0.12s ease;
+    }
+    .tip {
+      position: fixed;
+      max-width: 320px;
+      padding: 8px 13px;
+      border-radius: 12px;
+      background: #0f1323f2;
+      color: #f8fafc;
+      border: 1.5px solid ${accent};
+      box-shadow: 0 10px 28px rgba(0,0,0,0.55);
+      font-family: "Segoe UI", system-ui, sans-serif;
+      font-size: 13px;
+      font-weight: 600;
+      line-height: 1.4;
+      pointer-events: none;
+      white-space: pre-wrap;
+    }
+  `;
+  const ring = document.createElement("div");
+  ring.className = "ring";
+  const tip = document.createElement("div");
+  tip.className = "tip";
+  tip.setAttribute("dir", "auto");
+  const cleanLabel = String(labelText || "").trim().slice(0, 200);
+  if (cleanLabel) {
+    tip.textContent = `✦ ${cleanLabel}`;
+  } else {
+    tip.style.display = "none";
+  }
+
+  shadow.appendChild(style);
+  shadow.appendChild(ring);
+  shadow.appendChild(tip);
+  document.documentElement.appendChild(host);
+
+  function positionOverlay() {
+    if (!document.contains(el)) { cleanup(); return; }
+    const r = el.getBoundingClientRect();
+    const pad = 5;
+    ring.style.left = `${Math.max(0, r.left - pad)}px`;
+    ring.style.top = `${Math.max(0, r.top - pad)}px`;
+    ring.style.width = `${Math.max(16, r.width + pad * 2)}px`;
+    ring.style.height = `${Math.max(16, r.height + pad * 2)}px`;
+    if (cleanLabel) {
+      const tipH = tip.offsetHeight || 38;
+      const tipW = tip.offsetWidth || 200;
+      let topPos = r.top - tipH - 14;
+      if (topPos < 8) topPos = r.bottom + 12;
+      let leftPos = r.left + (r.width - tipW) / 2;
+      leftPos = Math.max(8, Math.min(window.innerWidth - tipW - 8, leftPos));
+      tip.style.left = `${leftPos}px`;
+      tip.style.top = `${Math.min(window.innerHeight - tipH - 8, Math.max(8, topPos))}px`;
+    }
+  }
+
+  let timerId = null;
+  let rafId = null;
+  function schedulePos() {
+    if (rafId) return;
+    rafId = requestAnimationFrame(() => { rafId = null; positionOverlay(); });
+  }
+  function onKey(ev) {
+    if (ev.key === "Escape") cleanup();
+  }
+  function onPointer(ev) {
+    if (ev.target === el || (el.contains && el.contains(ev.target))) {
+      setTimeout(cleanup, 180);
+    }
+  }
+  function cleanup() {
+    if (timerId) clearTimeout(timerId);
+    if (rafId) cancelAnimationFrame(rafId);
+    window.removeEventListener("scroll", schedulePos, true);
+    window.removeEventListener("resize", schedulePos, true);
+    window.removeEventListener("keydown", onKey, true);
+    window.removeEventListener("pointerdown", onPointer, true);
+    if (host.parentNode) host.remove();
+    if (window.__jarvisHighlightCleanup === cleanup) window.__jarvisHighlightCleanup = null;
+  }
+
+  window.__jarvisHighlightCleanup = cleanup;
+  window.addEventListener("scroll", schedulePos, true);
+  window.addEventListener("resize", schedulePos, true);
+  window.addEventListener("keydown", onKey, true);
+  window.addEventListener("pointerdown", onPointer, true);
+  positionOverlay();
+  setTimeout(positionOverlay, 280);
+  timerId = setTimeout(cleanup, Math.max(3000, Math.min(Number(durationMs) || 12000, 45000)));
+
+  return {
+    ok: true,
+    highlighted: true,
+    text: (el.innerText || el.getAttribute("aria-label") || el.getAttribute("placeholder") || "").trim().slice(0, 100)
+  };
+}
+
+function injectedClearHighlight() {
+  if (window.__jarvisHighlightCleanup) {
+    try { window.__jarvisHighlightCleanup(); } catch {}
+  }
+  const old = document.getElementById("jarvis-copilot-highlight-host");
+  if (old) old.remove();
+  return { ok: true, cleared: true };
+}
+
+function injectedFillForm(fieldSpecs) {
+  function findInShadow(root, localId) {
+    const queue = [root];
+    while (queue.length) {
+      const cur = queue.shift();
+      if (!cur || !cur.querySelector) continue;
+      const found = cur.querySelector(`[data-jarvis-ref="${localId}"]`);
+      if (found) return found;
+      for (const node of cur.querySelectorAll("*")) {
+        if (node.shadowRoot) queue.push(node.shadowRoot);
+      }
+    }
+    return null;
+  }
+
+  const filled = [];
+  const skipped = [];
+  for (const spec of fieldSpecs || []) {
+    const el = findInShadow(document, spec.localId);
+    if (!el) {
+      skipped.push({ ref: spec.ref, reason: "not_found" });
+      continue;
+    }
+    const tag = el.tagName.toLowerCase();
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+    if (type === "password" || type === "hidden" || type === "file" || ac === "one-time-code" || ac.startsWith("cc-")) {
+      skipped.push({ ref: spec.ref, reason: "blocked_sensitive_field" });
+      continue;
+    }
+    const owningForm = el.closest("form");
+    if (owningForm && owningForm.querySelector("input[type='password']")) {
+      skipped.push({ ref: spec.ref, reason: "blocked_login_form" });
+      continue;
+    }
+    const rawVal = String(spec.value ?? "");
+    try {
+      el.scrollIntoView({ block: "center", inline: "center" });
+      el.focus();
+      if (tag === "select") {
+        let matched = "";
+        const needle = rawVal.trim().toLowerCase();
+        for (const opt of Array.from(el.options || [])) {
+          if (String(opt.value || "").toLowerCase() === needle || String(opt.textContent || "").trim().toLowerCase() === needle || String(opt.textContent || "").trim().toLowerCase().includes(needle)) {
+            matched = opt.value;
+            break;
+          }
+        }
+        if (matched !== "") {
+          const prev = el.value;
+          const proto = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value");
+          if (proto && proto.set) proto.set.call(el, matched);
+          else el.value = matched;
+          if (el._valueTracker) el._valueTracker.setValue(prev);
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          filled.push({ ref: spec.ref, value: el.value });
+        } else {
+          skipped.push({ ref: spec.ref, reason: "option_not_found" });
+        }
+      } else if (tag === "input" && (type === "checkbox" || type === "radio")) {
+        const want = ["true", "1", "yes", "on", "checked", "نعم"].includes(rawVal.trim().toLowerCase());
+        const prev = el.checked;
+        if (el.checked !== want) {
+          const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "checked");
+          if (proto && proto.set) proto.set.call(el, want);
+          else el.checked = want;
+          if (el._valueTracker) el._valueTracker.setValue(String(prev));
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+        filled.push({ ref: spec.ref, value: String(el.checked) });
+      } else {
+        const prev = el.value;
+        const proto = tag === "textarea"
+          ? Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")
+          : Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
+        if (proto && proto.set) proto.set.call(el, rawVal);
+        else el.value = rawVal;
+        if (el._valueTracker) el._valueTracker.setValue(prev);
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        filled.push({ ref: spec.ref, value: String(el.value || "").slice(0, 80) });
+      }
+    } catch (err) {
+      skipped.push({ ref: spec.ref, reason: String(err && err.message || err).slice(0, 80) });
+    }
+  }
+  return { ok: filled.length > 0, filled, skipped };
+}
+
 // --- Action Dispatcher -----------------------------------------------------
 
-async function readPageSnapshot(tabId, maxElements = 45, maxText = 1800) {
+async function readPageSnapshot(tabId, maxElements = 70, maxText = 1800) {
   const tab = await chrome.tabs.get(tabId);
   const check = isUrlDenied(tab.url || "");
   if (check.denied) {
@@ -953,7 +1303,7 @@ async function dispatchAction(action, args) {
       await chrome.tabs.update(tab.id, { url, active: true });
       await waitForTabSettle(tab.id, 5000);
     }
-    return await readPageSnapshot(tab.id, 45, 1800);
+    return await readPageSnapshot(tab.id, 70, 1800);
   }
 
   if (act === "site_search") {
@@ -1050,6 +1400,102 @@ async function dispatchAction(action, args) {
       closed_popups: closedPopups,
       neutralized_overlays: actionRes.neutralized_overlays || 0,
       message: act === "fill" ? "Filled input field." : "Clicked element cleanly."
+    };
+  }
+
+  if (act === "clear_highlight") {
+    const chk = isUrlDenied(tab.url || "");
+    if (chk.denied) return { ok: false, blocked: true, error: `Blocked (${chk.reason}).` };
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: true },
+      func: injectedClearHighlight
+    }).catch(() => {});
+    return { ok: true, cleared: true, message: "Cleared visual highlight." };
+  }
+
+  if (act === "highlight") {
+    const chk = isUrlDenied(tab.url || "");
+    if (chk.denied) return { ok: false, blocked: true, error: `Blocked (${chk.reason}).` };
+    const refMap = refCache.get(tab.id) || {};
+    const refKey = String(args.ref || (refMap[target] ? target : "")).trim();
+    const refInfo = refKey ? refMap[refKey] : null;
+    const matchText = refInfo ? "" : target;
+    const labelText = String(args.label || args.value || args.text || "").trim();
+    const colorHex = String(args.color || "#38bdf8").trim();
+    const durationMs = Math.max(3000, Math.min((Number(args.seconds || 12) || 12) * 1000, 45000));
+    const targetSpec = refInfo ? { tabId: tab.id, frameIds: [refInfo.frameId] } : { tabId: tab.id, allFrames: true };
+    const exec = await chrome.scripting.executeScript({
+      target: targetSpec,
+      func: injectedHighlightElement,
+      args: [refInfo ? refInfo.localId : "", matchText, labelText, colorHex, durationMs]
+    });
+    const res = (exec || []).map((r) => r.result).find((r) => r && r.ok) || null;
+    if (!res) {
+      return { ok: false, error: `Element not found to highlight ('${refKey || target}'). Call read_page first and pass an exact ref.` };
+    }
+    return {
+      ok: true,
+      highlighted: true,
+      ref: refKey || "",
+      label: labelText,
+      text: res.text || "",
+      message: labelText ? `Highlighted element with guide: ${labelText}` : "Highlighted element on page."
+    };
+  }
+
+  if (act === "fill_form") {
+    const chk = isUrlDenied(tab.url || "");
+    if (chk.denied) return { ok: false, blocked: true, error: `Blocked (${chk.reason}).` };
+    const rawFields = Array.isArray(args.fields) ? args.fields : [];
+    if (!rawFields.length) {
+      return { ok: false, error: "Provide a non-empty 'fields' list of {ref, value} pairs to fill_form." };
+    }
+    const refMap = refCache.get(tab.id) || {};
+    const byFrame = new Map();
+    const missing = [];
+    for (const f of rawFields.slice(0, 20)) {
+      if (!f || typeof f !== "object") continue;
+      const rk = String(f.ref || "").trim();
+      const info = refMap[rk];
+      if (!info) {
+        missing.push({ ref: rk, reason: "unknown_ref" });
+        continue;
+      }
+      const list = byFrame.get(info.frameId) || [];
+      list.push({ ref: rk, localId: info.localId, value: String(f.value ?? "") });
+      byFrame.set(info.frameId, list);
+    }
+    const allFilled = [];
+    const allSkipped = [...missing];
+    for (const [frameId, specs] of byFrame.entries()) {
+      const exec = await chrome.scripting.executeScript({
+        target: { tabId: tab.id, frameIds: [frameId] },
+        func: injectedFillForm,
+        args: [specs]
+      }).catch(() => []);
+      const r = (exec || []).map((x) => x.result).find(Boolean);
+      if (r) {
+        allFilled.push(...(r.filled || []));
+        allSkipped.push(...(r.skipped || []));
+      }
+    }
+    // Optionally highlight the Submit button in amber so the user reviews & clicks Submit manually (NEVER auto-submits!)
+    const submitRef = String(args.submit_ref || "").trim();
+    if (submitRef && refMap[submitRef]) {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id, frameIds: [refMap[submitRef].frameId] },
+        func: injectedHighlightElement,
+        args: [refMap[submitRef].localId, "", "راجع الحقول ثم اضغط هنا للإرسال", "#f59e0b", 20000]
+      }).catch(() => {});
+    }
+    return {
+      ok: allFilled.length > 0,
+      filled_count: allFilled.length,
+      filled: allFilled,
+      skipped: allSkipped,
+      message: allFilled.length
+        ? `تم ملء ${allFilled.length} خانة في الاستمارة (ولم يتم الضغط على الإرسال — راجعها ثم أرسل بنفسك).`
+        : "لم يتم ملء أي خانة؛ تحقق من الـ refs عبر read_page."
     };
   }
 

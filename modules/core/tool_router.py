@@ -97,6 +97,8 @@ _TOOL_BILINGUAL_TAGS: dict[str, str] = {
     "take_screenshot": "لقطة شاشة صورة الشاشة صور الشاشة screenshot capture screen",
     "analyze_screen": "اقرا الشاشة شوف الشاشة ترجم الشاشة حلل الشاشة read see analyze screen",
     "read_pdf_document": "ملف بي دي اف محاضرة درس امتحان تمرين pdf lecture course exam",
+    "local_ocr": "اقرا صورة استخرج نص وثيقة شهادة بطاقة سكان pdf ocr extract text scan image document certificate",
+    "clean_document_to_pdf": "تنظيف تبييض صفحة بيضاء تحويل صورة بي دي اف clean whiten white pdf scan photo document",
     "send_telegram_file": "ارسل ملف ابعث صيفط تيليجرام send file telegram attachment",
     "send_telegram_message": "ارسل رسالة تيليجرام telegram message",
     "check_recent_emails": "ايميل بريد رسائل البريد جيميل email inbox gmail outlook",
@@ -342,14 +344,15 @@ def route_tools(
 
     if any(word in value for word in (
         "youtube", "video", "film", "skip ad", "advert", "browser", "chrome", "edge", "msedge", "firefox",
-        "profile", "bookmark", "bookmarks", "idm", "download", "yt-dlp", "ytdlp",
+        "profile", "bookmark", "bookmarks", "idm", "download", "yt-dlp", "ytdlp", "highlight", "form", "guide",
         "instagram", "tiktok", "twitter", "reddit", "vimeo", "twitch", "soundcloud", "reel", "reels", "mp3", "720p", "1080p", "4k",
         "web", "website", "webpage", "site", "article", "news", "leak", "leaks", "url", "link", "http", "online", "clip", "clips",
         "ويب", "متصفح", "كروم", "ايدج", "إيدج", "بروفايل", "مفضلة", "المفضلة", "تحميل", "تنزيل", "حمل", "نزل", "يوتيوب",
         "انستغرام", "انستقرام", "تيك توك", "تيكتوك", "ريلز", "كليب", "كليبات", "جودة", "فيديو", "فيلم", "اعلان", "إعلان", "تخطي الإعلان",
         "ارتيكل", "أرتيكل", "مقال", "المقال", "خبر", "أخبار", "تسريب", "تسريبات", "موقع", "الموقع", "صفحة", "رابط", "الرابط", "لقطة", "لقطات",
+        "استمارة", "املأ", "املا", "ملء", "أشر", "اشر", "اضغط", "الخطوة القادمة", "ارشدني", "أرشدني",
     )):
-        groups.append({"browser_control", "browser_profiles_tool", "idm_download", "search_web", "open_url", "get_active_window"})
+        groups.append({"browser_control", "browser_profiles_tool", "idm_download", "show_desktop_card", "search_web", "open_url", "get_active_window"})
         domains.append("web")
 
     file_request = any(word in value for word in (
@@ -383,8 +386,11 @@ def route_tools(
         groups.append({"send_telegram_file", "list_files", "search_files"})
         domains.append("telegram_file")
 
-    if any(word in value for word in ("pdf", "course", "cours", "lecture", "محاضرة", "محاضرات")):
-        groups.append({"read_pdf_document"})
+    if any(word in value for word in (
+        "pdf", "course", "cours", "lecture", "ocr", "scan", "whiten", "clean pdf", "certificate", "document",
+        "محاضرة", "محاضرات", "تنظيف", "تبييض", "صفحة بيضاء", "وثيقة", "شهادة", "بطاقة", "سكان", "استخرج النص", "اقرأ الصورة", "اقرا الصورة",
+    )):
+        groups.append({"read_pdf_document", "local_ocr", "clean_document_to_pdf", "list_files", "search_files"})
         domains.append("pdf")
 
     if any(word in value for word in ("code", "project", "website", "unishaire", "كود", "مشروع", "برمج", "موقع", "خطأ", "اصلح", "أصلح")):

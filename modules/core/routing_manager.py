@@ -105,7 +105,7 @@ _PRIVATE_TOOLS = {
     "inspect_whatsapp_study_image", "send_phone_chat_message", "send_phone_chat_attachment", "check_phone_inbox",
     "send_discord_message", "check_discord_messages", "search_discord_messages", "manage_discord_message",
     "take_screenshot", "analyze_screen", "inspect_screen_selection_or_cursor",
-    "read_pdf_document", "acknowledge_reminder", "save_commitment", "update_commitment",
+    "read_pdf_document", "local_ocr", "clean_document_to_pdf", "acknowledge_reminder", "save_commitment", "update_commitment",
     "get_companion_briefing", "manage_whatsapp_watched_groups",
     "browser_control", "browser_profiles_tool",
 }

@@ -20,6 +20,14 @@ const DENIED_ROOT_DOMAINS = [
   "attijarinet.com",
   "bmcedirect.ma",
   "chaabinet.co.ma",
+  "baridnet.poste.ma",
+  "cfgbank.com",
+  "cnie.ma",
+  "cnss.ma",
+  "tax.gov.ma",
+  "wathiqa.ma",
+  "web.telegram.org",
+  "proton.me",
   "bankofamerica.com",
   "chase.com",
   "wise.com",
@@ -34,14 +42,26 @@ const DENIED_HOST_PATHS = [
   { host: "github.com", prefix: "/settings" },
   { host: "github.com", prefix: "/login" },
   { host: "github.com", prefix: "/sessions" },
-  { host: "supabase.com", prefix: "/dashboard" },
   { host: "discord.com", prefix: "/login" }
 ];
 
 function isPrivateOrLoopbackHost(hostname) {
   const h = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
   if (!h) return true;
-  if (h === "localhost" || h === "0.0.0.0" || h === "::1" || h.endsWith(".local") || h.endsWith(".internal")) {
+  if (
+    h === "localhost" ||
+    h === "0.0.0.0" ||
+    h === "::1" ||
+    h === "::" ||
+    h.startsWith("fe80:") ||
+    h.startsWith("fc") ||
+    h.startsWith("fd") ||
+    h.startsWith("::ffff:127.") ||
+    h.startsWith("::ffff:10.") ||
+    h.startsWith("::ffff:192.168.") ||
+    h.endsWith(".local") ||
+    h.endsWith(".internal")
+  ) {
     return true;
   }
   const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);

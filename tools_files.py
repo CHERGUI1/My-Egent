@@ -1123,25 +1123,46 @@ def read_pdf_document(
             if force_vision or len("".join(local_texts[page_number].split())) < 40
         ]
         ocr_results: dict[int, str] = {}
+        ocr_sources: dict[int, str] = {}
         ocr_errors = []
         if vision_pages:
-            from config import get_api_keys
-            from modules.core.routing_manager import get_quota_manager
+            # Local-first offline Windows WinRT OCR (saves Gemini Free Tier quota when not force_vision)
+            remaining_vision_pages = list(vision_pages)
+            if not force_vision:
+                try:
+                    from modules.desktop.local_ocr import extract_text_local
 
-            api_keys = get_api_keys()
-            quota_manager = get_quota_manager()
-            for page_number in vision_pages:
-                text, error = _gemini_pdf_ocr(reader, page_number, api_keys, quota_manager)
-                if error:
-                    ocr_errors.append(f"Page {page_number}: {error}")
-                elif text is not None:
-                    ocr_results[page_number] = text
+                    local_res = extract_text_local(str(file_path), pages=vision_pages)
+                    if local_res.get("ok"):
+                        for item in local_res.get("pages") or []:
+                            pnum = int(item.get("page") or 0)
+                            ptxt = str(item.get("text") or "").strip()
+                            if pnum in remaining_vision_pages and len("".join(ptxt.split())) >= 30:
+                                ocr_results[pnum] = ptxt
+                                ocr_sources[pnum] = "local_ocr"
+                        remaining_vision_pages = [p for p in remaining_vision_pages if p not in ocr_results]
+                except Exception:
+                    pass
+
+            if remaining_vision_pages:
+                from config import get_api_keys
+                from modules.core.routing_manager import get_quota_manager
+
+                api_keys = get_api_keys()
+                quota_manager = get_quota_manager()
+                for page_number in remaining_vision_pages:
+                    text, error = _gemini_pdf_ocr(reader, page_number, api_keys, quota_manager)
+                    if error:
+                        ocr_errors.append(f"Page {page_number}: {error}")
+                    elif text is not None:
+                        ocr_results[page_number] = text
+                        ocr_sources[page_number] = "vision_ocr"
 
         output_pages = []
         remaining_chars = 24_000
         truncated_content = False
         for page_number in selected_pages:
-            source = "vision_ocr" if page_number in ocr_results else "text"
+            source = ocr_sources.get(page_number, "vision_ocr" if page_number in ocr_results else "text")
             content = ocr_results.get(page_number, local_texts[page_number])
             if len(content) > remaining_chars:
                 content = content[:remaining_chars]

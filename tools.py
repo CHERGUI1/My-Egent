@@ -1655,7 +1655,7 @@ TOOL_DECLARATIONS = [
 
                 "name": "browser_control",
 
-                "description": "Control Sir's live dedicated Google Chrome profile (ASAMPTO) via the isolated JARVIS Chrome MV3 extension. Use this for ALL interactive web tasks: opening a URL ('open'), searching INSIDE the current website's search box ('site_search'), reading ref-indexed page elements including <input> boxes ('read_page'), clicking links/buttons/video players by exact ref like 'e5' or visible text ('click'), filling an input by ref ('fill'), managing tabs ('list_tabs', 'switch_tab', 'new_tab', 'close_tab', 'back', 'refresh', 'scroll_down', 'scroll_up'), or sniffing video streams/resolutions as opaque media_ids ('sniff_media', which auto-starts video playback inside iframes and captures .mp4/.m3u8 streams without clicking ad-heavy Download pages, and 'list_media'). Automatically neutralizes invisible JS click-hijack overlays and closes foreign ad popups. Use 'search' ONLY for Google web search (use 'site_search' to search inside the current website!).",
+                "description": "Control or visually guide Sir inside his live dedicated Google Chrome profile (ASAMPTO) via the isolated JARVIS Chrome MV3 extension. Supports: opening URLs ('open'), searching inside the current site ('site_search'), reading ref-indexed page elements including inputs/selects/tabs/icon buttons ('read_page'), visual Co-Pilot glowing spotlight + Arabic tooltip ('highlight' with ref + label, and 'clear_highlight'), clicking ('click'/'click_text'), filling one input ('fill') or batch-filling a whole non-sensitive form ('fill_form' with fields=[{ref, value}] and optional submit_ref to highlight Submit without auto-submitting!), managing tabs ('list_tabs', 'switch_tab', 'new_tab', 'close_tab', 'back', 'refresh', 'scroll_down', 'scroll_up'), or sniffing video streams ('sniff_media', 'list_media'). Use 'search' ONLY for Google web search (use 'site_search' to search inside the current website!).",
 
                 "parameters": {
 
@@ -1663,15 +1663,32 @@ TOOL_DECLARATIONS = [
 
                     "properties": {
 
-                        "action": {"type": "STRING", "description": "Action: 'ensure', 'open', 'site_search', 'read_page', 'click', 'click_text', 'fill', 'sniff_media', 'list_media', 'list_tabs', 'switch_tab', 'new_tab', 'close_tab', 'refresh', 'scroll_down', 'scroll_up', 'back', 'search', 'youtube_search', 'youtube_latest', 'extract_page'."},
+                        "action": {"type": "STRING", "description": "Action: 'ensure', 'open', 'site_search', 'read_page', 'highlight', 'clear_highlight', 'click', 'click_text', 'fill', 'fill_form', 'sniff_media', 'list_media', 'list_tabs', 'switch_tab', 'new_tab', 'close_tab', 'refresh', 'scroll_down', 'scroll_up', 'back', 'search', 'youtube_search', 'youtube_latest', 'extract_page'."},
 
-                        "target": {"type": "STRING", "description": "URL for 'open', search query for 'site_search'/'search', element ref (e.g. 'e5') or visible text for 'click', tab_id for 'switch_tab', or wait seconds for 'sniff_media'."},
+                        "target": {"type": "STRING", "description": "URL for 'open', search query for 'site_search'/'search', element ref (e.g. 'e5') or exact visible button text (e.g. 'تحميل الان' or 'Releases') for 'click'/'highlight', tab_id for 'switch_tab', or wait seconds for 'sniff_media'."},
 
-                        "ref": {"type": "STRING", "description": "Optional explicit element ref from read_page (e.g. 'e3') for 'click' or 'fill'."},
+                        "ref": {"type": "STRING", "description": "Optional explicit element ref from read_page (e.g. 'e3') for 'click', 'fill', or 'highlight'."},
 
-                        "value": {"type": "STRING", "description": "Text value to type when action='fill'."},
+                        "value": {"type": "STRING", "description": "Text value to type when action='fill', or tooltip text when action='highlight'."},
 
-                        "seconds": {"type": "INTEGER", "description": "Optional listen window (4-45s) when action='sniff_media'."},
+                        "label": {"type": "STRING", "description": "Short guiding tooltip text shown next to the glowing spotlight when action='highlight' (e.g. 'اضغط هنا لإنشاء مشروع جديد')."},
+
+                        "fields": {
+                            "type": "ARRAY",
+                            "description": "Batch list of {ref, value} pairs when action='fill_form' (fills inputs/selects/checkboxes in one call, never clicks Submit).",
+                            "items": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "ref": {"type": "STRING"},
+                                    "value": {"type": "STRING"}
+                                },
+                                "required": ["ref", "value"]
+                            }
+                        },
+
+                        "submit_ref": {"type": "STRING", "description": "Optional Submit button ref for action='fill_form' to highlight in amber so Sir reviews and clicks Submit himself."},
+
+                        "seconds": {"type": "INTEGER", "description": "Optional listen window (4-45s) for 'sniff_media' or spotlight duration (3-45s) for 'highlight'."},
 
                         "auto_play": {"type": "BOOLEAN", "description": "Optional: attempt to click video play button inside player iframe during action='sniff_media'."}
 
@@ -1850,7 +1867,7 @@ TOOL_DECLARATIONS = [
 
                 "name": "analyze_screen",
 
-                "description": "Inspect, read, translate, or explain visual content on the PC screen when browser reading and Windows UI Automation cannot answer. Call this tool directly when needed: the server automatically creates an Approve/Reject card on the user's panel before capturing and sending one frame to the vision model. Once approved, the same frame is reused for follow-up visual questions during this turn. Read-only; never clicks or types.",
+                "description": "Inspect, read, translate, or explain visual content on NON-browser desktop apps/games when Windows UI Automation cannot answer. NEVER use `analyze_screen` when Sir asks about a webpage currently open in Google Chrome or asks where to click / to highlight a button / to fill a form ('أين أضغط؟', 'أشّر لي عليه', 'أريد تعديل البروفايل', 'أين زر النشر؟') — for ANY Chrome webpage guidance, ALWAYS call `browser_control(action='read_page')` first and then `browser_control(action='highlight', ref=<exact_ref>, label=<short Arabic tooltip>)` so the glowing spotlight appears right on the button! Read-only; never clicks or highlights.",
 
                 "parameters": {
 
@@ -2783,6 +2800,34 @@ TOOL_DECLARATIONS = [
                 }
             },
             {
+                "name": "local_ocr",
+                "description": "Extract Arabic, French, and English text offline from any local image (.png/.jpg/.webp/.bmp/.tif) or scanned PDF (.pdf) using Windows built-in WinRT OCR. Use this when reading photographed certificates, scanned documents, forms, or screenshots without burning vision tokens. Set private_local=true only when the user explicitly wants sensitive PII kept 100% off-cloud (saves to .txt + copies to clipboard + shows HUD card without returning raw text).",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "path": {"type": "STRING", "description": "Local file path to an image or PDF (e.g. 'C:\\Users\\...\\scan.pdf' or filename on Desktop/Downloads)."},
+                        "pages": {"type": "STRING", "description": "Optional PDF pages to OCR (e.g. '1-3' or '1,4'). Defaults to first 20 pages."},
+                        "private_local": {"type": "BOOLEAN", "description": "Optional: if true, keep extracted text 100% local (save .txt, clipboard, HUD card) without returning raw text to cloud."},
+                        "save_txt": {"type": "BOOLEAN", "description": "Optional: if true, also write extracted text to <filename>_ocr.txt next to the file."}
+                    },
+                    "required": ["path"]
+                }
+            },
+            {
+                "name": "clean_document_to_pdf",
+                "description": "Turn any photographed document, exam photo, screenshot, or scanned PDF into a clean pure-white A4 PDF. Supports three modes: 'typeset' (DEFAULT — extracts and faithfully re-types the content onto a brand-new clean white selectable-text A4 document with crisp Arabic/French typography and math symbols, as if freshly typed on a keyboard!), 'crisp_white' (CamScanner-style visual cleanup keeping original diagrams/circuits/stamps on pure white background), and 'bw_scan' (high-contrast black-and-white scan).",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "path": {"type": "STRING", "description": "Local file path to an image (.png/.jpg/.jpeg/.webp) or scanned PDF (.pdf). Automatically resolves OneDrive Desktop/Documents/Downloads."},
+                        "output_path": {"type": "STRING", "description": "Optional destination .pdf path (defaults to <filename>_clean.pdf next to the source file)."},
+                        "pages": {"type": "STRING", "description": "Optional PDF page range (e.g. '1-5'). Defaults to first 20 pages."},
+                        "mode": {"type": "STRING", "description": "Mode: 'typeset' (default, brand-new freshly typed selectable-text A4 white PDF), 'crisp_white' (CamScanner photo cleanup keeping diagrams/stamps), or 'bw_scan'."}
+                    },
+                    "required": ["path"]
+                }
+            },
+            {
                 "name": "search_conversation_history",
                 "description": "Search the real saved transcript of past conversations with the user (earlier today, yesterday, last week). Call this BEFORE answering any question like 'do you remember...?', 'what did we say yesterday?', 'what was that project?'. Pass a few distinctive keywords in `query` (try both Arabic and Latin spellings of names, e.g. 'علي بابا' and 'alibaba'); or pass only `day` ('today', 'yesterday' or YYYY-MM-DD) with no query to list what the user asked on that day. Never claim to remember or not remember a past conversation without checking this first.",
                 "parameters": {
@@ -3075,9 +3120,9 @@ _VOICE_TOOL_NAMES = {
     "take_screenshot", "analyze_screen",
     # Direct files, notes & PDF study
     "manage_file", "manage_file_batch", "read_text_file",
-    "list_files", "search_files", "read_pdf_document", "open_file",
+    "list_files", "search_files", "read_pdf_document", "local_ocr", "clean_document_to_pdf", "open_file",
     # Direct quick web & daily info
-    "search_web", "open_url", "browser_profiles_tool", "idm_download", "get_current_time", "get_weather",
+    "search_web", "open_url", "browser_control", "browser_profiles_tool", "idm_download", "get_current_time", "get_weather",
     # Direct WhatsApp & Discord daily actions
     "check_whatsapp_notifications", "read_whatsapp_chat", "send_whatsapp_message",
     "send_whatsapp_voice_note", "play_whatsapp_voice_note", "transcribe_whatsapp_voice_note",
@@ -4766,6 +4811,9 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             str(arguments.get("target", "")),
             value=str(arguments.get("value", "")),
             ref=str(arguments.get("ref", "")),
+            label=str(arguments.get("label", "")),
+            fields=arguments.get("fields") if isinstance(arguments.get("fields"), list) else None,
+            submit_ref=str(arguments.get("submit_ref", "")),
             seconds=int(arguments["seconds"]) if arguments.get("seconds") is not None else None,
             auto_play=bool(arguments.get("auto_play", False)),
         ),
@@ -5127,6 +5175,18 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             engine=str(arguments.get("engine") or ""),
             use_current_tab=bool(arguments.get("use_current_tab", False)),
             start_now=bool(arguments.get("start_now", False)),
+        ),
+        "local_ocr": lambda: __import__("modules.desktop.local_ocr", fromlist=["extract_text_local"]).extract_text_local(
+            str(arguments.get("path") or ""),
+            pages=str(arguments.get("pages") or ""),
+            private_local=bool(arguments.get("private_local", False)),
+            save_txt=bool(arguments.get("save_txt", False)),
+        ),
+        "clean_document_to_pdf": lambda: __import__("modules.desktop.local_ocr", fromlist=["clean_document_to_pdf"]).clean_document_to_pdf(
+            str(arguments.get("path") or ""),
+            output_path=str(arguments.get("output_path") or ""),
+            pages=str(arguments.get("pages") or ""),
+            mode=str(arguments.get("mode") or "typeset"),
         ),
         "check_recent_emails": lambda: __import__("modules.core.email_watcher", fromlist=["fetch_recent_emails"]).fetch_recent_emails(
             limit=int(arguments.get("limit") or 10),
