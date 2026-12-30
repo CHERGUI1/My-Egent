@@ -88,7 +88,7 @@ def verify_result(tool: str, result: Any) -> dict[str, Any]:
     # This also covers confirmed actions, whose wrapper returns the underlying
     # manage_file result.
     operation = str(result.get("operation") or "").lower()
-    if tool == "manage_file" or operation in {"create_folder", "write_text", "copy", "move", "delete"}:
+    if tool == "manage_file" or operation in {"create_folder", "write_text", "prepend_text", "append_text", "copy", "move", "delete"}:
         path_value = result.get("path") or result.get("destination")
         source_value = result.get("source")
         path = Path(path_value).expanduser() if isinstance(path_value, str) and path_value else None
@@ -96,7 +96,7 @@ def verify_result(tool: str, result: Any) -> dict[str, Any]:
         verified = True
         if operation == "create_folder":
             verified = bool(path and path.is_dir())
-        elif operation == "write_text":
+        elif operation in {"write_text", "prepend_text", "append_text"}:
             verified = bool(path and path.is_file())
         elif operation == "copy":
             verified = bool(path and path.exists())
@@ -104,7 +104,7 @@ def verify_result(tool: str, result: Any) -> dict[str, Any]:
             verified = bool(path and path.exists() and source and not source.exists())
         elif operation == "delete":
             verified = bool(path and not path.exists())
-        if operation in {"create_folder", "write_text", "copy", "move", "delete"} and not verified:
+        if operation in {"create_folder", "write_text", "prepend_text", "append_text", "copy", "move", "delete"} and not verified:
             return {
                 "ok": False,
                 "error": f"The file tool reported success, but the {operation} could not be verified at the expected path: {path_value or '(missing path)' }.",
@@ -121,6 +121,18 @@ def verify_result(tool: str, result: Any) -> dict[str, Any]:
         p = Path(raw).expanduser()
         if p.suffix and not p.exists():
             return {"ok": False, "error": f"Tool reported success, but verification could not find {raw}.", "verification_failed": True}
+        if p.suffix.lower() == ".pdf" and p.is_file() and tool not in {"read_pdf_document", "local_ocr"}:
+            try:
+                with p.open("rb") as fh:
+                    head = fh.read(5)
+                if head != b"%PDF-" or p.stat().st_size < 100:
+                    return {
+                        "ok": False,
+                        "error": f"Verification failed: {p.name} is not a valid PDF (missing %PDF- signature).",
+                        "verification_failed": True,
+                    }
+            except OSError:
+                return {"ok": False, "error": f"Verification could not read PDF file {raw}.", "verification_failed": True}
     if tool in {"send_discord_message", "send_whatsapp_message", "send_instagram_dm"} and not any(result.get(k) for k in ("message_id", "id", "sent", "delivered")):
         return {"ok": False, "error": "Tool did not return a delivery identifier or verified delivery message.", "verification_failed": True}
     return result

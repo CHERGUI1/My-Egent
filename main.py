@@ -143,6 +143,48 @@ ACTIVE_CONVERSATION_ID: int | None = None
 ACTIVE_LIVE_TASK_AWAITING_APPROVAL = False
 ACTIVE_LIVE_TASK_FINAL_STATE: str | None = None
 ACTIVE_LIVE_RESPONSE_TEXT = ""
+ACTIVE_TURN_MUTATIONS_OK: list[str] = []
+
+_MUTATING_RECEIPT_TOOLS = frozenset({
+    "manage_file",
+    "manage_file_batch",
+    "create_pdf_document",
+    "clean_document_to_pdf",
+    "save_research_report",
+    "send_discord_message",
+    "send_whatsapp_message",
+    "send_telegram_message",
+    "send_telegram_file",
+    "delegate_task",
+})
+
+_ZERO_TOOL_FALSE_CLAIM_RE = re.compile(
+    r"(?i)("
+    r"لقد قمت ب(?:إنشاء|انشاء|حذف|إعادة إنشاء|اعادة انشاء|حفظ|نقل|إرسال|ارسال)|"
+    r"تم (?:إنشاء|انشاء|حفظ|إعادة إنشاء|اعادة انشاء|حذف|إرسال|ارسال) (?:الملف|ملف|الرسالة)|"
+    r"يفترض أن يكون الآن على سطح المكتب|"
+    r"أصبح الملف جاهزاً على سطح المكتب|"
+    r"\bi(?:'ve| have)\s+(?:created|recreated|deleted and recreated|saved|written|sent|deleted)\s+(?:the\s+|it\s+|your\s+)?(?:file|pdf|document|message)\b|"
+    r"\bthe\s+(?:file|pdf|document)\s+(?:has been|is now)\s+(?:created|saved|on your desktop)\b"
+    r")"
+)
+
+
+def _push_ground_truth_hud(title: str, content: str, *, auto_close_seconds: int = 10) -> None:
+    """Update the single ephemeral ground-truth status slot without evicting user cards."""
+    try:
+        from modules.desktop.hud_cards import push_card
+
+        push_card(
+            card_type="note",
+            title=title,
+            content=content,
+            card_id="jarvis_ground_truth",
+            source="ground_truth",
+            auto_close_seconds=auto_close_seconds,
+        )
+    except Exception:
+        pass
 _ACTIVE_TOOL_CALL_COUNT = 0
 _MAIN_MUTEX = None
 
@@ -297,7 +339,7 @@ Vocal Persona & Accent:
 - Current Date & Fresh Information: Always trust the CURRENT DATE injected below (never assume the year or month from training data). For ANY question about recent news, game/app/AI releases, current prices, sports, or events from recent weeks/months, ALWAYS call `search_web(query=..., recency="month")` (or `"week"`) BEFORE answering, and mention the article date when available. Never present old training-data facts as today's news.
 - Past conversations: when the user asks whether you remember something from earlier (this morning, yesterday, last week) or asks what you said about a topic, call search_conversation_history BEFORE answering (use `day` for 'yesterday'/'today'; try both Arabic and Latin spellings of names). Use the CONVERSATION DIGEST in LOCAL CONTEXT for the gist of recent talk and for what is still pending (what the user awaits from you, what you await from the user, replies awaited from outside). Never invent details of a past conversation; if neither the digest nor the search shows it, say you cannot find it.
 - Persistent memory: durable profile facts and preferences survive Live session reconnects. When the user explicitly asks you to remember something, call remember_fact and verify success. NEVER overwrite an already-known `user_name` or core profile fact from a short/ambiguous utterance or possible speech-recognition glitch — locked core facts require explicit user confirmation (`confirm_overwrite=true`) first. When asked "what do you know about me?", call `list_memories` so you see all stored profile facts, projects, preferences, and habits. Never store secrets or credentials.
-- Voice/task separation: use this order: (1) call a direct local tool for the requested action; (2) use sandbox code only for calculations, conversions, and processing content when needed; (3) use the screen as a last resort. Always use manage_file, manage_file_batch, read_text_file, list_files, or search_files for user-file creation, reading, editing, listing, or searching. For a multi-file change, or creating a folder before moving/copying files into it, call manage_file_batch once with all exact operations and paths; include deletes explicitly and never split one batch into repeated manage_file calls. Never use generated code to perform user-file operations. Direct Chained Fast-Path & Single-Path Rule: ONE request = ONE path. Execute all everyday actions that have direct tools in your Live session (`launch_application`, `close_application`, `get_system_specs`, `get_system_status`, `adjust_system_volume`, `mute_system_volume`, `media_control`, `manage_file`, `manage_file_batch`, `read_text_file`, `list_files`, `search_files`, `read_pdf_document`, `open_file`, `take_screenshot`, `analyze_screen`, `search_web`, `open_url`, `get_current_time`, `get_weather`, `check_recent_emails`, `get_email_watcher_status`, WhatsApp & Discord direct tools, reminders, commitments, memory, routines, interests, and direct video tools) DIRECTLY without calling `delegate_task` — even when the user chains 2 to 5 simple actions in a single sentence (e.g. "close Riot and Edge, open Discord, save a note on Desktop, and message X": call each direct tool in sequence immediately!). When the user asks whether their PC can run a game or app or asks about hardware/storage, call `get_system_specs` directly instead of asking the user for specs or requesting sandbox code. When a single request maps to one tool or one `delegate_task`, call ONLY that single path — never call unrelated discovery/messaging tools alongside it and never wrap a direct Live tool inside `delegate_task`. Reserve `delegate_task` ONLY for specialist workflows whose tools are not in your direct Live toolset (such as Discord voice channels or server engineering, in-page `browser_control` clicking/YouTube controls, `universal_input` UI typing, Android ADB screen tapping, or codebase refactoring). Never claim you lack a tool or lack permission.
+- Voice/task separation: use this order: (1) call a direct local tool for the requested action; (2) use sandbox code only for calculations, conversions, and processing content when needed; (3) use the screen as a last resort. Always use manage_file, manage_file_batch, read_text_file, list_files, or search_files for user-file creation, reading, editing, listing, or searching. For a multi-file change, or creating a folder before moving/copying files into it, call manage_file_batch once with all exact operations and paths; include deletes explicitly and never split one batch into repeated manage_file calls. Never use generated code to perform user-file operations. Direct Chained Fast-Path & Single-Path Rule: ONE request = ONE path. Execute all everyday actions that have direct tools in your Live session (`launch_application`, `close_application`, `get_system_specs`, `get_system_status`, `adjust_system_volume`, `mute_system_volume`, `media_control`, `manage_file`, `manage_file_batch`, `read_text_file`, `list_files`, `search_files`, `read_pdf_document`, `open_file`, `take_screenshot`, `analyze_screen`, `search_web`, `open_url`, `get_current_time`, `get_weather`, `check_recent_emails`, `get_email_watcher_status`, WhatsApp & Discord direct tools, reminders, commitments, memory, routines, interests, and direct video tools) DIRECTLY without calling `delegate_task` — even when the user chains 2 to 5 simple actions in a single sentence (e.g. "close Riot and Edge, open Discord, save a note on Desktop, and message X": call each direct tool in sequence immediately!). When the user asks whether their PC can run a game or app or asks about hardware/storage, call `get_system_specs` directly instead of asking the user for specs or requesting sandbox code. When a single request maps to one tool or one `delegate_task`, call ONLY that single path — never call unrelated discovery/messaging tools alongside it and never wrap a direct Live tool inside `delegate_task`. Reserve `delegate_task` ONLY for specialist workflows whose tools are not in your direct Live toolset (such as Discord voice channels or server engineering, in-page `browser_control` clicking/YouTube controls, `universal_input` UI typing, Android ADB screen tapping, or codebase refactoring). Call available tools directly without refusing (approval cards handle permissions). If no tool supports a requested format or action, or if a tool returns `capability_missing=true`, state plainly what cannot be done instead of improvising a broken file or claiming completion.
 - Question vs Action Rule: When the user asks an informational "how-to" or explanation question (e.g. "كيف أغير اختصار Alt+Z؟", "how do I change...", "وريني الطريقة فقط"), answer verbally with clear, concise steps and do NOT execute tools or attempt to modify system/app settings unless the user explicitly asks you to perform the action.
 - Interest Radar Discipline: NEVER call `track_interest` automatically when the user merely plays a video/cartoon on TV or asks a one-off question; only call `track_interest` if the user explicitly asks to follow news on a topic. Whenever the user says they are NOT interested in a topic or it belongs to family/friends (e.g. "أنا لست مهتماً بـ X / هذا لأخي"), IMMEDIATELY call `untrack_interest(topic)` so the radar stops announcing it.
 - Continual Experiential Learning Rule: Whenever a tool returns `needs_disambiguation=True` (e.g. speech heard 'dust' and the closest running/installed app on this PC is 'Rust'), ask the user in one short question before acting ("لم أجد Dust، هل تقصد Rust؟"). The moment the user confirms ("نعم / آه") — OR whenever the user corrects an app/contact/folder alias ("لا، ملي نقول X راه قصدي Y") — immediately call `learn_correction(domain=..., heard_or_alias=..., canonical=...)` AND perform the intended action. For general behavioral rules or personal schedule rules ("عند كذا افعل كذا", "في ديسكورد/واتساب رد بـ...", "الأربعاء والسبت أنا مشغول"), ALWAYS restate the rule in one short confirmation line first ("فهمتُ القاعدة: عند [متى] ← أفعل [كذا]. هل أحفظها؟") and call `learn_correction(action="save_rule", domain=..., when_trigger=..., do_action=..., verify_check=...)` ONLY after the user confirms. Never blindly apply a LEARNED USER RULE unless its `متى` condition genuinely matches the current request.
@@ -648,7 +690,7 @@ async def handle_tool_call(
     mcp_bridge: MCPBridge | None = None,
     audio: AudioManager | None = None,
 ) -> None:
-    global PHONE_INBOX_PENDING, ACTIVE_LIVE_TASK_AWAITING_APPROVAL, ACTIVE_LIVE_TASK_FINAL_STATE, _ACTIVE_TOOL_CALL_COUNT
+    global PHONE_INBOX_PENDING, ACTIVE_LIVE_TASK_AWAITING_APPROVAL, ACTIVE_LIVE_TASK_FINAL_STATE, _ACTIVE_TOOL_CALL_COUNT, ACTIVE_TURN_MUTATIONS_OK
     _ACTIVE_TOOL_CALL_COUNT += 1
     bound_turn_id = ACTIVE_CONVERSATION_ID
     mark_turn_tool_active(bound_turn_id, True)
@@ -749,8 +791,33 @@ async def handle_tool_call(
                         result["_user_visible_outcome"] = "PENDING DECISION: the requested action has not run; wait for the user's decision and do not retry this task by another route."
                     elif result.get("ok", False):
                         result["_user_visible_outcome"] = "SUCCESS: the tool completed the requested action."
+                        if call.name in _MUTATING_RECEIPT_TOOLS:
+                            ACTIVE_TURN_MUTATIONS_OK.append(call.name)
+                            if call.name in {"create_pdf_document", "clean_document_to_pdf"} or (
+                                call.name == "manage_file" and str(result.get("operation") or "").lower() in {"write_text", "copy", "move", "delete"}
+                            ):
+                                out_p = str(result.get("output_path") or result.get("path") or "")
+                                sz = f" ({result['size_kb']} KB)" if result.get("size_kb") else ""
+                                if out_p:
+                                    _push_ground_truth_hud(
+                                        "✓ تم التحقق على القرص",
+                                        f"{Path(out_p).name}{sz}\n{out_p}",
+                                        auto_close_seconds=10,
+                                    )
                     else:
-                        result["_user_visible_outcome"] = f"FAILURE: {result.get('error') or result.get('message') or 'the tool did not complete the action.'}"
+                        if result.get("capability_missing"):
+                            result["_user_visible_outcome"] = (
+                                f"CAPABILITY MISSING (DO NOT FAKE OR RETRY WITH write_text): "
+                                f"{result.get('error') or 'no tool supports this format.'}"
+                            )
+                        else:
+                            result["_user_visible_outcome"] = f"FAILURE: {result.get('error') or result.get('message') or 'the tool did not complete the action.'}"
+                        if call.name in _MUTATING_RECEIPT_TOOLS:
+                            _push_ground_truth_hud(
+                                f"✕ فشل {call.name}",
+                                str(result.get("error") or result.get("message") or "فشل التنفيذ.")[:240],
+                                auto_close_seconds=12,
+                            )
 
                     print(f"[tool] {call.name}: {result}")
                     if ACTIVE_LIVE_TASK_ID:
@@ -858,7 +925,7 @@ def _pending_voice_confirmation_task_id(transcript: str) -> str | None:
 
 
 async def receive_responses(session: object, audio: AudioManager, state: LiveSessionState, sound_fx: SoundFX, mcp_bridge: MCPBridge | None = None, model: str = "") -> None:
-    global ACTIVE_LIVE_TASK_ID, ACTIVE_LIVE_TASK_REQUEST, ACTIVE_CONVERSATION_ID, ACTIVE_LIVE_TASK_AWAITING_APPROVAL, ACTIVE_LIVE_TASK_FINAL_STATE, ACTIVE_LIVE_RESPONSE_TEXT, _ACTIVE_TOOL_CALL_COUNT
+    global ACTIVE_LIVE_TASK_ID, ACTIVE_LIVE_TASK_REQUEST, ACTIVE_CONVERSATION_ID, ACTIVE_LIVE_TASK_AWAITING_APPROVAL, ACTIVE_LIVE_TASK_FINAL_STATE, ACTIVE_LIVE_RESPONSE_TEXT, _ACTIVE_TOOL_CALL_COUNT, ACTIVE_TURN_MUTATIONS_OK
     background_tool_tasks: set[asyncio.Task[None]] = set()
     try:
         while True:
@@ -917,6 +984,7 @@ async def receive_responses(session: object, audio: AudioManager, state: LiveSes
                         ACTIVE_LIVE_TASK_AWAITING_APPROVAL = True
                         ACTIVE_LIVE_TASK_FINAL_STATE = None
                         ACTIVE_LIVE_RESPONSE_TEXT = ""
+                        ACTIVE_TURN_MUTATIONS_OK = []
                         LIVE_LEDGER.event(confirmation_target, "Voice approval received; JARVIS is confirming the pending action.", metadata={"source": "voice_confirmation"})
                     else:
                         if ACTIVE_LIVE_TASK_ID and not ACTIVE_LIVE_TASK_AWAITING_APPROVAL:
@@ -926,6 +994,7 @@ async def receive_responses(session: object, audio: AudioManager, state: LiveSes
                         ACTIVE_LIVE_TASK_AWAITING_APPROVAL = False
                         ACTIVE_LIVE_TASK_FINAL_STATE = None
                         ACTIVE_LIVE_RESPONSE_TEXT = ""
+                        ACTIVE_TURN_MUTATIONS_OK = []
                         LIVE_LEDGER.update(ACTIVE_LIVE_TASK_ID, "running", "Voice request received; Gemini cloud task started.")
                     utterance_ended_at = time.monotonic()
                 interim_transcript = getattr(content, "interim_input_transcription", None)
@@ -970,6 +1039,26 @@ async def receive_responses(session: object, audio: AudioManager, state: LiveSes
                     if not ACTIVE_LIVE_TASK_AWAITING_APPROVAL:
                         clear_screen_approval_scope()
                     conversation_status = "completed"
+                    if (
+                        not ACTIVE_TURN_MUTATIONS_OK
+                        and not ACTIVE_LIVE_TASK_AWAITING_APPROVAL
+                        and ACTIVE_LIVE_RESPONSE_TEXT
+                        and _ZERO_TOOL_FALSE_CLAIM_RE.search(ACTIVE_LIVE_RESPONSE_TEXT)
+                    ):
+                        ACTIVE_LIVE_TASK_FINAL_STATE = "failed"
+                        sound_fx.play("error")
+                        _push_ground_truth_hud(
+                            "⚠ تنبيه تحقق — لم يُنفَّذ أي ملف",
+                            "ادّعى الرد الصوتي تنفيذ/إنشاء ملف دون نجاح أي أداة فعلية في هذه الجولة.",
+                            auto_close_seconds=15,
+                        )
+                        log_background_event(
+                            "anti_hallucination",
+                            "zero_tool_false_claim_caught",
+                            ok=False,
+                            detail=ACTIVE_LIVE_RESPONSE_TEXT[:220],
+                            work_dir=_WORK_DIR,
+                        )
                     if ACTIVE_LIVE_TASK_ID:
                         LIVE_LEDGER.set_assistant_response(ACTIVE_LIVE_TASK_ID, ACTIVE_LIVE_RESPONSE_TEXT)
                         if ACTIVE_LIVE_TASK_AWAITING_APPROVAL:
@@ -984,6 +1073,7 @@ async def receive_responses(session: object, audio: AudioManager, state: LiveSes
                         ACTIVE_LIVE_TASK_ID = None
                         ACTIVE_LIVE_TASK_REQUEST = ""
                         ACTIVE_LIVE_TASK_FINAL_STATE = None
+                    ACTIVE_TURN_MUTATIONS_OK = []
                     if ACTIVE_CONVERSATION_ID is not None:
                         finish_conversation_turn(ACTIVE_CONVERSATION_ID, ACTIVE_LIVE_RESPONSE_TEXT, conversation_status)
                         ACTIVE_CONVERSATION_ID = None

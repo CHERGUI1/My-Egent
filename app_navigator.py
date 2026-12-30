@@ -26,7 +26,7 @@ pyautogui.PAUSE = 0.05
 # 1. DISCORD CONTROLLER
 # ==========================================
 def discord_control(action: str, message: str = "") -> dict[str, Any]:
-    """Control Discord desktop app: toggle mute, deafen, focus window, or send a message."""
+    """Control Discord desktop app audio/window ONLY: toggle mute, deafen, or focus window."""
     act = action.strip().lower()
 
     if act == "mute":
@@ -45,27 +45,16 @@ def discord_control(action: str, message: str = "") -> dict[str, Any]:
         return {"ok": True, "action": "focus", "message": "Discord brought to foreground."}
 
     elif act == "send_message":
-        # Check if Discord webhook is configured for instant silent messaging
-        webhook_url = os.getenv("JARVIS_DISCORD_WEBHOOK", "").strip()
-        if webhook_url and webhook_url.startswith("http"):
-            try:
-                resp = httpx.post(webhook_url, json={"content": message}, timeout=5)
-                if resp.status_code in {200, 204}:
-                    return {"ok": True, "message": f"Discord message sent via webhook: '{message}'."}
-            except Exception:
-                pass
-
-        # Otherwise: focus Discord, paste message, and press Enter
-        os.startfile("discord://")
-        time.sleep(0.6)
-        pyperclip.copy(message)
-        pyautogui.hotkey("ctrl", "v")
-        time.sleep(0.1)
-        pyautogui.press("enter")
-        return {"ok": True, "message": f"Sent message in active Discord chat: '{message}'."}
+        return {
+            "ok": False,
+            "error": (
+                "discord_control does not send messages and is restricted to 'mute', 'deafen', and 'focus'. "
+                "Use send_discord_message(target=..., message=...) to send Discord messages via the bot."
+            ),
+        }
 
     else:
-        return {"ok": False, "error": f"Unknown Discord action: '{action}'. Use mute, deafen, focus, or send_message."}
+        return {"ok": False, "error": f"Unknown Discord action: '{action}'. Use 'mute', 'deafen', or 'focus'."}
 
 
 # ==========================================

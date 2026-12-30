@@ -395,6 +395,12 @@ def push_card(
 
     clean_title = " ".join(str(title or "").split())[:100]
     clean_content = str(content or "").strip()[:3_000]
+    if ctype in {"note", "summary", "flashcard", "quiz", "checklist"}:
+        from modules.desktop.math_format import latex_to_unicode
+
+        clean_title = latex_to_unicode(clean_title)[:100]
+        if clean_content:
+            clean_content = latex_to_unicode(clean_content)[:3_000]
     if not clean_title:
         clean_title = {
             "pomodoro": "جلسة بومودورو",
@@ -439,6 +445,13 @@ def push_card(
         norm_q = _normalize_quiz_questions(questions, fallback_content=clean_content)
         if not norm_q:
             return {"ok": False, "error": "Quiz/MCQ card requires a 'questions' list with question, options (2+), and correct_index."}
+        from modules.desktop.math_format import latex_to_unicode
+
+        for q in norm_q:
+            q["question"] = latex_to_unicode(str(q.get("question") or ""))
+            q["options"] = [latex_to_unicode(str(o or "")) for o in (q.get("options") or [])]
+            if q.get("explanation"):
+                q["explanation"] = latex_to_unicode(str(q["explanation"]))
         card["questions"] = norm_q
         card["current_index"] = 0
         card["content"] = ""
@@ -446,6 +459,10 @@ def push_card(
         norm_items = _normalize_items(items, fallback_content=clean_content)
         if not norm_items:
             return {"ok": False, "error": "Checklist card requires at least one item."}
+        from modules.desktop.math_format import latex_to_unicode
+
+        for it in norm_items:
+            it["text"] = latex_to_unicode(str(it.get("text") or ""))
         card["items"] = norm_items
         card["content"] = ""
     elif ctype == "links":
@@ -455,7 +472,9 @@ def push_card(
         card["links"] = norm_links
         card["content"] = ""
     elif ctype == "flashcard":
-        clean_answer = str(answer or "").strip()[:2_000]
+        from modules.desktop.math_format import latex_to_unicode
+
+        clean_answer = latex_to_unicode(str(answer or "").strip())[:2_000]
         if not clean_content:
             return {"ok": False, "error": "Flashcard requires a question/front in 'content'."}
         card["question"] = clean_content
@@ -493,10 +512,15 @@ def push_card(
                 break
         cards = [c for c in existing_cards if c.get("id") != cid]
         cards.append(card)
-        # Never evict active Pomodoro / Timer / Stopwatch / active Download cards when trimming old cards!
-        while len(cards) > MAX_ACTIVE_CARDS:
-            drop_idx = next((i for i, c in enumerate(cards[:-1]) if not _is_pinned_card(c)), 0)
+        # Keep 1 ephemeral ground-truth status slot without evicting the user's 5 real active cards!
+        non_ephemeral_count = sum(1 for c in cards if c.get("id") != "jarvis_ground_truth")
+        while non_ephemeral_count > MAX_ACTIVE_CARDS:
+            drop_idx = next(
+                (i for i, c in enumerate(cards[:-1]) if c.get("id") != "jarvis_ground_truth" and not _is_pinned_card(c)),
+                next((i for i, c in enumerate(cards[:-1]) if c.get("id") != "jarvis_ground_truth"), 0),
+            )
             cards.pop(drop_idx)
+            non_ephemeral_count = sum(1 for c in cards if c.get("id") != "jarvis_ground_truth")
         _save_raw(cards, work_dir)
 
     cur_dl_status = str((card.get("download_meta") or {}).get("status") or "") if ctype == "download" else ""
@@ -841,8 +865,10 @@ def update_card(
                 changed = True
                 action_notes.append(f"تم إلغاء علامة «{items[idx]['text']}»")
             if add_items:
+                from modules.desktop.math_format import latex_to_unicode
+
                 for raw in add_items:
-                    txt = " ".join(str(raw or "").strip().lstrip("-*•[] ").split())[:220]
+                    txt = latex_to_unicode(" ".join(str(raw or "").strip().lstrip("-*•[] ").split()))[:220]
                     if txt:
                         items.append({"text": txt, "done": False})
                         changed = True
@@ -856,7 +882,12 @@ def update_card(
             target["items"] = items[:20]
         elif append_content.strip():
             prev = str(target.get("content") or "").strip()
-            target["content"] = (f"{prev}\n{append_content.strip()}" if prev else append_content.strip())[:3_000]
+            extra = append_content.strip()
+            if str(target.get("type") or "") in {"note", "summary", "flashcard"}:
+                from modules.desktop.math_format import latex_to_unicode
+
+                extra = latex_to_unicode(extra)
+            target["content"] = (f"{prev}\n{extra}" if prev else extra)[:3_000]
             changed = True
 
         if not changed:

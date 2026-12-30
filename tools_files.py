@@ -89,6 +89,8 @@ def _ungranted_target(value: str | None) -> Path:
             candidate = base / Path(*parts[1:])
         elif parts and parts[0].casefold() == "workspace":
             candidate = folder_policy._base() / "workspace" / Path(*parts[1:])
+        elif parts and parts[0].casefold() == "outputs":
+            candidate = folder_policy._base() / "outputs" / Path(*parts[1:])
         else:
             candidate = get_desktop_path() / candidate
     else:
@@ -183,7 +185,53 @@ def execute_folder_access_request(request: dict[str, Any]) -> dict[str, Any]:
             return open_file(str(arguments.get("path", request["path"])))
         if tool == "prepare_attachment":
             return prepare_attachment(str(arguments.get("path", request["path"])))
+        if tool == "create_pdf_document":
+            return create_pdf_document(
+                str(arguments.get("output_path") or arguments.get("path") or request["path"]),
+                title=str(arguments.get("title", "")),
+                content=str(arguments.get("content", "")),
+            )
     return {"ok": False, "error": "Unsupported pending file access operation."}
+
+
+_BINARY_OR_CONTAINER_EXTS: frozenset[str] = frozenset({
+    ".pdf", ".docx", ".xlsx", ".pptx",
+    ".zip", ".rar", ".7z",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico",
+    ".mp3", ".wav", ".mp4", ".mkv", ".avi",
+    ".exe", ".dll", ".msi", ".db", ".sqlite", ".bin",
+})
+
+_GENERATOR_TOOL_BY_EXT: dict[str, str] = {
+    ".pdf": "create_pdf_document",
+}
+
+
+def _guard_text_write_extension(path_val: str | Path) -> dict[str, Any] | None:
+    """Block plain-text write/append/prepend into binary/container file formats (prevents corrupt files)."""
+    ext = Path(str(path_val or "").strip().strip('"')).suffix.lower()
+    if ext not in _BINARY_OR_CONTAINER_EXTS:
+        return None
+    suggested = _GENERATOR_TOOL_BY_EXT.get(ext, "")
+    if suggested:
+        return {
+            "ok": False,
+            "invalid_format_write": True,
+            "suggested_tool": suggested,
+            "error": (
+                f"لا يمكن كتابة نص خام داخل ملف بامتداد '{ext}' لأن ذلك ينتج ملفاً تالفاً غير قابل للفتح. "
+                f"استخدم الأداة المخصّصة `{suggested}` بدلاً من ذلك."
+            ),
+        }
+    return {
+        "ok": False,
+        "invalid_format_write": True,
+        "capability_missing": True,
+        "error": (
+            f"لا يمكن كتابة نص خام داخل ملف ثنائي بامتداد '{ext}'، ولا توجد حالياً أداة مخصّصة لتوليد ملفات '{ext}'. "
+            "أخبر المستخدم بذلك بوضوح واقترح صيغة نصية/Markdown أو PDF بدلاً من إنشاء ملف تالف."
+        ),
+    }
 
 
 _BATCH_PERMISSION = {"read": "read", "write": "read_write", "full": "full"}
@@ -263,6 +311,9 @@ def _prepare_file_batch(operations: Any, *, check_authorization: bool = True) ->
             created_directories[str(path)] = index
             add_scope(path, "write")
         elif operation in {"write_text", "prepend_text", "append_text"}:
+            ext_err = _guard_text_write_extension(path)
+            if ext_err is not None:
+                return ext_err
             content = raw.get("content", "")
             if not isinstance(content, str) or len(content) > 1_000_000:
                 return {"ok": False, "error": f"Invalid or oversized text content for {path}."}
@@ -420,7 +471,11 @@ def manage_file_batch(operations: list[dict[str, Any]]) -> dict[str, Any]:
     """Preflight and execute a reviewed batch of file operations."""
     prepared = _prepare_file_batch(operations)
     if not prepared.get("ok"):
-        return {"ok": False, "error": prepared["error"], "batch_rejected": True}
+        out: dict[str, Any] = {"ok": False, "error": prepared["error"], "batch_rejected": True}
+        for key in ("invalid_format_write", "capability_missing", "suggested_tool"):
+            if key in prepared:
+                out[key] = prepared[key]
+        return out
     manifest = prepared["operations"]
     missing = prepared["missing"]
     if missing:
@@ -450,13 +505,20 @@ def _resolve_approved_path(value: str | None, *, must_be_file: bool = False, per
     if not candidate.is_absolute() and candidate.parts and candidate.parts[0].casefold() in known:
         folder = folder_policy._known_folder_path(candidate.parts[0].casefold()) or (get_desktop_path() if candidate.parts[0].casefold() == "desktop" else Path.home() / candidate.parts[0].title())
         candidate = folder / Path(*candidate.parts[1:])
+    elif not candidate.is_absolute() and candidate.parts and candidate.parts[0].casefold() == "outputs":
+        candidate = folder_policy._base() / "outputs" / Path(*candidate.parts[1:])
     elif candidate.is_absolute():
         candidate = _redirect_shadowed_desktop(candidate)
     candidates = [candidate] if candidate.is_absolute() else [root / candidate for root in _approved_roots()]
     if not candidate.is_absolute() and not candidates:
         candidates = [DEFAULT_FILE_ROOT / candidate]
+    outputs_root = (folder_policy._base() / "outputs").resolve()
     for item in candidates:
         resolved = item.resolve()
+        if resolved.is_relative_to(outputs_root) and not resolved.is_relative_to(WORK_DIR):
+            if not any(part.lower() in EXCLUDED_DIRECTORIES for part in resolved.relative_to(outputs_root).parts) and resolved.name.lower() not in EXCLUDED_FILENAMES:
+                if not must_be_file or resolved.is_file():
+                    return resolved
         study_override = str(os.environ.get("JARVIS_STUDY_INBOX_DIR", "")).strip()
         study_root = (
             Path(study_override).expanduser().resolve()
@@ -1240,6 +1302,40 @@ def prepare_attachment(path: str) -> dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
 
+def create_pdf_document(
+    output_path: str,
+    title: str = "",
+    content: str = "",
+) -> dict[str, Any]:
+    """Create a real, verified A4 PDF document from Markdown/text/LaTeX math inside an authorized folder."""
+    raw_out = str(output_path or "").strip().strip('"')
+    clean_content = str(content or "").strip()
+    if not clean_content:
+        return {"ok": False, "error": "محتوى ملف الـ PDF فارغ — يرجى تمرير النص أو المعادلات لإنشاء الملف."}
+    if len(clean_content) > 500_000:
+        return {"ok": False, "error": "المحتوى أكبر من الحد المسموح به لإنشاء PDF (500 KB)."}
+
+    if not raw_out:
+        slug = re.sub(r'[<>:"/\\|?*]+', "_", str(title or "document").strip())[:60].strip("._ ") or "document"
+        raw_out = f"Desktop/{slug}.pdf"
+    elif not raw_out.lower().endswith(".pdf"):
+        raw_out = raw_out + ".pdf"
+
+    target = _resolve_mutation_target(raw_out, default_to_desktop=True, permission="write")
+    if target is None:
+        return _ungranted_result(
+            _ungranted_target(raw_out),
+            "write",
+            "create_pdf_document",
+            {"output_path": raw_out, "title": title, "content": clean_content},
+            field="output_path",
+        )
+
+    from modules.desktop.local_ocr import create_pdf_from_content
+
+    return create_pdf_from_content(target, title=title, content=clean_content)
+
+
 def manage_file(
     operation: str,
     path: str,
@@ -1251,6 +1347,11 @@ def manage_file(
     op = str(operation or "").strip().lower()
     if op not in {"create_folder", "write_text", "prepend_text", "append_text", "copy", "move", "delete"}:
         return {"ok": False, "error": f"Unsupported file operation: {op}"}
+
+    if op in {"write_text", "prepend_text", "append_text"}:
+        ext_err = _guard_text_write_extension(path)
+        if ext_err is not None:
+            return ext_err
 
     if op in {"create_folder", "write_text", "prepend_text", "append_text"}:
         source = _resolve_mutation_target(path, permission="write")

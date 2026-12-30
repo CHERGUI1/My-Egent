@@ -465,16 +465,17 @@ def deep_reasoning(query: str) -> dict[str, Any]:
 
 
 def save_research_report(title: str, markdown: str) -> dict[str, Any]:
-    clean_title = re.sub(r"[^a-zA-Z0-9]+", "-", title.strip()).strip("-").lower()[:80]
-    if not clean_title or not markdown.strip():
+    raw_title = str(title or "").strip()
+    if not raw_title or not str(markdown or "").strip():
         return {"ok": False, "error": "A non-empty title and report are required."}
+    clean_title = re.sub(r"[^a-zA-Z0-9]+", "-", raw_title).strip("-").lower()[:80] or "report"
     if len(markdown) > 100_000:
         return {"ok": False, "error": "Report is too large; keep it under 100,000 characters."}
     timestamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    destination = RESEARCH_REPORTS_DIR / f"research-{clean_title}-{timestamp}.md"
+    destination = (RESEARCH_REPORTS_DIR / f"research-{clean_title}-{timestamp}.md").resolve()
     try:
         RESEARCH_REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-        destination.write_text(f"# {title.strip()}\n\n{markdown.strip()}\n", encoding="utf-8")
+        destination.write_text(f"# {raw_title}\n\n{markdown.strip()}\n", encoding="utf-8")
         return {"ok": True, "message": "Research report saved.", "path": str(destination)}
     except OSError as exc:
         return {"ok": False, "error": str(exc)}

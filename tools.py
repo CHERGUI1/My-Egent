@@ -1607,7 +1607,7 @@ TOOL_DECLARATIONS = [
 
                 "name": "discord_control",
 
-                "description": "Control Discord desktop client: toggle microphone mute, toggle deafen, focus window, or send messages to a chat/channel.",
+                "description": "Control the local Discord desktop client audio/window ONLY: toggle microphone mute ('mute'), toggle deafen ('deafen'), or bring the Discord window to foreground ('focus'). NEVER use discord_control to send messages — always use send_discord_message(target=..., message=...) via the Discord bot instead.",
 
                 "parameters": {
 
@@ -1615,9 +1615,7 @@ TOOL_DECLARATIONS = [
 
                     "properties": {
 
-                        "action": {"type": "STRING", "description": "Action: 'mute', 'deafen', 'focus', or 'send_message'."},
-
-                        "message": {"type": "STRING", "description": "Text message to send if action is 'send_message'."},
+                        "action": {"type": "STRING", "description": "Action: 'mute', 'deafen', or 'focus'."},
 
                     },
 
@@ -2815,16 +2813,29 @@ TOOL_DECLARATIONS = [
             },
             {
                 "name": "clean_document_to_pdf",
-                "description": "Turn any photographed document, exam photo, screenshot, or scanned PDF into a clean pure-white A4 PDF. Supports three modes: 'typeset' (DEFAULT — extracts and faithfully re-types the content onto a brand-new clean white selectable-text A4 document with crisp Arabic/French typography and math symbols, as if freshly typed on a keyboard!), 'crisp_white' (CamScanner-style visual cleanup keeping original diagrams/circuits/stamps on pure white background), and 'bw_scan' (high-contrast black-and-white scan).",
+                "description": "Turn any photographed document, exam photo, screenshot, scanned PDF, or Markdown/text note (.md/.txt) into a clean pure-white A4 PDF. Supports three modes: 'typeset' (DEFAULT — extracts and faithfully re-types the content onto a brand-new clean white selectable-text A4 document with crisp Arabic/French typography and math symbols, as if freshly typed on a keyboard!), 'crisp_white' (CamScanner-style visual cleanup keeping original diagrams/circuits/stamps on pure white background), and 'bw_scan' (high-contrast black-and-white scan).",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
-                        "path": {"type": "STRING", "description": "Local file path to an image (.png/.jpg/.jpeg/.webp) or scanned PDF (.pdf). Automatically resolves OneDrive Desktop/Documents/Downloads."},
+                        "path": {"type": "STRING", "description": "Local file path to an image (.png/.jpg/.jpeg/.webp), scanned PDF (.pdf), or Markdown/text file (.md/.txt). Automatically resolves OneDrive Desktop/Documents/Downloads."},
                         "output_path": {"type": "STRING", "description": "Optional destination .pdf path (defaults to <filename>_clean.pdf next to the source file)."},
                         "pages": {"type": "STRING", "description": "Optional PDF page range (e.g. '1-5'). Defaults to first 20 pages."},
                         "mode": {"type": "STRING", "description": "Mode: 'typeset' (default, brand-new freshly typed selectable-text A4 white PDF), 'crisp_white' (CamScanner photo cleanup keeping diagrams/stamps), or 'bw_scan'."}
                     },
                     "required": ["path"]
+                }
+            },
+            {
+                "name": "create_pdf_document",
+                "description": "Create a real, valid, cleanly typeset A4 PDF file directly from Markdown, plain text, tables, and LaTeX math formulas ($...$ / $$...$$, fractions, partial derivatives, Arabic RTL + French/English LTR). ALWAYS use this tool whenever the user asks to create or save a PDF document from scratch — NEVER use manage_file(write_text) on a .pdf path!",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "output_path": {"type": "STRING", "description": "Target .pdf path (e.g. 'Desktop/Regle_Chaine.pdf'). Defaults to Desktop if relative."},
+                        "title": {"type": "STRING", "description": "Document heading/title shown at the top of the PDF."},
+                        "content": {"type": "STRING", "description": "Markdown text with optional LaTeX math ($...$ or $$...$$), bullet lists, numbered steps, and tables."}
+                    },
+                    "required": ["output_path", "content"]
                 }
             },
             {
@@ -3120,7 +3131,7 @@ _VOICE_TOOL_NAMES = {
     "take_screenshot", "analyze_screen",
     # Direct files, notes & PDF study
     "manage_file", "manage_file_batch", "read_text_file",
-    "list_files", "search_files", "read_pdf_document", "local_ocr", "clean_document_to_pdf", "open_file",
+    "list_files", "search_files", "read_pdf_document", "local_ocr", "clean_document_to_pdf", "create_pdf_document", "open_file",
     # Direct quick web & daily info
     "search_web", "open_url", "browser_control", "browser_profiles_tool", "idm_download", "get_current_time", "get_weather",
     # Direct WhatsApp & Discord daily actions
@@ -3370,7 +3381,7 @@ _READ_ONLY_BLOCKED_TOOLS = {
     "connect_phone", "pair_phone", "setup_phone_usb_wireless", "phone_tap", "phone_type", "discord_control", "send_discord_message", "speak_discord_voice_channel",
     "create_discord_channel", "edit_discord_channel", "create_discord_thread", "manage_discord_message", "create_discord_poll", "create_discord_category", "configure_discord_server", "create_discord_role", "assign_discord_role",
 
-    "universal_input", "activate_desktop_control", "activate_open_desktop_window", "run_allowed_command", "run_background_command", "manage_file", "manage_file_batch", "launch_application", "launch_discovered_app",
+    "universal_input", "activate_desktop_control", "activate_open_desktop_window", "run_allowed_command", "run_background_command", "manage_file", "manage_file_batch", "create_pdf_document", "clean_document_to_pdf", "launch_application", "launch_discovered_app",
 
     "launch_steam_game", "open_url", "browser_control", "media_control", "mute_system_volume", "adjust_system_volume",
     "speak_discord_voice_channel", "start_discord_live_voice", "stop_discord_live_voice",
@@ -5187,6 +5198,11 @@ def _execute_tool_impl(name: str, arguments: dict[str, Any], _confirmed: bool = 
             output_path=str(arguments.get("output_path") or ""),
             pages=str(arguments.get("pages") or ""),
             mode=str(arguments.get("mode") or "typeset"),
+        ),
+        "create_pdf_document": lambda: __import__("tools_files", fromlist=["create_pdf_document"]).create_pdf_document(
+            str(arguments.get("output_path") or arguments.get("path") or ""),
+            title=str(arguments.get("title") or ""),
+            content=str(arguments.get("content") or ""),
         ),
         "check_recent_emails": lambda: __import__("modules.core.email_watcher", fromlist=["fetch_recent_emails"]).fetch_recent_emails(
             limit=int(arguments.get("limit") or 10),

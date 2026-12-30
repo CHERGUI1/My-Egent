@@ -99,6 +99,7 @@ _TOOL_BILINGUAL_TAGS: dict[str, str] = {
     "read_pdf_document": "ملف بي دي اف محاضرة درس امتحان تمرين pdf lecture course exam",
     "local_ocr": "اقرا صورة استخرج نص وثيقة شهادة بطاقة سكان pdf ocr extract text scan image document certificate",
     "clean_document_to_pdf": "تنظيف تبييض صفحة بيضاء تحويل صورة بي دي اف clean whiten white pdf scan photo document",
+    "create_pdf_document": "إنشاء انشاء ملف بي دي اف كتابة قاعدة ملخص معادلات رياضيات create generate make pdf document math latex summary",
     "send_telegram_file": "ارسل ملف ابعث صيفط تيليجرام send file telegram attachment",
     "send_telegram_message": "ارسل رسالة تيليجرام telegram message",
     "check_recent_emails": "ايميل بريد رسائل البريد جيميل email inbox gmail outlook",
@@ -390,7 +391,7 @@ def route_tools(
         "pdf", "course", "cours", "lecture", "ocr", "scan", "whiten", "clean pdf", "certificate", "document",
         "محاضرة", "محاضرات", "تنظيف", "تبييض", "صفحة بيضاء", "وثيقة", "شهادة", "بطاقة", "سكان", "استخرج النص", "اقرأ الصورة", "اقرا الصورة",
     )):
-        groups.append({"read_pdf_document", "local_ocr", "clean_document_to_pdf", "list_files", "search_files"})
+        groups.append({"read_pdf_document", "local_ocr", "clean_document_to_pdf", "create_pdf_document", "list_files", "search_files"})
         domains.append("pdf")
 
     if any(word in value for word in ("code", "project", "website", "unishaire", "كود", "مشروع", "برمج", "موقع", "خطأ", "اصلح", "أصلح")):

@@ -670,6 +670,117 @@ def _transcribe_page_to_html_gemini(page_rgb_pil: Any, *, work_dir: Path | None 
     return ""
 
 
+def _build_a4_html(body_html: str) -> str:
+    return f"""<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+@page {{ size: A4; margin: 12mm 15mm 12mm 15mm; }}
+* {{ box-sizing: border-box; }}
+body {{
+  margin: 0;
+  background: #ffffff;
+  color: #111827;
+  font-family: "Segoe UI", "Calibri", "Arial", sans-serif;
+  font-size: 10pt;
+  line-height: 1.5;
+}}
+.doc-page {{ page-break-after: always; }}
+.doc-page:last-child {{ page-break-after: auto; }}
+.doc-header {{
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 14px;
+  border-bottom: 1.5px solid #1f2937;
+  padding-bottom: 6px;
+  margin-bottom: 10px;
+  font-size: 9pt;
+}}
+.hdr-left {{ text-align: left; }}
+.hdr-right {{ text-align: right; direction: rtl; }}
+h1 {{
+  font-size: 15pt;
+  font-weight: 700;
+  margin: 0 0 10px 0;
+  padding-bottom: 6px;
+  border-bottom: 1.5px solid #1f2937;
+  color: #0f172a;
+}}
+h2 {{
+  font-size: 12pt;
+  font-weight: 700;
+  margin: 14px 0 6px 0;
+  color: #111827;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}}
+h3 {{ font-size: 11pt; font-weight: 700; margin: 10px 0 4px 0; color: #1e293b; }}
+p {{ margin: 0 0 8px 0; }}
+ul, ol {{ margin: 4px 0 9px 0; padding-inline-start: 22px; }}
+li {{ margin: 3px 0; }}
+table {{ width: auto; min-width: 60%; margin: 10px auto; border-collapse: collapse; font-size: 10pt; }}
+th, td {{ border: 1px solid #334155; padding: 5px 10px; text-align: center; }}
+th {{ background: #f1f5f9; font-weight: 700; }}
+td:first-child, th:first-child {{ text-align: start; }}
+hr {{ border: none; border-top: 1px solid #cbd5e1; margin: 10px 0; }}
+code {{
+  font-family: "Consolas", "Courier New", monospace;
+  background: #f1f5f9;
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-size: 0.92em;
+}}
+pre {{
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 10px 12px;
+  overflow-x: auto;
+  font-size: 9pt;
+}}
+pre code {{ background: transparent; padding: 0; }}
+.math-inline {{ font-family: "Cambria Math", "Segoe UI Symbol", "Segoe UI", serif; }}
+.math-block {{
+  font-family: "Cambria Math", "Segoe UI Symbol", "Segoe UI", serif;
+  font-size: 11.2pt;
+  text-align: center;
+  margin: 10px auto;
+  padding: 8px 14px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+}}
+.frac {{
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  vertical-align: middle;
+  margin: 0 3px;
+  font-size: 0.92em;
+  line-height: 1.15;
+}}
+.frac .num {{ border-bottom: 1px solid #111827; padding: 0 4px 1px 4px; }}
+.frac .den {{ padding: 1px 4px 0 4px; }}
+.fig-note {{
+  border: 1px dashed #64748b;
+  background: #f8fafc;
+  border-radius: 6px;
+  padding: 9px 12px;
+  margin: 10px 0;
+  font-style: italic;
+  color: #334155;
+  font-size: 9.5pt;
+}}
+</style>
+</head>
+<body>
+{body_html}
+</body>
+</html>"""
+
+
 def _render_html_to_pdf_browser(html_doc: str, out_pdf: Path) -> tuple[bool, str]:
     browser = _find_headless_browser()
     if browser is None:
@@ -678,6 +789,7 @@ def _render_html_to_pdf_browser(html_doc: str, out_pdf: Path) -> tuple[bool, str
     try:
         prof_dir = tmp_dir / "prof"
         html_file = tmp_dir / "document.html"
+        tmp_pdf = tmp_dir / "output.pdf"
         html_file.write_text(html_doc, encoding="utf-8")
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         cmd = [
@@ -689,7 +801,7 @@ def _render_html_to_pdf_browser(html_doc: str, out_pdf: Path) -> tuple[bool, str
             "--no-default-browser-check",
             f"--user-data-dir={prof_dir}",
             "--no-pdf-header-footer",
-            f"--print-to-pdf={out_pdf}",
+            f"--print-to-pdf={tmp_pdf}",
             html_file.as_uri(),
         ]
         res = subprocess.run(
@@ -700,12 +812,61 @@ def _render_html_to_pdf_browser(html_doc: str, out_pdf: Path) -> tuple[bool, str
             creationflags=creationflags,
             timeout=35,
         )
-        if res.returncode == 0 and out_pdf.is_file() and out_pdf.stat().st_size > 1000:
-            return True, ""
+        if res.returncode == 0 and _is_actual_pdf_file(tmp_pdf) and tmp_pdf.stat().st_size > 500:
+            out_pdf.parent.mkdir(parents=True, exist_ok=True)
+            staging = out_pdf.with_name(f".{out_pdf.stem}.{os.getpid()}.tmp")
+            try:
+                shutil.copy2(tmp_pdf, staging)
+                os.replace(staging, out_pdf)
+            finally:
+                if staging.exists():
+                    staging.unlink(missing_ok=True)
+            if _is_actual_pdf_file(out_pdf):
+                return True, ""
+            return False, "تعذر التحقق من توقيع ملف الـ PDF بعد الحفظ."
         err = (res.stderr or b"").decode("utf-8", errors="replace").strip()[:220]
         return False, err or f"exit {res.returncode}"
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def create_pdf_from_content(
+    out_pdf: Path,
+    *,
+    title: str = "",
+    content: str = "",
+    work_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Render Markdown/text/LaTeX content into a verified A4 PDF at an already-authorized Path."""
+    from modules.desktop.math_format import markdown_to_html
+
+    t0 = time.monotonic()
+    body_html = markdown_to_html(title, content)
+    if not body_html.strip():
+        return {"ok": False, "error": "محتوى ملف الـ PDF فارغ."}
+    full_html = _build_a4_html(f'<section class="doc-page">{body_html}</section>')
+    ok_pdf, pdf_err = _render_html_to_pdf_browser(full_html, out_pdf)
+    if not ok_pdf:
+        log_background_event("local_ocr", "create_pdf_failed", ok=False, detail=pdf_err[:200], work_dir=work_dir)
+        return {"ok": False, "error": f"تعذر إنشاء ملف الـ PDF: {pdf_err}"}
+
+    size_kb = round(out_pdf.stat().st_size / 1024, 1)
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    log_background_event(
+        "local_ocr",
+        "create_pdf_ok",
+        ok=True,
+        detail=f"{out_pdf.name} ({size_kb}KB, {elapsed_ms}ms)",
+        work_dir=work_dir,
+    )
+    return {
+        "ok": True,
+        "path": str(out_pdf),
+        "output_path": str(out_pdf),
+        "size_kb": size_kb,
+        "verified_pdf": True,
+        "message": f"تم إنشاء ملف PDF صالح ومنسّق ({size_kb} KB) في {out_pdf}.",
+    }
 
 
 def _typeset_document_to_pdf(
@@ -779,87 +940,7 @@ def _typeset_document_to_pdf(
         if not html_sections:
             return {"ok": False, "error": "لم يتم استخراج أي نص لإعادة تنسيقه في الصفحة البيضاء."}
 
-        full_html = f"""<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<style>
-@page {{ size: A4; margin: 12mm 15mm 12mm 15mm; }}
-* {{ box-sizing: border-box; }}
-body {{
-  margin: 0;
-  background: #ffffff;
-  color: #111827;
-  font-family: "Segoe UI", "Calibri", "Arial", sans-serif;
-  font-size: 9.8pt;
-  line-height: 1.46;
-}}
-.doc-page {{ page-break-after: always; }}
-.doc-page:last-child {{ page-break-after: auto; }}
-.doc-header {{
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 14px;
-  border-bottom: 1.5px solid #1f2937;
-  padding-bottom: 6px;
-  margin-bottom: 10px;
-  font-size: 9pt;
-}}
-.hdr-left {{ text-align: left; }}
-.hdr-right {{ text-align: right; direction: rtl; }}
-h1 {{
-  font-size: 14pt;
-  font-weight: 700;
-  margin: 0 0 10px 0;
-  padding-bottom: 6px;
-  border-bottom: 1.5px solid #1f2937;
-  color: #0f172a;
-}}
-h2 {{
-  font-size: 12pt;
-  font-weight: 700;
-  margin: 14px 0 6px 0;
-  color: #111827;
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}}
-h3 {{ font-size: 11pt; font-weight: 700; margin: 10px 0 4px 0; }}
-p {{ margin: 0 0 7px 0; }}
-ul, ol {{ margin: 4px 0 9px 0; padding-inline-start: 22px; }}
-li {{ margin: 3px 0; }}
-table {{ width: auto; min-width: 60%; margin: 10px auto; border-collapse: collapse; font-size: 10pt; }}
-th, td {{ border: 1px solid #334155; padding: 5px 10px; text-align: center; }}
-th {{ background: #f1f5f9; font-weight: 700; }}
-td:first-child, th:first-child {{ text-align: start; }}
-hr {{ border: none; border-top: 1px solid #cbd5e1; margin: 10px 0; }}
-.frac {{
-  display: inline-flex;
-  flex-direction: column;
-  align-items: center;
-  vertical-align: middle;
-  margin: 0 3px;
-  font-size: 0.92em;
-  line-height: 1.15;
-}}
-.frac .num {{ border-bottom: 1px solid #111827; padding: 0 4px 1px 4px; }}
-.frac .den {{ padding: 1px 4px 0 4px; }}
-.fig-note {{
-  border: 1px dashed #64748b;
-  background: #f8fafc;
-  border-radius: 6px;
-  padding: 9px 12px;
-  margin: 10px 0;
-  font-style: italic;
-  color: #334155;
-  font-size: 9.5pt;
-}}
-</style>
-</head>
-<body>
-{"".join(html_sections)}
-</body>
-</html>"""
+        full_html = _build_a4_html("".join(html_sections))
 
         ok_pdf, pdf_err = _render_html_to_pdf_browser(full_html, out_pdf)
         if not ok_pdf:
@@ -903,7 +984,19 @@ def clean_document_to_pdf(
     use_gemini: bool = True,
     work_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Turn a photo/screenshot/scanned PDF into either a freshly typed A4 white PDF ('typeset') or a CamScanner-cleaned scan ('crisp_white'/'bw_scan')."""
+    """Turn a photo/screenshot/scanned PDF (or Markdown/text note) into a clean A4 white PDF."""
+    # Support .md / .txt inputs cleanly via the shared HTML->PDF renderer without loading cv2/PIL!
+    raw_in = str(file_path or "").strip().strip('"')
+    if Path(raw_in).suffix.lower() in {".md", ".markdown", ".txt"}:
+        import tools_files as _tf
+
+        src_txt = _tf._resolve_approved_path(raw_in, must_be_file=True, permission="read")
+        if src_txt is None:
+            return _tf._ungranted_result(_tf._ungranted_target(raw_in), "read", "read_text_file", {"path": raw_in})
+        text_body = src_txt.read_text(encoding="utf-8", errors="replace")
+        out_spec = str(output_path or "").strip() or str(src_txt.with_suffix(".pdf"))
+        return _tf.create_pdf_document(out_spec, title=src_txt.stem.replace("_", " "), content=text_body)
+
     import cv2
     import numpy as np
     from PIL import Image

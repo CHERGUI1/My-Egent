@@ -75,7 +75,6 @@ SAFE_READ_ONLY_TOOLS = {
     "read_text_file",
     "read_pdf_document",
     "local_ocr",
-    "clean_document_to_pdf",
     "get_companion_briefing",
     "diagnose_project",
     "inspect_project_structure",
@@ -620,7 +619,7 @@ TOOL_CATEGORIES: dict[str, set[str]] = {
     },
     "files": {
         "list_files", "search_files", "read_text_file", "open_file",
-        "manage_file", "manage_file_batch", "read_pdf_document", "local_ocr", "clean_document_to_pdf", "prepare_attachment", "save_research_report",
+        "manage_file", "manage_file_batch", "read_pdf_document", "local_ocr", "clean_document_to_pdf", "create_pdf_document", "prepare_attachment", "save_research_report",
         "send_telegram_file",
     },
     "web_browser": {
