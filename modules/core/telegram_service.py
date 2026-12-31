@@ -1205,7 +1205,7 @@ def send_lesson_card_to_telegram(
 ) -> dict[str, Any]:
     effective_token = token if token is not None else _default_learning_bot_token()
     text, markup = _format_lesson_payload(lesson, work_dir=work_dir)
-    return send_telegram_message(
+    sent = send_telegram_message(
         text,
         chat_id,
         token=effective_token,
@@ -1215,6 +1215,14 @@ def send_lesson_card_to_telegram(
         reply_markup=markup,
         parse_html=True,
     )
+    if sent.get("ok") and sent.get("message_id") and lesson.get("card_id"):
+        try:
+            from modules.core import learning_engine as le
+
+            le.register_lesson_message(str(chat_id or ""), int(sent["message_id"]), int(lesson["card_id"]), work_dir=work_dir)
+        except Exception:
+            pass
+    return sent
 
 
 def send_quiz_to_telegram(
@@ -1632,6 +1640,8 @@ def process_update(
                 return {"ok": False, "action": "learning_lesson_failed", "sent": sent}
             l_text, l_markup = _format_lesson_payload(lesson, work_dir=work_dir)
             sent = sender(l_text, chat_id, reply_markup=l_markup, parse_html=True)
+            if sent.get("ok") and sent.get("message_id"):
+                le.register_lesson_message(chat_id, int(sent["message_id"]), int(lesson["card_id"]), work_dir=work_dir)
             return {"ok": bool(sent.get("ok")), "action": "learning_lesson_sent", "card_id": lesson["card_id"], "sent": sent}
         if cmd == "/review" and learning_enabled:
             from modules.core import learning_engine as le
@@ -1685,16 +1695,36 @@ def process_update(
                 _clear_inline_keyboard(token, chat_id, int(ev["message_id"]), client=client)
             reply = ev.get("reply") if ev.get("ok") else f"❌ {ev.get('error', 'تعذّر التقييم')}"
             sent = sender(heard_prefix + str(reply), chat_id, parse_html=True)
+            if sent.get("ok") and sent.get("message_id") and ev.get("card_id"):
+                le.register_lesson_message(chat_id, int(sent["message_id"]), int(ev["card_id"]), work_dir=work_dir)
             return {"ok": bool(ev.get("ok")), "action": "learning_evaluated", "verdict": ev.get("verdict"), "finished": True, "sent": sent}
 
     if role == "learning":
-        sent = sender(
-            heard_prefix
-            + "📚 هذه محادثة المقالات اليومية وإنعاش الذاكرة (لأوامر الحاسوب استخدم محادثة جارفيس الرئيسية).\n"
-            + "جرّب: /learn [الموضوع] — /discover — /review — /topics — أو اضغط Reply على أي سؤال سابق للإجابة عليه.",
+        from modules.core import learning_engine as le
+
+        if le.is_pc_command_for_main_bot(text):
+            sent = sender(
+                heard_prefix
+                + "📚 هذه محادثة المقالات اليومية وإنعاش الذاكرة (لأوامر الحاسوب استخدم محادثة جارفيس الرئيسية).\n"
+                + "جرّب: /learn [الموضوع] — /discover — /review — /topics — أو اسألني أي سؤال للتعمّق في آخر مقال!",
+                chat_id,
+            )
+            return {"ok": bool(sent.get("ok")), "action": "learning_idle_hint", "sent": sent}
+
+        _api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=8.0, client=client)
+        reply_to_id = (message.get("reply_to_message") or {}).get("message_id")
+        fu = le.answer_followup_question(
             chat_id,
+            text,
+            reply_to_message_id=int(reply_to_id) if reply_to_id else None,
+            generate=learn_generate_fn,
+            work_dir=work_dir,
         )
-        return {"ok": bool(sent.get("ok")), "action": "learning_idle_hint", "sent": sent}
+        reply_body = fu.get("reply") if fu.get("ok") else f"❌ {fu.get('error', 'تعذّر التعمّق في السؤال حالياً.')}"
+        sent = sender(heard_prefix + str(reply_body), chat_id, parse_html=True)
+        if sent.get("ok") and sent.get("message_id") and fu.get("card_id"):
+            le.register_lesson_message(chat_id, int(sent["message_id"]), int(fu["card_id"]), work_dir=work_dir)
+        return {"ok": bool(fu.get("ok")), "action": "learning_followup_answered", "card_id": fu.get("card_id", 0), "sent": sent}
 
     _api_call(token, "sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=8.0, client=client)
 

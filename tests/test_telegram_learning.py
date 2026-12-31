@@ -264,7 +264,7 @@ def test_dedicated_learning_bot_and_assistant_bot_stay_strictly_isolated(monkeyp
     )
     assert r_learn_ans["ok"] is True and r_learn_ans["action"] == "learning_evaluated" and r_learn_ans["finished"] is True
 
-    # 3. Idle chat in learning bot NEVER runs PC commands
+    # 3. Idle PC command in learning bot NEVER runs PC commands
     r_learn_idle = tg.process_update(
         {"update_id": 63, "message": {"chat": {"id": 8660453656}, "text": "أغلق النوتباد"}},
         token=learn_tok,
@@ -275,6 +275,143 @@ def test_dedicated_learning_bot_and_assistant_bot_stay_strictly_isolated(monkeyp
         work_dir=tmp_path,
     )
     assert r_learn_idle["ok"] is True and r_learn_idle["action"] == "learning_idle_hint"
+
+    # 4. Follow-up deep-dive question in learning bot extends the current topic cleanly (multi-turn!)
+    captured_prompts: list[str] = []
+
+    def _fake_tutor(prompt: str) -> str:
+        captured_prompts.append(prompt)
+        return "يحدث **BGP Hijacking** عندما يعلن `AS` خبيث عن مسار أقصر لشبكة لا يملكها مثل <test>."
+
+    r_followup = tg.process_update(
+        {"update_id": 64, "message": {"chat": {"id": 8660453656}, "text": "كيف يحدث BGP Hijacking بالتفصيل؟"}},
+        token=learn_tok,
+        allowed_chat_ids=allowed,
+        role="learning",
+        run_task_fn=lambda _t: (_ for _ in ()).throw(AssertionError("Follow-up tutor must not run PC tasks!")),
+        learn_generate_fn=_fake_tutor,
+        client=http,
+        work_dir=tmp_path,
+    )
+    assert r_followup["ok"] is True and r_followup["action"] == "learning_followup_answered"
+    assert captured_prompts and "UDP" in captured_prompts[0]
+    last_sent_text = [payload["text"] for method, payload in http.calls if method == "sendMessage"][-1]
+    assert "<b>BGP Hijacking</b>" in last_sent_text
+    assert "<code>AS</code>" in last_sent_text
+    assert "&lt;test&gt;" in last_sent_text
+
+    # Second turn remembers the previous Q&A in the rolling thread!
+    r_followup2 = tg.process_update(
+        {"update_id": 65, "message": {"chat": {"id": 8660453656}, "text": "وكيف نمنعه بـ RPKI؟"}},
+        token=learn_tok,
+        allowed_chat_ids=allowed,
+        role="learning",
+        run_task_fn=lambda _t: (_ for _ in ()).throw(AssertionError("Follow-up tutor must not run PC tasks!")),
+        learn_generate_fn=_fake_tutor,
+        client=http,
+        work_dir=tmp_path,
+    )
+    assert r_followup2["ok"] is True and r_followup2["action"] == "learning_followup_answered"
+    assert len(captured_prompts) == 2 and "BGP Hijacking" in captured_prompts[1]
+
+
+def test_multiday_unexpired_quizzes_and_isolated_per_card_reply_threads(monkeypatch, tmp_path):
+    """Returning after 3+ days with 3 old articles/quizzes: Reply binds permanently by message_id with zero expiry."""
+    monkeypatch.setattr(history, "DB_PATH", tmp_path / "conv.sqlite3")
+    learn_tok = "222222222:AAH_learn_bot_token_placeholder_567"
+    allowed = {"8660453656"}
+    http = _FakeClient()
+
+    now = 1_800_000_000.0
+    c1 = le.add_card("AI", "Quantization", "ضغط الأوزان من FP16 إلى INT4.", work_dir=tmp_path)
+    c2 = le.add_card("Networks", "BGP Protocol", "بروتوكول توجيه بين الأنظمة المستقلة AS.", work_dir=tmp_path)
+    c3 = le.add_card("Security", "TLS Handshake", "تشفير الاتصال عبر تبادل المفاتيح.", work_dir=tmp_path)
+
+    le.register_lesson_message("8660453656", 501, c1["card_id"], now=now - 5 * 86400, work_dir=tmp_path)
+    le.register_lesson_message("8660453656", 502, c2["card_id"], now=now - 3 * 86400, work_dir=tmp_path)
+    le.register_lesson_message("8660453656", 503, c3["card_id"], now=now - 1 * 86400, work_dir=tmp_path)
+
+    q1 = le.create_quiz_for_card(c1["card_id"], chat_id="8660453656", generate=lambda _p: json.dumps({"question": "ما فائدة INT4؟", "correct_answer": "تقليل VRAM."}), work_dir=tmp_path)
+    q2 = le.create_quiz_for_card(c2["card_id"], chat_id="8660453656", generate=lambda _p: json.dumps({"question": "ما دور AS في BGP؟", "correct_answer": "تحديد الشبكة المستقلة."}), work_dir=tmp_path)
+    q3 = le.create_quiz_for_card(c3["card_id"], chat_id="8660453656", generate=lambda _p: json.dumps({"question": "ما دور TLS؟", "correct_answer": "التشفير."}), work_dir=tmp_path)
+
+    # All 3 quizzes are 1 to 5 days old (past the old 24h expiry!)
+    le.register_quiz_message("8660453656", 601, q1, now=now - 5 * 86400, work_dir=tmp_path)
+    le.register_quiz_message("8660453656", 602, q2, now=now - 3 * 86400, work_dir=tmp_path)
+    le.register_quiz_message("8660453656", 603, q3, now=now - 1 * 86400, work_dir=tmp_path)
+
+    # 1. Reply to 5-day-old Question #1 (msg 601) -> grades Quantization cleanly!
+    r1 = tg.process_update(
+        {"update_id": 70, "message": {"chat": {"id": 8660453656}, "text": "يقلل حجم الرام 4 مرات", "reply_to_message": {"message_id": 601}}},
+        token=learn_tok,
+        allowed_chat_ids=allowed,
+        role="learning",
+        learn_generate_fn=lambda _p: json.dumps({"understood": True, "feedback": "ممتاز حول Quantization!"}),
+        client=http,
+        work_dir=tmp_path,
+    )
+    assert r1["ok"] is True and r1["action"] == "learning_evaluated"
+    q1_feedback_mid = r1["sent"]["message_id"]
+
+    # 2. Even while Q2 (602) and Q3 (603) are STILL unanswered, replying to Q1's feedback (or lesson 501)
+    #    MUST open Quantization deep-dive and NOT hijack Q2/Q3!
+    seen_prompts: list[str] = []
+
+    def _tutor(prompt: str) -> str:
+        seen_prompts.append(prompt)
+        return "تفصيل إضافي مفيد."
+
+    r_q1_deep = tg.process_update(
+        {"update_id": 71, "message": {"chat": {"id": 8660453656}, "text": "هل Q4_K_M أفضل من INT8؟", "reply_to_message": {"message_id": q1_feedback_mid}}},
+        token=learn_tok,
+        allowed_chat_ids=allowed,
+        role="learning",
+        learn_generate_fn=_tutor,
+        client=http,
+        work_dir=tmp_path,
+    )
+    assert r_q1_deep["ok"] is True and r_q1_deep["action"] == "learning_followup_answered"
+    assert r_q1_deep["card_id"] == c1["card_id"]
+    assert "Quantization" in seen_prompts[-1] and "يقلل حجم الرام" in seen_prompts[-1]
+    q1_tutor_mid = r_q1_deep["sent"]["message_id"]
+
+    # 3. Switch to Day 2's BGP lesson (msg 502) via Reply -> isolated BGP thread!
+    r_bgp = tg.process_update(
+        {"update_id": 72, "message": {"chat": {"id": 8660453656}, "text": "اشرح لي BGP Hijacking", "reply_to_message": {"message_id": 502}}},
+        token=learn_tok,
+        allowed_chat_ids=allowed,
+        role="learning",
+        learn_generate_fn=_tutor,
+        client=http,
+        work_dir=tmp_path,
+    )
+    assert r_bgp["ok"] is True and r_bgp["card_id"] == c2["card_id"]
+    assert "BGP Protocol" in seen_prompts[-1] and "Q4_K_M" not in seen_prompts[-1]
+
+    # 4. Jump BACK to Day 1's Quantization reply (q1_tutor_mid) -> Quantization history STILL 100% intact!
+    r_q1_again = tg.process_update(
+        {"update_id": 73, "message": {"chat": {"id": 8660453656}, "text": "وماذا عن GGUF؟", "reply_to_message": {"message_id": q1_tutor_mid}}},
+        token=learn_tok,
+        allowed_chat_ids=allowed,
+        role="learning",
+        learn_generate_fn=_tutor,
+        client=http,
+        work_dir=tmp_path,
+    )
+    assert r_q1_again["ok"] is True and r_q1_again["card_id"] == c1["card_id"]
+    assert "Q4_K_M" in seen_prompts[-1] and "BGP Hijacking" not in seen_prompts[-1]
+
+    # 5. Now reply to 3-day-old unanswered BGP quiz (msg 602) -> STILL grades BGP quiz!
+    r_q2 = tg.process_update(
+        {"update_id": 74, "message": {"chat": {"id": 8660453656}, "text": "يحدد كل شبكة مستقلة برقم فريد", "reply_to_message": {"message_id": 602}}},
+        token=learn_tok,
+        allowed_chat_ids=allowed,
+        role="learning",
+        learn_generate_fn=lambda _p: json.dumps({"understood": True, "feedback": "إجابة دقيقة عن AS!"}),
+        client=http,
+        work_dir=tmp_path,
+    )
+    assert r_q2["ok"] is True and r_q2["action"] == "learning_evaluated"
 
 
 def test_legacy_buttons_cleared_gracefully_and_unauthorized_blocked(tmp_path):

@@ -125,6 +125,22 @@ def _connect(work_dir: Path | None = None) -> sqlite3.Connection:
             answered INTEGER NOT NULL DEFAULT 0,
             created_at REAL NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS learning_lesson_messages (
+            message_id INTEGER PRIMARY KEY,
+            chat_id TEXT NOT NULL,
+            card_id INTEGER NOT NULL,
+            created_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS learning_discussions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id TEXT NOT NULL,
+            card_id INTEGER NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            message_id INTEGER,
+            created_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_discussions_card ON learning_discussions(chat_id, card_id, id);
         CREATE TABLE IF NOT EXISTS learning_meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
@@ -932,25 +948,37 @@ def find_pending_question(
     now: float | None = None,
     work_dir: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Find the unanswered question to grade: exact swipe-reply first, else latest within 24h."""
-    ts = time.time() if now is None else float(now)
+    """Find the unanswered question to grade (never expires!).
+
+    - If the user swipe-replied to a specific message:
+      * Unanswered quiz message -> grade THAT exact quiz regardless of age.
+      * Already-answered quiz or any lesson/discussion message -> return None so
+        the reply goes directly to per-card deep-dive discussion on that exact card!
+    - If no swipe-reply was used -> return the most recent unanswered quiz (no 24h expiry).
+    """
+    _ = now
     with _LOCK, _connect(work_dir) as conn:
         if reply_to_message_id:
-            row = conn.execute(
-                "SELECT * FROM learning_quiz_messages WHERE message_id=? AND chat_id=? AND answered=0",
+            q_row = conn.execute(
+                "SELECT * FROM learning_quiz_messages WHERE message_id=? AND chat_id=?",
                 (int(reply_to_message_id), str(chat_id)),
             ).fetchone()
-            if row:
-                return dict(row)
-        cutoff = ts - DEFAULT_QUESTION_WINDOW_HOURS * 3_600.0
+            if q_row:
+                return dict(q_row) if int(q_row["answered"] or 0) == 0 else None
+            l_row = conn.execute(
+                "SELECT card_id FROM learning_lesson_messages WHERE message_id=? AND chat_id=?",
+                (int(reply_to_message_id), str(chat_id)),
+            ).fetchone()
+            if l_row:
+                return None
         row = conn.execute(
             """
             SELECT * FROM learning_quiz_messages
-            WHERE chat_id=? AND answered=0 AND created_at >= ?
-            ORDER BY created_at DESC
+            WHERE chat_id=? AND answered=0
+            ORDER BY created_at DESC, message_id DESC
             LIMIT 1
             """,
-            (str(chat_id), cutoff),
+            (str(chat_id),),
         ).fetchone()
     return dict(row) if row else None
 
@@ -1025,6 +1053,17 @@ def evaluate_answer(
             "UPDATE learning_quiz_messages SET answered = 1 WHERE message_id = ? AND chat_id = ?",
             (int(pending["message_id"]), str(chat_id)),
         )
+        # Save the graded Q&A directly into this card's permanent discussion context
+        conn.execute(
+            "INSERT INTO learning_discussions(chat_id, card_id, role, content, message_id, created_at) VALUES(?, ?, 'quiz', ?, ?, ?)",
+            (
+                str(chat_id),
+                int(card["id"]),
+                f"سؤال الاختبار: {str(pending.get('question') or '')[:350]}\nإجابة المستخدم: {str(user_answer or '').strip()[:400]}\nالتقييم: {feedback[:500]}",
+                int(pending["message_id"]),
+                ts,
+            ),
+        )
 
     log_background_event(
         "learning",
@@ -1037,7 +1076,11 @@ def evaluate_answer(
 
     icon = "✅" if understood else "💡"
     days_int = int(sched["interval_days"])
-    reply = f"{icon} {feedback}\n🗓️ سننعش ذاكرتك بهذه الفكرة مجدداً بعد {days_int} يوم."
+    reply = (
+        f"{icon} {feedback}\n"
+        f"🗓️ سننعش ذاكرتك بهذه الفكرة مجدداً بعد {days_int} يوم.\n"
+        "💬 لو أثارك الموضوع وتريد التعمّق أكثر، اسألني هنا مباشرة!"
+    )
     return {
         "ok": True,
         "card_id": int(card["id"]),
@@ -1047,6 +1090,193 @@ def evaluate_answer(
         "finished": True,
         "next_interval_days": sched["interval_days"],
         "reply": reply,
+    }
+
+
+_PC_COMMAND_HINT_RE = re.compile(
+    r"(?i)^\s*(?:"
+    r"أغلق|اغلق|قفل|سكّر|سكر|افتح|شغّل|شغل|اطفئ|أطفئ|طفي|"
+    r"ارفع الصوت|خفض الصوت|اكتم|كتم|صوّر الشاشة|صور الشاشة|لقطة شاشة|"
+    r"أرسل رسالة|ارسل رسالة|حمّل فيلم|حمل فيلم|نزّل فيديو|نزل فيديو|"
+    r"close|open|launch|shutdown|restart|mute|unmute|volume|screenshot"
+    r")\b"
+)
+
+
+def is_pc_command_for_main_bot(text: str) -> bool:
+    """Return True for short OS/PC control commands that belong in the main JARVIS bot."""
+    clean = str(text or "").strip()
+    if not clean:
+        return True
+    # Explicit question words always belong to the learning tutor even if mentioning an app/protocol
+    if "?" in clean or "؟" in clean:
+        return False
+    if re.match(r"^(?:كيف|لماذا|ما |ماذا|هل|اشرح|وضّح|وضح|أعطني مثال|اعطني مثال|تعمق|تعمّق|زدني|ما الفرق)", clean):
+        return False
+    return bool(_PC_COMMAND_HINT_RE.search(clean)) and len(clean) <= 80
+
+
+def register_lesson_message(
+    chat_id: str,
+    message_id: int | None,
+    card_id: int,
+    *,
+    now: float | None = None,
+    work_dir: Path | None = None,
+) -> None:
+    """Record a sent article or tutor-reply Telegram message_id so swipe-replies attach to that exact card."""
+    if not message_id or not card_id:
+        return
+    ts = time.time() if now is None else float(now)
+    with _LOCK, _connect(work_dir) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO learning_lesson_messages(message_id, chat_id, card_id, created_at) VALUES(?, ?, ?, ?)",
+            (int(message_id), str(chat_id), int(card_id), ts),
+        )
+
+
+def _resolve_discussion_card(
+    chat_id: str,
+    *,
+    reply_to_message_id: int | None = None,
+    work_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """Resolve the article card the user is asking to extend (exact swipe-reply first, else latest card)."""
+    card_id: int | None = None
+    with _LOCK, _connect(work_dir) as conn:
+        if reply_to_message_id:
+            row = conn.execute(
+                "SELECT card_id FROM learning_lesson_messages WHERE message_id=? AND chat_id=?",
+                (int(reply_to_message_id), str(chat_id)),
+            ).fetchone()
+            if not row:
+                row = conn.execute(
+                    "SELECT card_id FROM learning_quiz_messages WHERE message_id=? AND chat_id=?",
+                    (int(reply_to_message_id), str(chat_id)),
+                ).fetchone()
+            if row:
+                card_id = int(row["card_id"])
+        if card_id is None:
+            row = conn.execute(
+                "SELECT id FROM learning_cards ORDER BY updated_at DESC, id DESC LIMIT 1"
+            ).fetchone()
+            if row:
+                card_id = int(row["id"])
+    return get_card(card_id, work_dir=work_dir) if card_id is not None else None
+
+
+def _load_card_discussions(
+    chat_id: str,
+    card_id: int,
+    *,
+    limit: int = 10,
+    work_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    if not card_id:
+        return []
+    with _LOCK, _connect(work_dir) as conn:
+        rows = conn.execute(
+            """
+            SELECT role, content, created_at FROM learning_discussions
+            WHERE chat_id=? AND card_id=?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (str(chat_id), int(card_id), int(limit)),
+        ).fetchall()
+    return [dict(r) for r in reversed(rows)]
+
+
+def _append_card_discussion(
+    chat_id: str,
+    card_id: int,
+    role: str,
+    content: str,
+    *,
+    message_id: int | None = None,
+    work_dir: Path | None = None,
+) -> None:
+    if not card_id or not str(content or "").strip():
+        return
+    with _LOCK, _connect(work_dir) as conn:
+        conn.execute(
+            "INSERT INTO learning_discussions(chat_id, card_id, role, content, message_id, created_at) VALUES(?, ?, ?, ?, ?, ?)",
+            (str(chat_id), int(card_id), str(role), str(content).strip()[:1200], int(message_id) if message_id else None, time.time()),
+        )
+
+
+def answer_followup_question(
+    chat_id: str,
+    user_question: str,
+    *,
+    reply_to_message_id: int | None = None,
+    generate: TextGenerator | None = None,
+    work_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Answer an interactive deep-dive question bound permanently to the replied-to card_id."""
+    question = str(user_question or "").strip()
+    if not question:
+        return {"ok": False, "error": "سؤال فارغ."}
+
+    card = _resolve_discussion_card(chat_id, reply_to_message_id=reply_to_message_id, work_dir=work_dir)
+    card_id = int(card["id"]) if card else 0
+    prior_entries = _load_card_discussions(chat_id, card_id, limit=10, work_dir=work_dir)
+
+    context_block = ""
+    if card:
+        title = str(card.get("title") or "")
+        domain_name = str(card.get("domain_name") or "")
+        body = str(card.get("content") or card.get("lesson_body") or "")[:1800]
+        takeaway = str(card.get("takeaway") or "")
+        context_block = (
+            f"المقال الذي يتحدث عنه المستخدم (مربوط بـ Reply / card#{card_id}):\n"
+            f"- المجال: {domain_name}\n"
+            f"- العنوان: {title}\n"
+            f"- الخلاصة: {takeaway}\n"
+            f"- محتوى المقال:\n{body}\n"
+        )
+
+    history_block = ""
+    if prior_entries:
+        lines = []
+        for entry in prior_entries:
+            role_lbl = {"quiz": "سؤال وتقييم سابق", "user": "سؤال المستخدم", "assistant": "إجابتك السابقة"}.get(str(entry["role"]), str(entry["role"]))
+            lines.append(f"[{role_lbl}]: {entry['content']}")
+        history_block = "\n\nالسجل الكامل لنقاش المستخدم حول هذا المقال فقط:\n" + "\n---\n".join(lines)
+
+    prompt = (
+        "أنت مُعلّم تقني ومهندس خبير داخل بوت التعلّم اليومي لـ J.A.R.V.I.S على تليجرام.\n"
+        "المستخدم يطرح سؤالاً للتعمّق أكثر (Follow-up) حول مقال محدد (بالـ Reply على الرسالة).\n"
+        f"{context_block}{history_block}\n\n"
+        f"سؤال المستخدم الجديد:\n{question}\n\n"
+        "قواعد الإجابة:\n"
+        "1. أجب بالعربية الواضحة والممتعة مع إبقاء المصطلحات التقنية بالإنجليزية داخل backticks مثل `BGP` أو `AS`.\n"
+        "2. قدّم شرحاً ملموساً بمثال واقعي أو سيناريو حقيقي (تجنب الحشو النظري الممل).\n"
+        "3. اجعل الإجابة مركّزة ومناسبة لشاشة الهاتف (120–240 كلمة تقريباً مع نقاط واضحة واستخدام **التعريض**).\n"
+        "4. اختم بسطر قصير يقترح زاوية أعمق يمكنه سؤالك عنها بالـ Reply إن أراد الاستمرار.\n"
+        "5. لا تستخدم وسوم HTML خام؛ اكتب نصاً نظيفاً مع **bold** و `code` فقط."
+    )
+
+    try:
+        raw_reply = generate(prompt) if generate is not None else default_generate(prompt, role="article", expect_json=False)
+    except Exception as exc:
+        return {"ok": False, "error": f"تعذّر توليد الإجابة حالياً ({type(exc).__name__})."}
+
+    clean_reply = str(raw_reply or "").strip()
+    if not clean_reply:
+        return {"ok": False, "error": "لم يُرجع النموذج إجابة."}
+
+    # Persist permanently inside this card's own discussion thread (never overwritten by other articles!)
+    _append_card_discussion(chat_id, card_id, "user", question, work_dir=work_dir)
+    _append_card_discussion(chat_id, card_id, "assistant", clean_reply, work_dir=work_dir)
+
+    header = f"🔍 **تعمّق · {str(card.get('title') or '').strip()}**\n\n" if card and card.get("title") else "🔍 **توضيح وتعمّق**\n\n"
+    formatted = header + clean_reply
+    return {
+        "ok": True,
+        "card_id": card_id,
+        "reply": formatted,
+        "raw_reply": clean_reply,
     }
 
 
